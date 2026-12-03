@@ -15,7 +15,7 @@ concurrency:
 jobs:
   core:
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 105
     env:
       SITEFORGE_CI_PREBUILT_TESTS: '1'
     steps:
@@ -40,7 +40,8 @@ jobs:
           fi
           test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
       - name: Build app and test targets
-        timeout-minutes: 12
+        # Allow cold universal builds to finish on slower hosted Macs.
+        timeout-minutes: 24
         run: |
           set -o pipefail
           xcodebuild -project SiteForge.xcodeproj -scheme SiteForge -destination platform=macOS \
@@ -84,7 +85,7 @@ jobs:
 
   ui:
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -103,7 +104,7 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app
           { sw_vers; uname -m; xcodebuild -version; xcode-select -p; } | tee "$RUNNER_TEMP/siteforge-ci/environment.log"
       - name: Build app and test targets
-        timeout-minutes: 12
+        timeout-minutes: 24
         run: |
           set -o pipefail
           xcodebuild -project SiteForge.xcodeproj -scheme SiteForge -destination platform=macOS \
