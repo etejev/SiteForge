@@ -359,6 +359,106 @@ final class BlankProjectTests: XCTestCase {
         XCTAssertEqual(SiteExpressionEngine.functionNames.count, SiteExpressionEngine.functionSignatures.count)
     }
 
+    // OD-091 (ADR-0167), SF-1506-002: built-in, deterministic date and number
+    // formats per site language. English reproduces the pre-OD-091 strings;
+    // unknown languages fall back to English with a Check Website note.
+    func testSiteValueFormatsAreDeterministicPerLanguageAndEnglishKeepsThePreviousStrings() throws {
+        let december = try XCTUnwrap(SiteExpressionDate(year: 2026, month: 12, day: 1))
+        let september = try XCTUnwrap(SiteExpressionDate(year: 2026, month: 9, day: 15))
+        let english = SiteValueFormats.english
+        // English: exactly what formatDate wrote before OD-091.
+        XCTAssertEqual(english.format(december, style: "short"), "12/1/2026")
+        XCTAssertEqual(english.format(september, style: "medium"), "Sep 15, 2026")
+        XCTAssertEqual(english.format(december, style: "long"), "December 1, 2026")
+        XCTAssertEqual(english.format(december, style: "dayMonthYear"), "1 December 2026")
+        XCTAssertEqual(english.format(december, style: "year"), "2026")
+        XCTAssertEqual(english.format(december, style: "iso"), "2026-12-01")
+        for month in 1...12 {
+            let date = try XCTUnwrap(SiteExpressionDate(year: 2026, month: month, day: 9))
+            let name = SiteExpressionDate.monthNames[month - 1]
+            XCTAssertEqual(english.format(date, style: "medium"), "\(name.prefix(3)) 9, 2026")
+            XCTAssertEqual(english.format(date, style: "long"), "\(name) 9, 2026")
+        }
+        XCTAssertEqual(english.decimalText(1234.5, decimals: 2), String(format: "%.2f", 1234.5))
+        XCTAssertEqual(english.groupedText(1234.5, decimals: 2), "1,234.50")
+        XCTAssertEqual(english.groupedText(-1234567.891, decimals: 1), "-1,234,567.9")
+        XCTAssertEqual(english.groupedText(999, decimals: 0), "999")
+        XCTAssertEqual(english.groupedText(.infinity, decimals: 0), "")
+
+        // Other languages (CLDR-based golden strings, Western digits).
+        func formats(_ code: String) -> SiteValueFormats { SiteValueFormats.forLanguage(code).formats }
+        XCTAssertEqual(formats("de").format(december, style: "short"), "01.12.2026")
+        XCTAssertEqual(formats("de").format(december, style: "long"), "1. Dezember 2026")
+        XCTAssertEqual(formats("fr").format(december, style: "short"), "01/12/2026")
+        XCTAssertEqual(formats("fr").format(december, style: "long"), "1 décembre 2026")
+        XCTAssertEqual(formats("es").format(december, style: "long"), "1 de diciembre de 2026")
+        XCTAssertEqual(formats("ja").format(december, style: "long"), "2026年12月1日")
+        XCTAssertEqual(formats("en-GB").format(december, style: "short"), "01/12/2026")
+        XCTAssertEqual(formats("de").decimalText(1234.5, decimals: 2), "1234,50")
+        XCTAssertEqual(formats("de").groupedText(1234.5, decimals: 2), "1.234,50")
+        XCTAssertEqual(formats("fr").groupedText(1234.5, decimals: 2), "1\u{202F}234,50")
+        XCTAssertEqual(formats("es").groupedText(1234.5, decimals: 2), "1234,50", "Spanish groups from five digits")
+        XCTAssertEqual(formats("es").groupedText(12345.5, decimals: 2), "12.345,50")
+        XCTAssertEqual(formats("hi").groupedText(1234567, decimals: 2), "12,34,567.00", "Indian grouping 3 then 2")
+
+        // Lookup: exact, language + script or alias, language; otherwise English, not built in.
+        XCTAssertEqual(SiteValueFormats.forLanguage("fr-BE").formats.code, "fr")
+        XCTAssertEqual(SiteValueFormats.forLanguage("fr-CA").formats.code, "fr-ca")
+        XCTAssertEqual(SiteValueFormats.forLanguage("zh-TW").formats.code, "zh-hant")
+        XCTAssertEqual(SiteValueFormats.forLanguage("zh-Hant-HK").formats.code, "zh-hant")
+        XCTAssertEqual(SiteValueFormats.forLanguage("zh").formats.code, "zh-hans")
+        XCTAssertTrue(SiteValueFormats.forLanguage("EN-us").isBuiltIn)
+        let unknown = SiteValueFormats.forLanguage("sw")
+        XCTAssertFalse(unknown.isBuiltIn)
+        XCTAssertEqual(unknown.formats, english)
+        XCTAssertEqual(SiteValueFormats.sample(forLanguage: "de").text, "1. Dezember 2026 · 1.234,50")
+
+        // The table: one entry per code, 12 names each, every style renders.
+        XCTAssertEqual(Set(SiteValueFormats.table.map(\.code)).count, SiteValueFormats.table.count)
+        XCTAssertGreaterThanOrEqual(SiteValueFormats.table.count, 30)
+        for entry in SiteValueFormats.table {
+            XCTAssertEqual(entry.monthNames.count, 12, entry.code)
+            XCTAssertEqual(entry.monthAbbreviations.count, 12, entry.code)
+            XCTAssertTrue(entry.code == entry.code.lowercased(), entry.code)
+            for style in ["short", "medium", "long", "dayMonthYear"] {
+                let text = entry.format(december, style: style)
+                XCTAssertTrue(text.contains("2026"), "\(entry.code) \(style): \(text)")
+                XCTAssertFalse(text.contains("'"), "\(entry.code) \(style): quotes are pattern syntax")
+            }
+            XCTAssertEqual(entry.format(december, style: "iso"), "2026-12-01")
+        }
+
+        // Expressions: format(), formatDate() and the new formatNumber() use the context's formats.
+        let schema = SiteExpressionSchema(["price": .number, "published": .date])
+        func run(_ source: String, _ formats: SiteValueFormats) throws -> SiteExpressionValue {
+            let context = SiteExpressionContext(["price": .number(1234.5), "published": .date(december)], formats: formats)
+            return SiteExpressionEngine.evaluate(try SiteExpressionEngine.check(source, schema: schema), context: context).value
+        }
+        XCTAssertEqual(try run("formatNumber(price, 2)", english), .text("1,234.50"))
+        XCTAssertEqual(try run("formatNumber(price, 2)", formats("de")), .text("1.234,50"))
+        XCTAssertEqual(try run("format(price, 1)", formats("de")), .text("1234,5"))
+        XCTAssertEqual(try run("format(price, 1)", english), .text("1234.5"))
+        XCTAssertEqual(try run("formatDate(published, \"long\")", formats("fr")), .text("1 décembre 2026"))
+        XCTAssertEqual(try run("text(price)", formats("de")), .text("1234.5"), "Plain numbers stay machine form")
+        XCTAssertEqual(SiteExpressionContext().formats, english)
+        XCTAssertTrue(SiteExpressionEngine.functionSignatures.contains("formatNumber(number, decimals) → text"))
+        XCTAssertEqual(SiteExpressionEngine.functionSignatures, SiteExpressionEngine.functionSignatures.sorted())
+        XCTAssertThrowsError(try SiteExpressionEngine.check("formatNumber(price, 11)", schema: schema))
+
+        // Output: each language tree uses its formats; unknown languages are noted in Check Website.
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        _ = try SiteLocalizationEditing.addLocale(code: "de", name: "Deutsch", to: &localization)
+        let swahili = try SiteLocalizationEditing.addLocale(code: "sw", name: "Kiswahili", to: &localization)
+        var document = ProjectCreation.blank()
+        document.localization = localization
+        XCTAssertEqual(SiteLanguageOutput.passes(document).map(\.formats.code), ["en", "de", "en"])
+        let notes = SiteLanguageOutput.findings(document: document).filter { $0.code == SiteValueFormats.unsupportedFindingCode }
+        XCTAssertEqual(notes.count, 1)
+        XCTAssertEqual(notes.first?.outputPath, SiteLocaleResolver.resolve(swahili.id, in: localization)?.routePrefix)
+        XCTAssertEqual(SiteLanguageOutput.passes(ProjectCreation.blank()).map(\.formats), [english],
+                       "A site without languages formats in English, as before")
+    }
+
     // SF-1004-001, SF-1004-004, SF-1004-007
     func testExpressionLanguageRejectsInvalidInputWithLocatedErrorsAndStaysBounded() throws {
         let schema = SiteExpressionSchema(["title": .text, "price": .number, "published": .date])

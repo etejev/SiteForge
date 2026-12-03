@@ -159,3 +159,11 @@ the standard text movement (`textMovementSelectors`) instead of panning. The sho
 `SiteForgeTests/CanvasTextRenderingTests/testViewPanMenuIsDisabledWhileTextInputOrInlineTextEditingHasFocus`;
 `SiteForgeUITests/SiteForgeLaunchTests/testViewportCommandsAreKeyboardAndAccessibilityOperable` presses Option-Right in
 the viewport width field and checks that the viewport does not pan.
+
+## Amendment — nudge commands built (2026-12-01, lane E1U, ADR-0166; unverified)
+
+The reserved nudge family is now built: View › Move Selection Left/Right/Up/Down 1 px = ⌥⌘ + arrow, 10 px = ⇧⌥⌘ + arrow,
+keyboard provenance (held repeats coalesce into one undo step), off during text input; on a mirrored canvas they move where
+the arrow points on screen. An object whose position its container lays out refuses nudges with the same explanation as a
+pointer move, announced, nothing changed, no undo entry (owner 2026-12-01 1:43 PM EST, lane PB2M). Unverified until Codex
+runs `SiteForgeTests/WorkspaceCommandRegistryTests`.

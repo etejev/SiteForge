@@ -54,6 +54,8 @@ defined fallback for unsupported targets.
   the width inside the padding and border that export emits for that container
   (OD-143, approved; `CanonicalContainerQueries.contentInset`, ADR-0143).
 - Each edit leaves a sanitized `ResponsiveAuthoringDiagnostic` (ADR-0143).
+- The Hug-width fallback is a defensive gate: document validation refuses a Hug width
+  (`CanonicalSizingConstraints.isValid`), so a valid document never reaches it (lane V14a, 2026-11-26).
 
 ## Reversal
 

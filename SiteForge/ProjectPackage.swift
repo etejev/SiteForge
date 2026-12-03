@@ -1222,7 +1222,8 @@ enum ProjectSnapshotError: Error, Equatable, LocalizedError, Sendable {
         case .duplicateName: "Another snapshot already uses this name. Choose a different name."
         case .sameName: "The snapshot already has this name."
         case .limitReached: "This project already keeps \(ProjectSnapshotIndex.maximumCount) snapshots. Delete one before creating another."
-        case .storageFull: "There is not enough room for this snapshot in the project file. Delete an older snapshot first."
+        // Review R1-F12: automatic snapshots share the room with named ones.
+        case .storageFull: "There is not enough room for this snapshot in the project file. Delete an older snapshot first, named or automatic."
         case .invalidDocument: "The current document could not be stored as a snapshot. Nothing changed."
         case .notFound: "This snapshot no longer exists. Refresh the snapshot list."
         case .corrupt: "The project's snapshot storage is damaged. The document is unchanged; delete all snapshots to start a new list."
@@ -1256,6 +1257,13 @@ enum ProjectSnapshotError: Error, Equatable, LocalizedError, Sendable {
 enum ProjectSnapshotOperation: String, Equatable, Sendable {
     case create, rename, delete, restore
     case deleteAll = "delete-all"
+    /// OD-050a (ADR-0169): automatic snapshots. `automatic` is one recorded
+    /// by Save, `prune` the oldest ones it removed to make room, `keep` moving
+    /// one into the named list.
+    case automatic, prune, keep
+    case setAutomatic = "set-automatic"
+    case deleteAutomatic = "delete-automatic"
+    case deleteAllAutomatic = "delete-all-automatic"
 }
 
 /// SF-1301-008: no names, document content or raw identifiers.
@@ -1474,6 +1482,11 @@ enum ProjectSnapshots {
         checkpoint: () throws -> Void = {}
     ) throws -> CanonicalDocument {
         guard let entry = try list(in: package, documentID: documentID).first(where: { $0.id == id }) else {
+            // OD-050a (ADR-0169): automatic snapshots share the identifier
+            // space, so restore, Review Changes and Compare accept them too.
+            if (try? ProjectAutoSnapshots.list(in: package, documentID: documentID))?.contains(where: { $0.id == id }) == true {
+                return try ProjectAutoSnapshots.document(for: id, documentID: documentID, in: package, checkpoint: checkpoint)
+            }
             throw ProjectSnapshotError.notFound
         }
         guard let member = package.optionalMembers.first(where: { $0.path == entry.memberPath }) else {
@@ -1571,7 +1584,9 @@ enum ProjectSnapshots {
         return .batch(commands)
     }
 
-    private static func replacing(
+    /// File-private so Keep as Named (ProjectAutoSnapshots) writes the named
+    /// list through the same rules.
+    fileprivate static func replacing(
         _ entries: [ProjectSnapshotEntry],
         documentID: DocumentID,
         adding added: [ProjectPackageMember],
@@ -1594,6 +1609,381 @@ enum ProjectSnapshots {
             catch { throw ProjectSnapshotError.corrupt }
             guard data.count <= ProjectSnapshotIndex.maximumIndexBytes else { throw ProjectSnapshotError.storageFull }
             members.append(ProjectPackageMember(path: ProjectSnapshotIndex.indexMemberPath, role: .optional, data: data))
+        }
+        return ProjectPackage(
+            projectID: package.projectID, createdAt: package.createdAt, modifiedAt: package.modifiedAt,
+            document: package.document, optionalMembers: members.sorted { $0.path < $1.path },
+            compatibility: package.compatibility
+        )
+    }
+}
+
+// MARK: - Automatic snapshots (OD-050a, ADR-0169)
+
+/// The per-project list of automatic snapshots and their on/off setting
+/// (OD-050a D1 A: the setting travels with the project file), stored as the
+/// optional member `autosnapshots/index-v1.json`; each kept document is
+/// `autosnapshots/<id>.json`. The prefix differs from named snapshots on
+/// purpose: a build without automatic snapshots carries these members through
+/// Save unchanged, and named-snapshot recovery (Delete All) never removes
+/// them. Additive optional members: the package version is unchanged.
+struct ProjectAutoSnapshotIndex: Codable, Equatable, Sendable {
+    static let formatIdentifier = "app.siteforge.project-auto-snapshots"
+    static let currentVersion = 1
+    static let indexMemberPath = "autosnapshots/index-v1.json"
+    static let memberPrefix = "autosnapshots/"
+    /// The oldest are pruned first. Never counted with the named snapshots.
+    static let maximumCount = 5
+    static let maximumTotalBytes = 2 * 1_024 * 1_024
+    static let maximumIndexBytes = 64 * 1_024
+    /// At most one automatic snapshot per 30 minutes of saving.
+    static let minimumIntervalSeconds: TimeInterval = 30 * 60
+    /// Archive members kept free for the document (page-split members) when
+    /// an automatic snapshot is added.
+    static let reservedDocumentMembers = 64
+
+    static func memberPath(for id: ProjectSnapshotID) -> String { "autosnapshots/\(id.description).json" }
+
+    let format: String
+    let version: Int
+    let documentID: DocumentID
+    let enabled: Bool
+    /// Oldest first.
+    let snapshots: [ProjectSnapshotEntry]
+
+    init(documentID: DocumentID, enabled: Bool, snapshots: [ProjectSnapshotEntry]) {
+        format = Self.formatIdentifier
+        version = Self.currentVersion
+        self.documentID = documentID
+        self.enabled = enabled
+        self.snapshots = snapshots
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case format, version, documentID, enabled, snapshots
+    }
+
+    init(from decoder: Decoder) throws {
+        try requireExactKeys(CodingKeys.self, in: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        format = try container.decode(String.self, forKey: .format)
+        version = try container.decode(Int.self, forKey: .version)
+        documentID = try container.decode(DocumentID.self, forKey: .documentID)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        snapshots = try container.decode([ProjectSnapshotEntry].self, forKey: .snapshots)
+    }
+
+    func validate() throws {
+        guard format == Self.formatIdentifier else { throw ProjectSnapshotError.corrupt }
+        guard version == Self.currentVersion else { throw ProjectSnapshotError.unsupportedVersion(version) }
+        guard snapshots.count <= Self.maximumCount else { throw ProjectSnapshotError.corrupt }
+        var identities = Set<ProjectSnapshotID>()
+        var total = 0
+        var previous: ProjectTimestamp?
+        let schemas = DocumentSerializer.minimumSupportedSchemaVersion...DocumentSerializer.currentSchemaVersion
+        for entry in snapshots {
+            let ordered = previous.map { !(entry.createdAt < $0) } ?? true
+            guard identities.insert(entry.id).inserted, ordered,
+                  (try? ProjectSnapshots.validatedName(entry.name)) == entry.name,
+                  entry.createdAt.date != nil,
+                  schemas.contains(entry.documentSchemaVersion),
+                  entry.byteCount > 0, entry.byteCount <= ProjectPackageStore.maximumMemberBytes,
+                  entry.sha256.count == 64, entry.sha256 == entry.sha256.lowercased(),
+                  entry.sha256.allSatisfy(\.isHexDigit) else {
+                throw ProjectSnapshotError.corrupt
+            }
+            previous = entry.createdAt
+            total += entry.byteCount
+        }
+        guard total <= Self.maximumTotalBytes else { throw ProjectSnapshotError.corrupt }
+    }
+}
+
+/// Pure automatic-snapshot operations (OD-050a). Each returns a new package
+/// and never edits the canonical document. Recording never throws into Save:
+/// anything that does not fit or cannot be read is a skip with a reason, and
+/// Save writes the project as before.
+enum ProjectAutoSnapshots {
+    enum SkipReason: String, Equatable, Sendable {
+        case disabled
+        case notDue = "not-due"
+        case unchanged
+        case tooLarge = "too-large"
+        case unreadable
+    }
+
+    /// What one Save adds: the package to write (unchanged when skipped), the
+    /// new entry, and the automatic snapshots pruned to make room.
+    struct Recording: Equatable, Sendable {
+        let package: ProjectPackage
+        let entry: ProjectSnapshotEntry?
+        let pruned: [ProjectSnapshotID]
+        let skipped: SkipReason?
+    }
+
+    static let tooLargeNotice =
+        "Saved. No automatic snapshot was kept because the project file has no room for one. Delete older snapshots to make room."
+
+    private struct Header: Decodable {
+        let format: String
+        let version: Int
+    }
+
+    /// The stored, locale-independent name; people see `displayName`.
+    static func storedName(at timestamp: ProjectTimestamp) -> String { "Automatic " + timestamp.rawValue }
+
+    static func displayName(_ entry: ProjectSnapshotEntry) -> String {
+        guard let date = entry.createdAt.date else { return "Automatic snapshot" }
+        return "Saved " + date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// The validated index, or nil when the project has none. Every
+    /// `autosnapshots/` member must be listed and match its size and hash, and
+    /// no identifier may also name a named snapshot.
+    static func index(in package: ProjectPackage, documentID: DocumentID) throws -> ProjectAutoSnapshotIndex? {
+        let members = package.optionalMembers.filter { $0.path.hasPrefix(ProjectAutoSnapshotIndex.memberPrefix) }
+        guard let indexMember = members.first(where: { $0.path == ProjectAutoSnapshotIndex.indexMemberPath }) else {
+            guard members.isEmpty else { throw ProjectSnapshotError.corrupt }
+            return nil
+        }
+        guard indexMember.role == .optional, indexMember.data.count <= ProjectAutoSnapshotIndex.maximumIndexBytes else {
+            throw ProjectSnapshotError.corrupt
+        }
+        let header: Header
+        do { header = try JSONDecoder().decode(Header.self, from: indexMember.data) }
+        catch { throw ProjectSnapshotError.corrupt }
+        guard header.format == ProjectAutoSnapshotIndex.formatIdentifier else { throw ProjectSnapshotError.corrupt }
+        guard header.version == ProjectAutoSnapshotIndex.currentVersion else {
+            throw ProjectSnapshotError.unsupportedVersion(header.version)
+        }
+        let index: ProjectAutoSnapshotIndex
+        do { index = try JSONDecoder().decode(ProjectAutoSnapshotIndex.self, from: indexMember.data) }
+        catch { throw ProjectSnapshotError.corrupt }
+        try index.validate()
+        guard index.documentID == documentID else { throw ProjectSnapshotError.documentMismatch }
+        let expected = Set(index.snapshots.map { ProjectAutoSnapshotIndex.memberPath(for: $0.id) })
+            .union([ProjectAutoSnapshotIndex.indexMemberPath])
+        guard Set(members.map(\.path)) == expected, members.count == expected.count else {
+            throw ProjectSnapshotError.corrupt
+        }
+        for entry in index.snapshots {
+            let path = ProjectAutoSnapshotIndex.memberPath(for: entry.id)
+            guard let member = members.first(where: { $0.path == path }), member.role == .optional,
+                  member.data.count == entry.byteCount, ProjectSnapshots.digest(member.data) == entry.sha256 else {
+                throw ProjectSnapshotError.corrupt
+            }
+        }
+        let automaticIDs = Set(index.snapshots.map(\.id))
+        if let named = try? ProjectSnapshots.list(in: package, documentID: documentID),
+           named.contains(where: { automaticIDs.contains($0.id) }) {
+            throw ProjectSnapshotError.corrupt
+        }
+        return index
+    }
+
+    /// Oldest first.
+    static func list(in package: ProjectPackage, documentID: DocumentID) throws -> [ProjectSnapshotEntry] {
+        try index(in: package, documentID: documentID)?.snapshots ?? []
+    }
+
+    /// Off by default and while the stored list cannot be read.
+    static func isEnabled(in package: ProjectPackage, documentID: DocumentID) -> Bool {
+        (try? index(in: package, documentID: documentID))?.enabled ?? false
+    }
+
+    /// Called by every user Save and Save As (never autosave, recovery,
+    /// migration or export). Records the saved document when the setting is on,
+    /// the newest automatic snapshot is at least 30 minutes old and the
+    /// document differs from it. Prunes the oldest automatic snapshots until
+    /// the new one fits 5 entries, 2 MiB and the shared package budget; when it
+    /// cannot fit on its own, nothing is pruned and the save is skipped.
+    static func recordingIfDue(
+        document: CanonicalDocument,
+        in package: ProjectPackage,
+        at timestamp: ProjectTimestamp,
+        id: ProjectSnapshotID = ProjectSnapshotID()
+    ) -> Recording {
+        func skip(_ reason: SkipReason) -> Recording {
+            Recording(package: package, entry: nil, pruned: [], skipped: reason)
+        }
+        let stored: ProjectAutoSnapshotIndex?
+        do { stored = try index(in: package, documentID: document.id) }
+        catch { return skip(.unreadable) }
+        guard let stored, stored.enabled else { return skip(.disabled) }
+        if let newest = stored.snapshots.last {
+            guard let newestDate = newest.createdAt.date, let now = timestamp.date,
+                  now.timeIntervalSince(newestDate) >= ProjectAutoSnapshotIndex.minimumIntervalSeconds else {
+                return skip(.notDue)
+            }
+        }
+        let data: Data
+        do { data = try DocumentSerializer.encode(document) }
+        catch { return skip(.unreadable) }
+        let sha256 = ProjectSnapshots.digest(data)
+        if stored.snapshots.last?.sha256 == sha256 { return skip(.unchanged) }
+        guard data.count <= ProjectPackageStore.maximumMemberBytes,
+              data.count <= ProjectAutoSnapshotIndex.maximumTotalBytes else { return skip(.tooLarge) }
+        let named = (try? ProjectSnapshots.list(in: package, documentID: document.id)) ?? []
+        guard !named.contains(where: { $0.id == id }), !stored.snapshots.contains(where: { $0.id == id }) else {
+            return skip(.unreadable)
+        }
+        // Everything else in the archive (named snapshots included); resource
+        // blobs live outside it.
+        let others = package.archiveOptionalMembers.filter { !$0.path.hasPrefix(ProjectAutoSnapshotIndex.memberPrefix) }
+        let otherBytes = others.reduce(0) { $0 + $1.data.count }
+        func fits(_ entries: [ProjectSnapshotEntry]) -> Bool {
+            let automaticBytes = entries.reduce(0) { $0 + $1.byteCount } + data.count
+            let memberCount = others.count + entries.count + 2 + ProjectAutoSnapshotIndex.reservedDocumentMembers
+            return entries.count < ProjectAutoSnapshotIndex.maximumCount
+                && automaticBytes <= ProjectAutoSnapshotIndex.maximumTotalBytes
+                && memberCount <= ProjectPackageStore.maximumMemberCount
+                && Double(data.count + otherBytes + automaticBytes)
+                    <= Double(ProjectPackageStore.maximumPackageBytes) * ProjectSnapshots.packageBudgetFraction
+        }
+        var kept = stored.snapshots
+        var pruned: [ProjectSnapshotID] = []
+        while !fits(kept) {
+            guard !kept.isEmpty else { return skip(.tooLarge) }
+            pruned.append(kept.removeFirst().id)
+        }
+        let entry = ProjectSnapshotEntry(
+            id: id, name: storedName(at: timestamp), createdAt: timestamp, documentRevision: document.revision,
+            documentSchemaVersion: DocumentSerializer.currentSchemaVersion, byteCount: data.count, sha256: sha256
+        )
+        let member = ProjectPackageMember(path: ProjectAutoSnapshotIndex.memberPath(for: id), role: .optional, data: data)
+        guard let updated = try? replacing(kept + [entry], enabled: true, documentID: document.id,
+                                           adding: [member], in: package) else {
+            return skip(.unreadable)
+        }
+        return Recording(package: updated, entry: entry, pruned: pruned, skipped: nil)
+    }
+
+    /// Turning it off keeps the automatic snapshots already kept; with none
+    /// left the member is removed, so the project returns to having none.
+    static func settingEnabled(_ enabled: Bool, documentID: DocumentID, in package: ProjectPackage) throws -> ProjectPackage {
+        let stored = try index(in: package, documentID: documentID)
+        guard (stored?.enabled ?? false) != enabled else { return package }
+        return try replacing(stored?.snapshots ?? [], enabled: enabled, documentID: documentID, adding: [], in: package)
+    }
+
+    static func deleting(_ id: ProjectSnapshotID, documentID: DocumentID, in package: ProjectPackage) throws -> ProjectPackage {
+        guard let stored = try index(in: package, documentID: documentID),
+              stored.snapshots.contains(where: { $0.id == id }) else {
+            throw ProjectSnapshotError.notFound
+        }
+        return try replacing(stored.snapshots.filter { $0.id != id }, enabled: stored.enabled,
+                             documentID: documentID, adding: [], in: package)
+    }
+
+    /// Delete All Automatic keeps the setting. Damaged or foreign storage is
+    /// removed entirely (the recovery action), which turns the setting off.
+    static func removingAll(documentID: DocumentID, in package: ProjectPackage) -> ProjectPackage {
+        if let stored = try? index(in: package, documentID: documentID),
+           let cleared = try? replacing([], enabled: stored.enabled, documentID: documentID, adding: [], in: package) {
+            return cleared
+        }
+        return removingStorage(in: package)
+    }
+
+    /// Removes every `autosnapshots/` member and nothing else.
+    static func removingStorage(in package: ProjectPackage) -> ProjectPackage {
+        ProjectPackage(
+            projectID: package.projectID, createdAt: package.createdAt, modifiedAt: package.modifiedAt,
+            document: package.document,
+            optionalMembers: package.optionalMembers.filter { !$0.path.hasPrefix(ProjectAutoSnapshotIndex.memberPrefix) },
+            compatibility: package.compatibility
+        )
+    }
+
+    /// Moves one automatic snapshot into the named list under the named rules
+    /// (name, limit, size). Its identifier, date and document are kept.
+    static func keepingAsNamed(
+        _ id: ProjectSnapshotID,
+        named draft: String,
+        documentID: DocumentID,
+        in package: ProjectPackage
+    ) throws -> (package: ProjectPackage, entry: ProjectSnapshotEntry) {
+        let name = try ProjectSnapshots.validatedName(draft)
+        guard let stored = try index(in: package, documentID: documentID),
+              let automatic = stored.snapshots.first(where: { $0.id == id }),
+              let member = package.optionalMembers.first(where: { $0.path == ProjectAutoSnapshotIndex.memberPath(for: id) }) else {
+            throw ProjectSnapshotError.notFound
+        }
+        let named = try ProjectSnapshots.list(in: package, documentID: documentID)
+        guard named.count < ProjectSnapshotIndex.maximumCount else { throw ProjectSnapshotError.limitReached }
+        guard !named.contains(where: { ProjectSnapshots.nameKey($0.name) == ProjectSnapshots.nameKey(name) }) else {
+            throw ProjectSnapshotError.duplicateName
+        }
+        guard named.reduce(0, { $0 + $1.byteCount }) + automatic.byteCount <= ProjectSnapshotIndex.maximumTotalBytes else {
+            throw ProjectSnapshotError.storageFull
+        }
+        let entry = ProjectSnapshotEntry(
+            id: automatic.id, name: name, createdAt: automatic.createdAt, documentRevision: automatic.documentRevision,
+            documentSchemaVersion: automatic.documentSchemaVersion, byteCount: automatic.byteCount, sha256: automatic.sha256
+        )
+        let withoutAutomatic = try replacing(stored.snapshots.filter { $0.id != id }, enabled: stored.enabled,
+                                             documentID: documentID, adding: [], in: package)
+        let updated = try ProjectSnapshots.replacing(
+            named + [entry], documentID: documentID,
+            adding: [ProjectPackageMember(path: entry.memberPath, role: .optional, data: member.data)],
+            in: withoutAutomatic
+        )
+        return (updated, entry)
+    }
+
+    /// Decoded by the canonical (migrating) decoder, like named snapshots.
+    static func document(
+        for id: ProjectSnapshotID,
+        documentID: DocumentID,
+        in package: ProjectPackage,
+        checkpoint: () throws -> Void = {}
+    ) throws -> CanonicalDocument {
+        let path = ProjectAutoSnapshotIndex.memberPath(for: id)
+        guard let entry = try list(in: package, documentID: documentID).first(where: { $0.id == id }) else {
+            throw ProjectSnapshotError.notFound
+        }
+        guard let member = package.optionalMembers.first(where: { $0.path == path }) else {
+            throw ProjectSnapshotError.corrupt
+        }
+        let document: CanonicalDocument
+        do {
+            guard try DocumentSerializer.schemaVersion(in: member.data) == entry.documentSchemaVersion else {
+                throw ProjectSnapshotError.corrupt
+            }
+            document = try DocumentSerializer.decode(member.data, checkpoint: checkpoint)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ProjectSnapshotError.corrupt
+        }
+        guard document.id == documentID else { throw ProjectSnapshotError.corrupt }
+        return document
+    }
+
+    private static func replacing(
+        _ entries: [ProjectSnapshotEntry],
+        enabled: Bool,
+        documentID: DocumentID,
+        adding added: [ProjectPackageMember],
+        in package: ProjectPackage
+    ) throws -> ProjectPackage {
+        let kept = Set(entries.map { ProjectAutoSnapshotIndex.memberPath(for: $0.id) })
+        let addedPaths = Set(added.map(\.path))
+        var members = package.optionalMembers.filter {
+            (!$0.path.hasPrefix(ProjectAutoSnapshotIndex.memberPrefix) || kept.contains($0.path))
+                && !addedPaths.contains($0.path)
+        }
+        members += added
+        if enabled || !entries.isEmpty {
+            let index = ProjectAutoSnapshotIndex(documentID: documentID, enabled: enabled, snapshots: entries)
+            try index.validate()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data: Data
+            do { data = try encoder.encode(index) }
+            catch { throw ProjectSnapshotError.corrupt }
+            guard data.count <= ProjectAutoSnapshotIndex.maximumIndexBytes else { throw ProjectSnapshotError.storageFull }
+            members.append(ProjectPackageMember(path: ProjectAutoSnapshotIndex.indexMemberPath, role: .optional, data: data))
         }
         return ProjectPackage(
             projectID: package.projectID, createdAt: package.createdAt, modifiedAt: package.modifiedAt,
@@ -1631,11 +2021,16 @@ struct ProjectComparisonSource: Equatable, Sendable {
         guard let id else {
             return ProjectComparisonSource(snapshotID: nil, name: currentDocumentName, document: head)
         }
-        guard let entry = try ProjectSnapshots.list(in: package, documentID: head.id).first(where: { $0.id == id }) else {
+        if let entry = try ProjectSnapshots.list(in: package, documentID: head.id).first(where: { $0.id == id }) {
+            let document = try ProjectSnapshots.document(for: id, documentID: head.id, in: package, checkpoint: checkpoint)
+            return ProjectComparisonSource(snapshotID: id, name: entry.name, document: document)
+        }
+        // OD-050a (ADR-0169): an automatic snapshot compares like a named one.
+        guard let automatic = try ProjectAutoSnapshots.list(in: package, documentID: head.id).first(where: { $0.id == id }) else {
             throw ProjectSnapshotError.notFound
         }
-        let document = try ProjectSnapshots.document(for: id, documentID: head.id, in: package, checkpoint: checkpoint)
-        return ProjectComparisonSource(snapshotID: id, name: entry.name, document: document)
+        let document = try ProjectAutoSnapshots.document(for: id, documentID: head.id, in: package, checkpoint: checkpoint)
+        return ProjectComparisonSource(snapshotID: id, name: ProjectAutoSnapshots.displayName(automatic), document: document)
     }
 }
 
@@ -1984,11 +2379,15 @@ enum ProjectComparer {
     }
 
     private static func pageNoun(_ page: DocumentPage) -> String {
-        page.role == .componentDefinition ? "Component" : "Page"
+        switch page.role {
+        case .componentDefinition: "Component"
+        case .siteChrome: "Site header & footer"
+        case .home, .notFound, .standard: "Page"
+        }
     }
 
     private static func pageLabel(_ page: DocumentPage) -> String {
-        page.role == .componentDefinition ? clipped(page.name) : "\(clipped(page.name)) (\(clipped(page.route.rawValue)))"
+        page.role.isWebsiteRoute ? "\(clipped(page.name)) (\(clipped(page.route.rawValue)))" : clipped(page.name)
     }
 
     private static func layerNoun(_ node: DocumentNode) -> String {
@@ -2305,10 +2704,76 @@ struct ComponentLibraryVersion: Codable, Hashable, Comparable, CustomStringConve
 /// carrier document (`DocumentSerializer` encoding, base64 in JSON) whose
 /// component definitions and color tokens are the library, so it is validated
 /// and migrated by the same code as a project document.
+/// OD-050c (owner 2026-12-01 3:47 PM, amendment of ADR-0018/ADR-0041): one
+/// image or font file a library carries, with its bytes (JSON base64).
+struct ComponentLibraryResource: Codable, Equatable, Sendable {
+    /// D6 A: each carried file is at most 4 MiB.
+    static let maximumBytes = 4 * 1_024 * 1_024
+    /// D6 A: at most 64 carried files.
+    static let maximumCount = 64
+
+    let id: ResourceID
+    let filename: String
+    let mediaType: String
+    let byteCount: Int
+    let sha256: String
+    let data: Data
+
+    init(descriptor: ProjectResourceDescriptor, data: Data) {
+        id = descriptor.id
+        filename = descriptor.filename
+        mediaType = descriptor.mediaType
+        byteCount = descriptor.byteCount
+        sha256 = descriptor.sha256
+        self.data = data
+    }
+
+    var descriptor: ProjectResourceDescriptor {
+        ProjectResourceDescriptor(id: id, filename: filename, mediaType: mediaType, byteCount: byteCount, sha256: sha256)
+    }
+
+    /// Bytes match the recorded size and hash, within the per-file limit.
+    var isIntact: Bool {
+        byteCount == data.count && byteCount <= Self.maximumBytes && ProjectResourceStore.digest(data) == sha256
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case id, filename, mediaType, byteCount, sha256, data }
+
+    init(from decoder: Decoder) throws {
+        try requireExactKeys(CodingKeys.self, in: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(ResourceID.self, forKey: .id)
+        filename = try container.decode(String.self, forKey: .filename)
+        mediaType = try container.decode(String.self, forKey: .mediaType)
+        byteCount = try container.decode(Int.self, forKey: .byteCount)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        data = try container.decode(Data.self, forKey: .data)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(filename, forKey: .filename)
+        try container.encode(mediaType, forKey: .mediaType)
+        try container.encode(byteCount, forKey: .byteCount)
+        try container.encode(sha256, forKey: .sha256)
+        try container.encode(data, forKey: .data)
+    }
+}
+
 struct ComponentLibraryFile: Codable, Equatable, Sendable {
     static let formatIdentifier = "app.siteforge.component-library"
+    /// Version 1: definitions and color tokens only. Still written whenever a
+    /// library carries no images or fonts, so such files keep the version 1
+    /// layout. The embedded document is written at the current schema, so
+    /// builds older than document schema 29 still refuse the file.
     static let currentVersion = 1
-    static let maximumBytes = ProjectPackageStore.maximumMemberBytes
+    /// OD-050c: version 2 adds `resources` (images and fonts the components use).
+    static let versionWithResources = 2
+    /// D6 A: a version 2 file is at most 16 MiB (the read limit).
+    static let maximumBytes = 16 * 1_024 * 1_024
+    /// A version 1 file stays within one package member (4 MiB).
+    static let maximumBytesWithoutResources = ProjectPackageStore.maximumMemberBytes
 
     let format: String
     let version: Int
@@ -2317,24 +2782,33 @@ struct ComponentLibraryFile: Codable, Equatable, Sendable {
     let libraryVersion: ComponentLibraryVersion
     let exportedAt: ProjectTimestamp
     let document: Data
+    /// Sorted by identity; empty (and not stored) in version 1.
+    let resources: [ComponentLibraryResource]
 
     init(libraryID: ComponentLibraryID, name: String, libraryVersion: ComponentLibraryVersion,
-         exportedAt: ProjectTimestamp, document: Data) {
+         exportedAt: ProjectTimestamp, document: Data, resources: [ComponentLibraryResource] = []) {
         format = Self.formatIdentifier
-        version = Self.currentVersion
+        version = resources.isEmpty ? Self.currentVersion : Self.versionWithResources
         self.libraryID = libraryID
         self.name = name
         self.libraryVersion = libraryVersion
         self.exportedAt = exportedAt
         self.document = document
+        self.resources = resources.sorted { $0.id.description < $1.id.description }
     }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case format, version, libraryID, name, libraryVersion, exportedAt, document
+        case format, version, libraryID, name, libraryVersion, exportedAt, document, resources
     }
 
     init(from decoder: Decoder) throws {
-        try requireExactKeys(CodingKeys.self, in: decoder)
+        let actual = Set(try decoder.container(keyedBy: AnySiteForgeCodingKey.self).allKeys.map(\.stringValue))
+        let optional: Set<String> = [CodingKeys.resources.stringValue]
+        let base = Set(CodingKeys.allCases.map(\.stringValue)).subtracting(optional)
+        guard base.isSubset(of: actual), actual.subtracting(base).isSubset(of: optional) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "A component library file has an exact closed key set."))
+        }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         format = try container.decode(String.self, forKey: .format)
         version = try container.decode(Int.self, forKey: .version)
@@ -2343,6 +2817,25 @@ struct ComponentLibraryFile: Codable, Equatable, Sendable {
         libraryVersion = try container.decode(ComponentLibraryVersion.self, forKey: .libraryVersion)
         exportedAt = try container.decode(ProjectTimestamp.self, forKey: .exportedAt)
         document = try container.decode(Data.self, forKey: .document)
+        let storesResources = actual.contains(CodingKeys.resources.stringValue)
+        resources = storesResources ? try container.decode([ComponentLibraryResource].self, forKey: .resources) : []
+        // Version 1 never stores the key; version 2 always stores at least one file.
+        guard storesResources == (version == Self.versionWithResources), !storesResources || !resources.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "Library resources are stored in version 2 files only, and never empty."))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(format, forKey: .format)
+        try container.encode(version, forKey: .version)
+        try container.encode(libraryID, forKey: .libraryID)
+        try container.encode(name, forKey: .name)
+        try container.encode(libraryVersion, forKey: .libraryVersion)
+        try container.encode(exportedAt, forKey: .exportedAt)
+        try container.encode(document, forKey: .document)
+        if !resources.isEmpty { try container.encode(resources, forKey: .resources) }
     }
 }
 
@@ -2350,6 +2843,12 @@ struct ComponentLibraryFile: Codable, Equatable, Sendable {
 struct ComponentLibraryContent: Equatable, Sendable {
     let definitions: [DocumentPage]
     let colorTokens: [LocalColorToken]
+    /// OD-050c: the images and font faces a version 2 file carries, one-to-one
+    /// with `resources` (empty for version 1 and for a record's current content).
+    /// Not part of `digest()`, so existing records keep their status.
+    var imageAssets: [ImageAsset] = []
+    var fontAssets: [FontAsset] = []
+    var resources: [ComponentLibraryResource] = []
 
     var isEmpty: Bool { definitions.isEmpty && colorTokens.isEmpty }
 
@@ -2559,6 +3058,13 @@ enum ComponentLibraryError: Error, Equatable, LocalizedError, Sendable {
     /// The component, then the reusable style stored outside the exported components.
     case usesReusableStyle(String, String)
     case dependsOnLibrary(String)
+    /// OD-050c D4 A: the component, then the font family marked "Editing only".
+    case fontNotTransferable(String, String)
+    /// OD-050c D5 A: the family of a face the project already has from another file.
+    case fontFaceConflict(String)
+    /// OD-050c D6 A: the component, then the file larger than 4 MiB.
+    case resourceTooLarge(String, String)
+    case tooManyResources
     case invalidContent
     case writeFailed
     case invalidFile
@@ -2589,16 +3095,20 @@ enum ComponentLibraryError: Error, Equatable, LocalizedError, Sendable {
         case .linksOutside(let name): "The component \u{201C}\(name)\u{201D} links to a page of this project, which other projects do not have. Link to a web address or remove the link to export it."
         case .usesReusableStyle(let name, let style): "The component \u{201C}\(name)\u{201D} uses the reusable style \u{201C}\(style)\u{201D}, which is stored outside the exported components. Libraries cannot include it yet; choose Unlink for that style on the component's layers in the Inspector to export it."
         case .dependsOnLibrary(let name): "These components use items from the imported library \u{201C}\(name)\u{201D}. Detach that library first to export them as your own."
+        case .fontNotTransferable(let name, let family): "The component \u{201C}\(name)\u{201D} uses the font \u{201C}\(family)\u{201D}, whose license is marked Editing only, so it can't travel in a library. Change its license setting in Project Fonts or choose another font. Nothing was exported."
+        case .fontFaceConflict(let family): "This project already has a \u{201C}\(family)\u{201D} face from another file. Nothing was imported; remove or rename that font first."
+        case .resourceTooLarge(let name, let file): "The component \u{201C}\(name)\u{201D} uses \u{201C}\(file)\u{201D}, which is larger than \(ComponentLibraryResource.maximumBytes / 1_048_576) MB. Use a smaller file to export it."
+        case .tooManyResources: "These components use more than \(ComponentLibraryResource.maximumCount) images and font files. Export fewer components."
         case .invalidContent: "The components could not be stored in a library. Nothing was exported."
         case .writeFailed: "The library file could not be written there. Choose another location and try again."
         case .invalidFile: "This file is not a valid SiteForge component library. Nothing was imported."
         case .unsupportedVersion(let version): "Component library format version \(version) is not supported by this build. Nothing changed."
-        case .fileTooLarge: "This library file is larger than \(ComponentLibraryFile.maximumBytes / 1_048_576) MB. Nothing was imported."
+        case .fileTooLarge: "This library file is larger than \(ComponentLibraryFile.maximumBytes / 1_048_576) MB (\(ComponentLibraryFile.maximumBytesWithoutResources / 1_048_576) MB without images or fonts). Nothing changed."
         case .ownLibrary: "This library was exported from this project. Its components are already here and editable."
         case .alreadyImported(let name): "The library \u{201C}\(name)\u{201D} is already imported. Use Update to change its version."
         case .tooManyLibraries: "This project already uses \(ComponentLibraryIndex.maximumImports) libraries. Detach one before importing another."
         case .recordTooLarge: "The project's library records would be larger than \(ComponentLibraryIndex.maximumIndexBytes / 1_024) KB. Detach a library you no longer update, then try again. Nothing changed."
-        case .identityConflict: "This project already contains some of these components or color tokens (for example a copy made before). Nothing was imported."
+        case .identityConflict: "This project already contains some of these components, color tokens, images or fonts (for example a copy made before, or the same file under another identity). Nothing was imported."
         case .notImported: "This file is a different library. Choose a version of the library you are updating."
         case .unchanged: "The project already has this version of the library."
         case .corrupt: "The project's library records are damaged. The document is unchanged; remove all library records to repair them."
@@ -2621,6 +3131,10 @@ enum ComponentLibraryError: Error, Equatable, LocalizedError, Sendable {
         case .linksOutside: "links-outside"
         case .usesReusableStyle: "uses-reusable-style"
         case .dependsOnLibrary: "depends-on-library"
+        case .fontNotTransferable: "font-not-transferable"
+        case .fontFaceConflict: "font-face-conflict"
+        case .resourceTooLarge: "resource-too-large"
+        case .tooManyResources: "too-many-resources"
         case .invalidContent: "invalid-content"
         case .writeFailed: "write-failed"
         case .invalidFile: "invalid-file"
@@ -2701,6 +3215,18 @@ struct ComponentLibraryDiagnosticRecord: Equatable, Sendable {
     let durationNanoseconds: UInt64
     let result: ProjectPackageDiagnosticResult
     let failureCategory: String?
+}
+
+/// SF-0906-004/005 (OD-046, ADR-0041): what the read-only rule protects for
+/// new commands. A project without library records yields empty copies, so
+/// it edits normally.
+enum ComponentLibraryProtection: Equatable, Sendable {
+    /// Readable records: the imported copies, with their library's name.
+    case copies(pages: [PageID: String], tokens: [ColorTokenID: String])
+    /// Damaged, unsupported or foreign records: the copies can no longer be
+    /// told apart, so every component definition and color token stays
+    /// protected until Remove All Library Records repairs the project.
+    case unverifiable(ComponentLibraryError)
 }
 
 /// Pure library operations. Imported definitions and tokens keep their stable
@@ -2786,6 +3312,53 @@ enum ComponentLibraries {
         return nil
     }
 
+    /// Reads the records once for the commit guard. Never treats unreadable
+    /// records as an empty protection set (audit finding 5).
+    static func protection(in package: ProjectPackage, documentID: DocumentID) -> ComponentLibraryProtection {
+        do {
+            let identifiers = protectedIdentifiers(in: try index(in: package, documentID: documentID))
+            return .copies(pages: identifiers.pages, tokens: identifiers.tokens)
+        } catch let error as ComponentLibraryError {
+            return .unverifiable(error)
+        } catch {
+            return .unverifiable(.corrupt)
+        }
+    }
+
+    /// The refusal message for a new command, or nil when it may commit.
+    /// Under unverifiable records, edits that leave every existing component
+    /// definition and color token unchanged still commit.
+    static func readOnlyViolationMessage(
+        from old: CanonicalDocument,
+        to new: CanonicalDocument,
+        under protection: ComponentLibraryProtection
+    ) -> String? {
+        switch protection {
+        case .copies(let pages, let tokens):
+            return readOnlyViolation(from: old, to: new, pages: pages, tokens: tokens)?.localizedDescription
+        case .unverifiable(let error):
+            let pages = Dictionary(old.componentDefinitions.map { ($0.id, "") }, uniquingKeysWith: { first, _ in first })
+            let tokens = Dictionary(old.colorTokens.map { ($0.id, "") }, uniquingKeysWith: { first, _ in first })
+            guard readOnlyViolation(from: old, to: new, pages: pages, tokens: tokens) != nil else { return nil }
+            return unverifiableRecordsMessage(error)
+        }
+    }
+
+    static func unverifiableRecordsMessage(_ error: ComponentLibraryError) -> String {
+        let reason: String
+        switch error {
+        case .unsupportedVersion(let version):
+            reason = "This project\u{2019}s component library records use format version \(version), which this build cannot read"
+        case .documentMismatch:
+            reason = "This project\u{2019}s component library records belong to a different document"
+        default:
+            reason = "This project\u{2019}s component library records are damaged"
+        }
+        return reason + ", so SiteForge cannot tell which components and color tokens are read-only library copies. "
+            + "Nothing changed. To edit components and color tokens, choose File > Component Libraries\u{2026} "
+            + "and then Remove All Library Records."
+    }
+
     static func content(of record: ComponentLibraryImport, in document: CanonicalDocument) -> ComponentLibraryContent {
         let pages = Set(record.definitionIDs)
         let tokens = Set(record.tokenIDs)
@@ -2823,8 +3396,12 @@ enum ComponentLibraries {
         from document: CanonicalDocument,
         in package: ProjectPackage,
         newLibraryID: ComponentLibraryID = ComponentLibraryID(),
-        at timestamp: ProjectTimestamp
+        at timestamp: ProjectTimestamp,
+        includingResources: Bool = false
     ) throws -> (package: ProjectPackage, data: Data, file: ComponentLibraryFile) {
+        // `includingResources` (OD-050c): images and project fonts the
+        // components use travel in a version 2 file; without it they are
+        // refused by name as before (a library without them is version 1).
         let name = try validatedName(draft)
         let index = try self.index(in: package, documentID: document.id)
         if let published = index?.published, version <= published.version {
@@ -2844,6 +3421,9 @@ enum ComponentLibraries {
             return ReusableStyleID(uuidString: String(parts[4]))
         })
         let styleNames = (try? CanonicalReusableStyleIndex(document: document))?.byID ?? [:]
+        let imagesByID = Dictionary(document.imageAssets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var carriedImages: [AssetID: (asset: ImageAsset, component: String)] = [:]
+        var carriedFamilies: [String: String] = [:]
         for definition in definitions {
             for node in definition.nodes {
                 if let style = CanonicalReusableStyleIndex.appliedIDs(node).first(where: { !carriedStyles.contains($0) }) {
@@ -2852,8 +3432,11 @@ enum ComponentLibraries {
                 if let target = CanonicalComponentReference.definitionID(for: node), let library = imported.pages[target] {
                     throw ComponentLibraryError.dependsOnLibrary(library)
                 }
-                guard CanonicalGraphReferences.assets(node).isEmpty else {
-                    throw ComponentLibraryError.usesImages(definition.name)
+                for assetID in CanonicalGraphReferences.assets(node) {
+                    guard includingResources, let image = imagesByID[assetID] else {
+                        throw ComponentLibraryError.usesImages(definition.name)
+                    }
+                    if carriedImages[assetID] == nil { carriedImages[assetID] = (asset: image, component: definition.name) }
                 }
                 // The carrier holds only definitions and tokens, so anything
                 // else a component needs is refused by name (SF-0906-004)
@@ -2866,7 +3449,15 @@ enum ComponentLibraries {
                 }
                 if let family = CanonicalTypography.resolved(for: node)?.family,
                    document.fontAssets.contains(where: { $0.family.caseInsensitiveCompare(family) == .orderedSame }) {
-                    throw ComponentLibraryError.usesProjectFonts(definition.name)
+                    guard includingResources else { throw ComponentLibraryError.usesProjectFonts(definition.name) }
+                    // D4 A: "License allows web embedding" and "Not confirmed" faces travel
+                    // with their declared rights; "Editing only" is refused by name.
+                    let faces = document.fontAssets.filter { $0.family.caseInsensitiveCompare(family) == .orderedSame }
+                    if let editorOnly = faces.first(where: { $0.rights == .editorOnly }) {
+                        throw ComponentLibraryError.fontNotTransferable(definition.name, editorOnly.family)
+                    }
+                    let key = family.lowercased()
+                    if carriedFamilies[key] == nil { carriedFamilies[key] = definition.name }
                 }
                 switch try? CanonicalLinkTarget.resolve(node) {
                 case .page(let pageID)? where pageID != definition.id,
@@ -2883,22 +3474,54 @@ enum ComponentLibraries {
         }
         let tokens = document.colorTokens.filter { used.contains($0.id) }
         let libraryID = index?.published?.libraryID ?? newLibraryID
-        let carrier = CanonicalDocument(
+        var carrier = CanonicalDocument(
             id: DocumentID(libraryID.rawValue),
             pages: BlankProjectDefaults.pages() + definitions,
             colorTokens: tokens
         )
+        // OD-050c: the carried images and every face of each carried family, in
+        // project order, with their bytes (D6 A: 4 MiB each, 64 files).
+        let images = document.imageAssets.filter { carriedImages[$0.id] != nil }
+        let fonts = document.fontAssets.filter { carriedFamilies[$0.family.lowercased()] != nil }
+        var resources: [ComponentLibraryResource] = []
+        if !images.isEmpty || !fonts.isEmpty {
+            guard images.count + fonts.count <= ComponentLibraryResource.maximumCount else {
+                throw ComponentLibraryError.tooManyResources
+            }
+            let descriptors = (try? ProjectResourceIndex.decode(from: package))?.resources ?? []
+            func carried(_ resourceID: ResourceID, component: String, filename: String) throws -> ComponentLibraryResource {
+                guard let descriptor = descriptors.first(where: { $0.id == resourceID }),
+                      let data = try? package.resourceData(for: descriptor) else {
+                    throw ComponentLibraryError.invalidContent
+                }
+                guard data.count <= ComponentLibraryResource.maximumBytes else {
+                    throw ComponentLibraryError.resourceTooLarge(component, filename)
+                }
+                return ComponentLibraryResource(descriptor: descriptor, data: data)
+            }
+            for image in images {
+                resources.append(try carried(image.resourceID, component: carriedImages[image.id]?.component ?? image.displayName,
+                                             filename: image.originalFilename))
+            }
+            for font in fonts {
+                resources.append(try carried(font.resourceID, component: carriedFamilies[font.family.lowercased()] ?? font.family,
+                                             filename: font.originalFilename))
+            }
+            carrier.imageAssets = images
+            carrier.fontAssets = fonts
+        }
         let carrierData: Data
         do { carrierData = try DocumentSerializer.encode(carrier) }
         catch { throw ComponentLibraryError.invalidContent }
         let file = ComponentLibraryFile(libraryID: libraryID, name: name, libraryVersion: version,
-                                        exportedAt: timestamp, document: carrierData)
+                                        exportedAt: timestamp, document: carrierData, resources: resources)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data: Data
         do { data = try encoder.encode(file) }
         catch { throw ComponentLibraryError.invalidContent }
-        guard data.count <= ComponentLibraryFile.maximumBytes else { throw ComponentLibraryError.fileTooLarge }
+        let limit = resources.isEmpty ? ComponentLibraryFile.maximumBytesWithoutResources : ComponentLibraryFile.maximumBytes
+        guard data.count <= limit else { throw ComponentLibraryError.fileTooLarge }
         let updated = ComponentLibraryIndex(
             documentID: document.id,
             published: ComponentLibraryPublication(libraryID: libraryID, name: name, version: version),
@@ -2917,8 +3540,11 @@ enum ComponentLibraries {
         do { header = try JSONDecoder().decode(Header.self, from: data) }
         catch { throw ComponentLibraryError.invalidFile }
         guard header.format == ComponentLibraryFile.formatIdentifier else { throw ComponentLibraryError.invalidFile }
-        guard header.version == ComponentLibraryFile.currentVersion else {
+        guard header.version == ComponentLibraryFile.currentVersion || header.version == ComponentLibraryFile.versionWithResources else {
             throw ComponentLibraryError.unsupportedVersion(header.version)
+        }
+        if header.version == ComponentLibraryFile.currentVersion, data.count > ComponentLibraryFile.maximumBytesWithoutResources {
+            throw ComponentLibraryError.fileTooLarge
         }
         let file: ComponentLibraryFile
         let carrier: CanonicalDocument
@@ -2933,11 +3559,114 @@ enum ComponentLibraries {
         guard (try? validatedName(file.name)) == file.name,
               file.exportedAt.date != nil,
               carrier.id.rawValue == file.libraryID.rawValue,
-              carrier.imageAssets.isEmpty,
-              !carrier.componentDefinitions.isEmpty else {
+              carrier.mediaAssets.isEmpty,
+              !carrier.componentDefinitions.isEmpty,
+              carriesExactly(file.resources, images: carrier.imageAssets, fonts: carrier.fontAssets) else {
             throw ComponentLibraryError.invalidFile
         }
-        return (file, ComponentLibraryContent(definitions: carrier.componentDefinitions, colorTokens: carrier.colorTokens))
+        return (file, ComponentLibraryContent(definitions: carrier.componentDefinitions, colorTokens: carrier.colorTokens,
+                                              imageAssets: carrier.imageAssets, fontAssets: carrier.fontAssets,
+                                              resources: file.resources))
+    }
+
+    /// OD-050c carrier rule: the carried images and fonts and the carried
+    /// files are one-to-one (same resource, size and hash), every file is
+    /// intact and within limits, identities are unique and sorted; a file
+    /// without resources carries no images or fonts.
+    static func carriesExactly(_ resources: [ComponentLibraryResource], images: [ImageAsset], fonts: [FontAsset]) -> Bool {
+        guard resources.count <= ComponentLibraryResource.maximumCount,
+              resources.map(\.id.description) == resources.map(\.id.description).sorted(),
+              Set(resources.map(\.id)).count == resources.count,
+              resources.allSatisfy(\.isIntact),
+              images.count + fonts.count == resources.count else { return false }
+        let byID = Dictionary(resources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let imagesMatch = images.allSatisfy { image in
+            guard let resource = byID[image.resourceID] else { return false }
+            return resource.sha256 == image.contentHash && resource.byteCount == image.byteCount
+        }
+        let fontsMatch = fonts.allSatisfy { font in
+            guard let resource = byID[font.resourceID] else { return false }
+            return resource.sha256 == font.contentHash && resource.byteCount == font.byteCount
+        }
+        return imagesMatch && fontsMatch && Set(images.map(\.resourceID) + fonts.map(\.resourceID)).count == resources.count
+    }
+
+    /// OD-050c import/update: the asset edits for carried images and fonts the
+    /// document does not have yet. Identical items (same identity and file)
+    /// are reused; the same identity with other content is an identity
+    /// conflict; a font face (family, weight, style) the project already has
+    /// from another file is refused (D5 A); the same face from the same file
+    /// is shared.
+    static func assetCommands(for content: ComponentLibraryContent, into document: CanonicalDocument) throws -> [DocumentCommand] {
+        let newImages = try installedImages(content, into: document)
+        let newFonts = try installedFonts(content, into: document)
+        var commands = newImages.enumerated().map {
+            DocumentCommand.insertImageAsset(InsertImageAssetCommand(asset: $0.element, index: document.imageAssets.count + $0.offset))
+        }
+        if !newFonts.isEmpty {
+            commands.append(.setFontAssets(SetFontAssetsCommand(documentID: document.id, fontAssets: document.fontAssets + newFonts)))
+        }
+        return commands
+    }
+
+    /// The carried files the asset edits need staged in the package.
+    static func resourcesToInstall(_ content: ComponentLibraryContent, into document: CanonicalDocument) throws -> [ComponentLibraryResource] {
+        let needed = Set(try installedImages(content, into: document).map(\.resourceID)
+            + installedFonts(content, into: document).map(\.resourceID))
+        return content.resources.filter { needed.contains($0.id) }
+    }
+
+    private static func usedResourceIDs(_ document: CanonicalDocument) -> Set<ResourceID> {
+        Set(document.imageAssets.map(\.resourceID) + document.fontAssets.map(\.resourceID) + document.mediaAssets.map(\.resourceID))
+    }
+
+    private static func installedImages(_ content: ComponentLibraryContent, into document: CanonicalDocument) throws -> [ImageAsset] {
+        let existing = Dictionary(document.imageAssets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let resources = usedResourceIDs(document)
+        var result: [ImageAsset] = []
+        for image in content.imageAssets {
+            if let current = existing[image.id] {
+                guard current.contentHash == image.contentHash, current.resourceID == image.resourceID else {
+                    throw ComponentLibraryError.identityConflict
+                }
+                continue
+            }
+            // Review R12-F1: the same file under another identity would duplicate its content hash
+            // (document validation refuses that); refuse it as a library conflict before anything is staged.
+            guard !resources.contains(image.resourceID),
+                  !document.imageAssets.contains(where: { $0.contentHash == image.contentHash }) else {
+                throw ComponentLibraryError.identityConflict
+            }
+            result.append(image)
+        }
+        return result
+    }
+
+    private static func installedFonts(_ content: ComponentLibraryContent, into document: CanonicalDocument) throws -> [FontAsset] {
+        let existing = Dictionary(document.fontAssets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let resources = usedResourceIDs(document)
+        var result: [FontAsset] = []
+        for font in content.fontAssets {
+            if let current = existing[font.id] {
+                guard current.contentHash == font.contentHash, current.resourceID == font.resourceID else {
+                    throw ComponentLibraryError.identityConflict
+                }
+                continue
+            }
+            if let face = document.fontAssets.first(where: {
+                $0.family.caseInsensitiveCompare(font.family) == .orderedSame && $0.weight == font.weight && $0.style == font.style
+            }) {
+                guard face.contentHash == font.contentHash else { throw ComponentLibraryError.fontFaceConflict(font.family) }
+                continue
+            }
+            // Review R12-F1: same file as another face already in the project (content hashes are unique).
+            guard !resources.contains(font.resourceID),
+                  !document.fontAssets.contains(where: { $0.contentHash == font.contentHash }) else {
+                throw ComponentLibraryError.identityConflict
+            }
+            result.append(font)
+        }
+        return result
     }
 
     /// One command that adds the library's definitions (after every page) and
@@ -2962,7 +3691,9 @@ enum ComponentLibraries {
               content.colorTokens.allSatisfy({ !tokenIDs.contains($0.id) }) else {
             throw ComponentLibraryError.identityConflict
         }
-        var commands = content.definitions.enumerated().map {
+        // OD-050c: carried images and fonts first, so the inserted components find them.
+        var commands = try assetCommands(for: content, into: document)
+        commands += content.definitions.enumerated().map {
             DocumentCommand.insertPage(InsertPageCommand(page: $0.element, index: document.pages.count + $0.offset))
         }
         if !content.colorTokens.isEmpty {
@@ -3040,7 +3771,8 @@ enum ComponentLibraries {
         }
         let record = index.imported[position]
         let current = self.content(of: record, in: document)
-        var commands: [DocumentCommand] = []
+        // OD-050c: images and fonts the new version carries that the document lacks.
+        var commands: [DocumentCommand] = try assetCommands(for: content, into: document)
         if current.definitions != content.definitions {
             commands += current.definitions.reversed().map { DocumentCommand.removePage(RemovePageCommand(pageID: $0.id)) }
             // Keep the library's place in the page list (its first component).
@@ -3094,6 +3826,56 @@ enum ComponentLibraries {
             optionalMembers: package.optionalMembers.filter { !$0.path.hasPrefix(ComponentLibraryIndex.memberPrefix) },
             compatibility: package.compatibility
         )
+    }
+
+    /// Review R21-F1 (OD-167): the upgrade to document schema 29 turns Design
+    /// padding in imported definitions into Inner spacing, so the copies no
+    /// longer have the digest recorded at import and their row would say
+    /// Changed. For each record whose pre-upgrade copies (read from the stored
+    /// document bytes, without the upgrade) match a known version, that
+    /// version's digest is re-recorded from the upgraded copies (durable on the
+    /// next Save; the migration backup keeps the original). The package is
+    /// returned unchanged when nothing matches or the records can't be read.
+    static func recordingUpgradedDigests(in package: ProjectPackage, legacyDocument: Data) -> ProjectPackage {
+        guard let records = try? Self.index(in: package, documentID: package.document.id),
+              let legacy = storedContentDocument(legacyDocument, id: package.document.id) else { return package }
+        var imported: [ComponentLibraryImport] = []
+        var changed = false
+        for record in records.imported {
+            let before = content(of: record, in: legacy).digest()
+            let after = content(of: record, in: package.document).digest()
+            let matchesKnownVersion = record.knownVersions.contains { $0.contentDigest == before }
+            guard before != after, matchesKnownVersion else {
+                imported.append(record)
+                continue
+            }
+            changed = true
+            let known = record.knownVersions.map { version in
+                version.contentDigest == before
+                    ? ComponentLibraryKnownVersion(version: version.version, contentDigest: after) : version
+            }
+            imported.append(ComponentLibraryImport(libraryID: record.libraryID, name: record.name, version: record.version,
+                                                   importedAt: record.importedAt, definitionIDs: record.definitionIDs,
+                                                   tokenIDs: record.tokenIDs, knownVersions: known))
+        }
+        guard changed else { return package }
+        let updated = ComponentLibraryIndex(documentID: records.documentID, published: records.published, imported: imported)
+        return (try? replacing(updated, in: package)) ?? package
+    }
+
+    /// The pages and color tokens of stored document bytes exactly as they
+    /// were written (no schema upgrade), or nil when they can't be read.
+    static func storedContentDocument(_ data: Data, id: DocumentID) -> CanonicalDocument? {
+        guard let stored = try? JSONDecoder().decode(StoredContent.self, from: data) else { return nil }
+        return CanonicalDocument(id: id, pages: stored.document.pages, colorTokens: stored.document.colorTokens)
+    }
+
+    private struct StoredContent: Decodable {
+        struct Body: Decodable {
+            let pages: [DocumentPage]
+            let colorTokens: [LocalColorToken]
+        }
+        let document: Body
     }
 
     private static func replacing(_ index: ComponentLibraryIndex, in package: ProjectPackage) throws -> ProjectPackage {

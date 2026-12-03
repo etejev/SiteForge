@@ -67,8 +67,23 @@ struct PageEditIdentity: Equatable {
     let pageID: PageID
 }
 
+/// R3-F05 (ADR-0165 / OD-165 D3): the New Page sheet's header and footer
+/// choice. `.site` uses the site header and footer when the site has them
+/// (otherwise the page is blank, as before); `.none` starts without them.
+enum NewPageChrome: String, CaseIterable, Sendable {
+    case site
+    case none
+
+    var title: String {
+        switch self {
+        case .site: "Site"
+        case .none: "None"
+        }
+    }
+}
+
 enum PageEdit {
-    case create(name: String, route: String)
+    case create(name: String, route: String, chrome: NewPageChrome = .site)
     case rename(String)
     case route(String)
     case duplicate
@@ -95,13 +110,31 @@ struct PreparedPageEdit {
 /// Shared by whole-page duplication and independent page-chrome copies.
 /// Ownership and internal destinations are remapped; external references remain
 /// explicit same-project references, never guesses based on names.
+/// ADR-0165: how `CanonicalPageGraphClone` allocates identities. Editing
+/// paths keep `.random` (independent copies). Site chrome output uses
+/// `.deterministic`: each identity derives from the namespace (the published
+/// page) and the source identity, so the same input always yields the same
+/// clone and different pages never share an identity.
+enum CloneIdentitySource: Equatable, Sendable {
+    case random
+    case deterministic(namespace: UUID)
+
+    func identity(_ kind: String, _ source: String) -> UUID {
+        switch self {
+        case .random: UUID()
+        case .deterministic(let namespace):
+            DocumentPage.deterministicUUID(namespace: namespace, label: "site-chrome.\(kind).\(source)")
+        }
+    }
+}
+
 enum CanonicalPageGraphClone {
     struct Result { let nodes: [DocumentNode]; let nodeIDs: [NodeID: NodeID] }
     static func prepare(page: DocumentPage, included: Set<NodeID>? = nil,
                         destinationPageID: PageID, destinationParent: NodeID? = nil,
-                        preservePageLinks: Bool = false) throws -> Result {
+                        preservePageLinks: Bool = false, identity: CloneIdentitySource = .random) throws -> Result {
         let source = page.nodes.filter { included?.contains($0.id) ?? true }
-        let ids = Dictionary(uniqueKeysWithValues: source.map { ($0.id, NodeID()) })
+        let ids = Dictionary(uniqueKeysWithValues: source.map { ($0.id, NodeID(identity.identity("node", $0.id.description))) })
         let nodes = try source.map { node -> DocumentNode in
             try Task.checkCancellation()
             let parent: NodeParent
@@ -115,8 +148,10 @@ enum CanonicalPageGraphClone {
             var layerIDs: [String: String] = [:], stopIDs: [String: [String: String]] = [:]
             if case .layers(let layers) = try CanonicalFillLayerCodec.decodeLayers(for: node) {
                 for layer in layers {
-                    layerIDs[layer.id.description] = FillLayerID().description
-                    stopIDs[layer.id.description] = Dictionary(uniqueKeysWithValues: layer.stops.map { ($0.id.description, GradientStopID().description) })
+                    layerIDs[layer.id.description] = FillLayerID(identity.identity("fill-layer", layer.id.description)).description
+                    stopIDs[layer.id.description] = Dictionary(uniqueKeysWithValues: layer.stops.map { stop in
+                        (stop.id.description, GradientStopID(identity.identity("gradient-stop", layer.id.description + "." + stop.id.description)).description)
+                    })
                 }
             }
             let targetNode = node.insertionStringProperty(CanonicalLinkTarget.namespace + "nodeID").flatMap(NodeID.init(uuidString:))
@@ -133,7 +168,8 @@ enum CanonicalPageGraphClone {
                     value = .string(mapped.description)
                 } else if key == CanonicalEventGraph.interactionsKey {
                     value = CanonicalEventGraph.remappingTargets(value, nodeMap: ids,
-                        pageMap: preservePageLinks ? [:] : [page.id: destinationPageID])
+                        pageMap: preservePageLinks ? [:] : [page.id: destinationPageID],
+                        freshIdentity: identity == .random)  // review R3-F03: deterministic output keeps interaction ids
                 } else if CanonicalComponentAction.overrideID(key) != nil, case .string(let raw) = value,
                           let target = CanonicalComponentAction.decode(raw) {
                     switch target {
@@ -144,10 +180,14 @@ enum CanonicalPageGraphClone {
                     default: break
                     }
                 } else if key == CanonicalFormField.optionsKey, case .string(let raw) = value {
-                    value = .string(try CanonicalFormSelectOptions.remappingStableIDs(in: raw))
+                    value = .string(try CanonicalFormSelectOptions.remappingStableIDs(in: raw, newID: {
+                        identity.identity("form-option", node.id.description + "." + $0.uuidString.lowercased())
+                    }))
                 } else if key.hasPrefix(CanonicalFluidValueCodec.namespace + "."), case .string(let raw) = value,
                           let target = FluidValueTarget(rawValue: String(key.dropFirst(CanonicalFluidValueCodec.namespace.count + 1))) {
-                    value = .string(try CanonicalFluidValueCodec.remappingStableID(in: raw, target: target))
+                    value = .string(try CanonicalFluidValueCodec.remappingStableID(in: raw, target: target, newID: {
+                        identity.identity("fluid-value", node.id.description + "." + $0.uuidString.lowercased())
+                    }))
                 }
                 if key.hasPrefix(CanonicalFillLayerCodec.namespaceRoot + ".") {
                     var parts = key.split(separator: ".").map(String.init)
@@ -161,7 +201,8 @@ enum CanonicalPageGraphClone {
                     if parts.count > 6, parts[5] == "stop" { parts[6] = stopIDs[oldLayer]?[parts[6]] ?? parts[6] }
                     key = parts.joined(separator: ".")
                 }
-                return .init(key: .init(rawValue: key), value: value, origin: property.origin)
+                return .init(id: PropertyID(identity.identity("property", property.id.description)),
+                             key: .init(rawValue: key), value: value, origin: property.origin)
             }
             guard let id = ids[node.id], node.childIDs.allSatisfy({ ids[$0] != nil }) else { throw PageAuthoringError.stale }
             return .init(id: id, kind: node.kind, name: node.name, parent: parent,
@@ -223,7 +264,7 @@ struct PageChromeCopyRegistry {
     static let maximumSubtreeNodes = 10_000
     static let maximumDefinitions = 256
     static func sourceRoles(_ page: DocumentPage) -> [PageFlowRole: NodeID] {
-        guard page.role != .componentDefinition, page.rootNodeIDs.count == 1,
+        guard page.role.isWebsiteRoute, page.rootNodeIDs.count == 1,
               let root = page.nodes.first(where: { $0.id == page.rootNodeIDs[0] }) else { return [:] }
         var result: [PageFlowRole: NodeID] = [:]
         for role in roles {
@@ -233,14 +274,17 @@ struct PageChromeCopyRegistry {
         return result
     }
     static func targets(document: CanonicalDocument, sourcePageID: PageID) -> [PageChromeCopyTarget] {
-        document.pages.filter { $0.id != sourcePageID }.map { page in
+        // ADR-0165: the site chrome graph is not a page; a role a page takes
+        // from the site counts as existing (add-missing never replaces it).
+        document.pages.filter { $0.id != sourcePageID && $0.role != .siteChrome }.map { page in
             let root = page.rootNodeIDs.first.flatMap { id in page.nodes.first { $0.id == id } }
             let reason: String?
             if page.role == .componentDefinition || page.role == .notFound { reason = "Protected/non-website destination" }
             else if page.rootNodeIDs.count != 1 || root?.kind != .frame { reason = "Requires one existing page root" }
             else if root?.selectionBooleanProperty("locked") == true || root?.selectionBooleanProperty("hidden") == true { reason = "Unlock and show the page root first" }
             else { reason = nil }
-            return .init(id: page.id, name: page.name, existingRoles: Set(sourceRoles(page).keys), disabledReason: reason)
+            let siteRoles = CanonicalSiteChrome.roles.filter { CanonicalSiteChrome.usesSite($0, page: page) }
+            return .init(id: page.id, name: page.name, existingRoles: Set(sourceRoles(page).keys).union(siteRoles), disabledReason: reason)
         }
     }
     static func subtree(_ roots: [NodeID], page: DocumentPage) throws -> Set<NodeID> {
@@ -282,7 +326,7 @@ struct PageChromeCopyRegistry {
         guard request.documentID == document.id, request.revision == document.revision, document.revision < UInt64.max - 1,
               let source = document.pages.first(where: { $0.id == request.sourcePageID }),
               request.sourceRoles == Self.sourceRoles(source) else { throw PageChromeCopyError.stale }
-        guard source.role != .componentDefinition && source.role != .notFound else { throw PageChromeCopyError.unavailable }
+        guard source.role.isWebsiteRoute && source.role != .notFound else { throw PageChromeCopyError.unavailable }
         guard !request.roles.isEmpty, request.roles.isSubset(of: Set(Self.roles)),
               request.roles.allSatisfy({ request.sourceRoles[$0] != nil }) else { throw PageChromeCopyError.missingSource }
         guard !request.targetPageIDs.isEmpty else { throw PageChromeCopyError.noTargets }
@@ -364,13 +408,19 @@ struct PageCommandRegistry {
             return route
         }
         switch edit {
-        case .create(let name, let rawRoute):
+        case .create(let name, let rawRoute, let chrome):
             let route = try StaticPagePolicy.route(rawRoute)
             guard !document.pages.contains(where: { $0.route.rawValue.lowercased() == route.rawValue }) else {
                 throw PageAuthoringError.collision
             }
-            let created = DocumentPage.minimum(name: try StaticPagePolicy.name(name), route: route.rawValue,
+            var created = DocumentPage.minimum(name: try StaticPagePolicy.name(name), route: route.rawValue,
                                                role: .standard, provenance: .authored)
+            // ADR-0165 (OD-165 D3): a new page uses the site header and footer
+            // when the site has them; otherwise it stays blank, as before.
+            // "None" (R3-F05) starts the page without them.
+            for role in CanonicalSiteChrome.roles where chrome == .site && CanonicalSiteChrome.siteRoot(role, in: document) != nil {
+                if let property = CanonicalSiteChrome.siteModeProperty(role) { created.nodes[0].properties.append(property) }
+            }
             return .init(command: .insertPage(.init(page: created, index: document.pages.count)), selectedPageID: created.id)
         case .rename(let draft):
             let name = try StaticPagePolicy.name(draft)
@@ -392,10 +442,11 @@ struct PageCommandRegistry {
             let guides = document.guides.filter { $0.pageID == page.id }
             let commands = guides.map { DocumentCommand.removeGuide(.init(guideID: $0.id)) }
                 + [.removePage(.init(pageID: page.id))]
-            let destination = document.pages.first { $0.id != page.id }?.id
+            let destination = document.pages.first { $0.id != page.id && $0.role != .siteChrome }?.id
             guard let destination else { throw PageAuthoringError.protectedPage }
             return .init(command: .batch(commands), selectedPageID: destination)
         case .duplicate, .duplicateNamed:
+            guard page.role != .siteChrome else { throw PageAuthoringError.protectedPage }
             let copyName: String
             let copyRoute: String
             if case .duplicateNamed(let name, let route) = edit {
@@ -449,6 +500,192 @@ struct PageCommandRegistry {
     }
 }
 
+/// Lane C4 (owner decision 2026-12-01 3:14 PM EST): typed layer commands for
+/// the layer context menu and the Inspector name field. Every prepared edit is
+/// one `DocumentCommand`, so one `DocumentSession.execute` is one history entry.
+/// Lock reuses the existing `locked` node property (set to true; Unlock removes
+/// it); Rename writes `DocumentNode.name` through `DocumentCommand.renameNode`.
+/// A page that uses the site header or footer edits it in place (ADR-0165 D4):
+/// the prepared command then addresses the site chrome graph.
+enum LayerEdit: Equatable, Sendable {
+    case rename(NodeID, name: String)
+    case setLocked([NodeID], locked: Bool)
+}
+
+enum LayerEditError: Error, Equatable, LocalizedError {
+    case cancelled
+    case missingPage
+    case missingNode
+    case noTargets
+    case invalidName
+    case unchangedName
+    case unchangedLock(locked: Bool)
+    case navigationLink
+    case pageStructure
+    case componentInstance
+    case siteChromeGraphRoot
+    case siteChromeElsewhere
+    case mixedGraphs
+    case rejected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .cancelled: "The layer edit was cancelled. Nothing changed."
+        case .missingPage: "The page is no longer available. Nothing changed."
+        case .missingNode: "The layer no longer exists on this page. Nothing changed."
+        case .noTargets: "Choose a layer first. Nothing changed."
+        case .invalidName: "Enter a layer name of 1–256 UTF-8 bytes without control characters. Nothing changed."
+        case .unchangedName: "The layer already has that name. Nothing changed."
+        case .unchangedLock(let locked):
+            locked ? "The layer is already locked. Nothing changed." : "The layer is already unlocked. Nothing changed."
+        case .navigationLink:
+            "This navigation link is managed by its Header or Footer. Edit links in the Header or Footer settings. Nothing changed."
+        case .pageStructure: "The page structure can't be renamed or locked. Nothing changed."
+        case .componentInstance: "A component instance uses its component's name. Rename the component instead. Nothing changed."
+        case .siteChromeGraphRoot: "The site header and footer container can't be renamed or locked. Nothing changed."
+        case .siteChromeElsewhere:
+            "This object belongs to the shared site header or footer, which this page doesn't use. Edit it on a page that uses it. Nothing changed."
+        case .mixedGraphs: "Lock or unlock objects of one page, or of the shared site header and footer, at a time. Nothing changed."
+        case .rejected(let reason): reason.hasSuffix("Nothing changed.") ? reason : reason + " Nothing changed."
+        }
+    }
+}
+
+struct PreparedLayerEdit: Equatable {
+    let command: DocumentCommand
+    /// The page the command addresses: the requested page, or the site chrome
+    /// graph when the object is shared site header/footer content.
+    let pageID: PageID
+    let title: String
+    let announcement: String
+    let nodeIDs: [NodeID]
+}
+
+struct LayerCommandRegistry {
+    static let lockedKey = "locked"
+
+    /// Builds the command and checks it against the kernel (one transaction).
+    func prepare(_ edit: LayerEdit, pageID: PageID, in document: CanonicalDocument,
+                 cancelled: Bool = false) throws -> PreparedLayerEdit {
+        guard !cancelled else { throw LayerEditError.cancelled }
+        let prepared = try Self.plan(edit, pageID: pageID, in: document)
+        let availability = CommandRegistry().availability(for: prepared.command, in: document)
+        if let reason = availability.disabledReason { throw LayerEditError.rejected(reason) }
+        return prepared
+    }
+
+    /// Cheap refusal text for menus and fields (no document validation); nil
+    /// when Rename can be offered for the object.
+    static func renameRefusal(nodeID: NodeID, pageID: PageID, in document: CanonicalDocument) -> String? {
+        do {
+            let (page, node) = try target(nodeID, pageID: pageID, in: document)
+            return renameRefusalError(node, on: page)?.errorDescription
+        } catch {
+            return (error as? LayerEditError)?.errorDescription ?? LayerEditError.missingNode.errorDescription
+        }
+    }
+
+    /// Cheap refusal text for the Lock/Unlock menu item; nil when it can be offered.
+    static func lockRefusal(nodeIDs: [NodeID], locked: Bool, pageID: PageID,
+                            in document: CanonicalDocument) -> String? {
+        do {
+            _ = try plan(.setLocked(nodeIDs, locked: locked), pageID: pageID, in: document)
+            return nil
+        } catch {
+            return (error as? LayerEditError)?.errorDescription ?? LayerEditError.missingNode.errorDescription
+        }
+    }
+
+    /// The command without the kernel availability check (cheap; menus and tests).
+    static func plan(_ edit: LayerEdit, pageID: PageID,
+                     in document: CanonicalDocument) throws -> PreparedLayerEdit {
+        switch edit {
+        case .rename(let nodeID, name: let draft):
+            let (page, node) = try target(nodeID, pageID: pageID, in: document)
+            if let refusal = renameRefusalError(node, on: page) { throw refusal }
+            let name: String
+            do { name = try StaticPagePolicy.name(draft) } catch { throw LayerEditError.invalidName }
+            guard name != node.name else { throw LayerEditError.unchangedName }
+            let command = DocumentCommand.renameNode(RenameNodeCommand(pageID: page.id, nodeID: node.id, name: name))
+            return PreparedLayerEdit(command: command, pageID: page.id, title: "Rename Layer",
+                                     announcement: "Renamed \(node.name) to \(name)\(sharedSuffix(page, in: document)).",
+                                     nodeIDs: [node.id])
+        case .setLocked(let requested, locked: let locked):
+            var seen = Set<NodeID>()
+            let nodeIDs = requested.filter { seen.insert($0).inserted }
+            guard !nodeIDs.isEmpty else { throw LayerEditError.noTargets }
+            var commands: [DocumentCommand] = []
+            var changed: [DocumentNode] = []
+            var targetPage: DocumentPage?
+            for nodeID in nodeIDs {
+                let (page, node) = try target(nodeID, pageID: pageID, in: document)
+                if let previous = targetPage, previous.id != page.id { throw LayerEditError.mixedGraphs }
+                targetPage = page
+                // Unlock stays available everywhere so a locked object can always be recovered.
+                if locked, let refusal = commonRefusal(node, on: page) { throw refusal }
+                let stored = node.properties.filter { $0.key.rawValue == lockedKey }
+                if locked {
+                    guard !node.selectionBooleanProperty(lockedKey) else { continue }
+                    let property = NodeProperty(id: stored.first?.id ?? PropertyID(), key: PropertyKey(rawValue: lockedKey),
+                                                value: .boolean(true), origin: .authored)
+                    commands.append(.setProperty(SetPropertyCommand(pageID: page.id, nodeID: node.id, property: property)))
+                } else {
+                    guard node.selectionBooleanProperty(lockedKey) else { continue }
+                    for property in stored {
+                        commands.append(.removeProperty(RemovePropertyCommand(pageID: page.id, nodeID: node.id,
+                                                                              propertyID: property.id)))
+                    }
+                }
+                changed.append(node)
+            }
+            guard let page = targetPage, !commands.isEmpty else { throw LayerEditError.unchangedLock(locked: locked) }
+            let command = commands.count == 1 ? commands[0] : DocumentCommand.batch(commands)
+            let noun = changed.count == 1 ? changed[0].name : "\(changed.count) layers"
+            let title = (locked ? "Lock " : "Unlock ") + (changed.count == 1 ? "Layer" : "Layers")
+            return PreparedLayerEdit(command: command, pageID: page.id, title: title,
+                                     announcement: "\(locked ? "Locked" : "Unlocked") \(noun)\(sharedSuffix(page, in: document)).",
+                                     nodeIDs: changed.map(\.id))
+        }
+    }
+
+    private static func target(_ nodeID: NodeID, pageID: PageID,
+                               in document: CanonicalDocument) throws -> (DocumentPage, DocumentNode) {
+        guard let page = document.pages.first(where: { $0.id == pageID }) else { throw LayerEditError.missingPage }
+        if let node = page.nodes.first(where: { $0.id == nodeID }) { return (page, node) }
+        guard let graph = CanonicalSiteChrome.graph(in: document), graph.id != page.id,
+              let node = graph.nodes.first(where: { $0.id == nodeID }) else { throw LayerEditError.missingNode }
+        // Review R3-F10: the graph root belongs to no role; name it instead of "elsewhere".
+        if graph.rootNodeIDs.contains(nodeID) { throw LayerEditError.siteChromeGraphRoot }
+        let role = CanonicalSiteChrome.roles.first { candidate in
+            guard let root = CanonicalSiteChrome.siteRoot(candidate, in: document) else { return false }
+            return CanonicalSiteChrome.subtreeIDs(root.id, in: graph).contains(nodeID)
+        }
+        guard let role, CanonicalSiteChrome.usesSite(role, page: page) else { throw LayerEditError.siteChromeElsewhere }
+        return (graph, node)
+    }
+
+    private static func commonRefusal(_ node: DocumentNode, on page: DocumentPage) -> LayerEditError? {
+        if page.role == .siteChrome, page.rootNodeIDs.contains(node.id) { return .siteChromeGraphRoot }
+        // Same rule as the Layers "page structure" row (WorkspaceShellModel selection targets).
+        if page.rootNodeIDs.contains(node.id), node.insertionGeometry == nil { return .pageStructure }
+        if CanonicalPageFlow.isNavigationLink(node) { return .navigationLink }
+        return nil
+    }
+
+    private static func renameRefusalError(_ node: DocumentNode, on page: DocumentPage) -> LayerEditError? {
+        if let refusal = commonRefusal(node, on: page) { return refusal }
+        // OD-034: Rename Component keeps every instance's name equal to the component's.
+        if CanonicalComponentReference.definitionID(for: node) != nil { return .componentInstance }
+        return nil
+    }
+
+    private static func sharedSuffix(_ page: DocumentPage, in document: CanonicalDocument) -> String {
+        guard page.role == .siteChrome else { return "" }
+        let count = Set(CanonicalSiteChrome.usage(document).values.flatMap { $0 }).count
+        return " in the shared site header and footer, used on \(count) page\(count == 1 ? "" : "s")"
+    }
+}
+
 enum CommandName: String, CaseIterable, Codable, Sendable {
     case insertPage = "document.page.insert"
     case removePage = "document.page.remove"
@@ -458,6 +695,7 @@ enum CommandName: String, CaseIterable, Codable, Sendable {
     case insertNode = "document.node.insert"
     case removeNode = "document.node.remove"
     case moveNode = "document.node.move"
+    case renameNode = "document.node.rename"
     case setProperty = "document.property.set"
     case removeProperty = "document.property.remove"
     case insertGuide = "document.guide.insert"
@@ -509,6 +747,13 @@ struct RemovePageCommand: Codable, Equatable, Sendable {
 
 struct RenamePageCommand: Codable, Equatable, Sendable {
     let pageID: PageID
+    let name: String
+}
+
+/// Lane C4: renames one layer (`DocumentNode.name`); the inverse restores the previous name.
+struct RenameNodeCommand: Codable, Equatable, Sendable {
+    let pageID: PageID
+    let nodeID: NodeID
     let name: String
 }
 
@@ -743,6 +988,7 @@ indirect enum DocumentCommand: Codable, Equatable, Sendable {
     case insertNode(InsertNodeCommand)
     case removeNode(RemoveNodeCommand)
     case moveNode(MoveNodeCommand)
+    case renameNode(RenameNodeCommand)
     case setProperty(SetPropertyCommand)
     case removeProperty(RemovePropertyCommand)
     case insertGuide(InsertGuideCommand)
@@ -783,6 +1029,7 @@ indirect enum DocumentCommand: Codable, Equatable, Sendable {
         case .insertNode: .insertNode
         case .removeNode: .removeNode
         case .moveNode: .moveNode
+        case .renameNode: .renameNode
         case .setProperty: .setProperty
         case .removeProperty: .removeProperty
         case .insertGuide: .insertGuide
@@ -823,6 +1070,8 @@ indirect enum DocumentCommand: Codable, Equatable, Sendable {
             case .page: [command.pageID.commandTarget, command.nodeID.commandTarget]
             case .node(let parentID): [command.pageID.commandTarget, command.nodeID.commandTarget, parentID.commandTarget]
             }
+        case .renameNode(let command):
+            [command.pageID.commandTarget, command.nodeID.commandTarget]
         case .setProperty(let command):
             [
                 command.pageID.commandTarget,
@@ -917,6 +1166,7 @@ struct CommandRegistry {
             CommandDescriptor(name: .insertNode, title: "Insert Node", mutatesDocument: true),
             CommandDescriptor(name: .removeNode, title: "Remove Node", mutatesDocument: true),
             CommandDescriptor(name: .moveNode, title: "Move Node", mutatesDocument: true),
+            CommandDescriptor(name: .renameNode, title: "Rename Layer", mutatesDocument: true),
             CommandDescriptor(name: .setProperty, title: "Set Property", mutatesDocument: true),
             CommandDescriptor(name: .removeProperty, title: "Remove Property", mutatesDocument: true),
             CommandDescriptor(name: .insertGuide, title: "Add Guide", mutatesDocument: true),
@@ -926,7 +1176,7 @@ struct CommandRegistry {
             CommandDescriptor(name: .updateImageAsset, title: "Edit Image Asset", mutatesDocument: true),
             CommandDescriptor(name: .removeImageAsset, title: "Delete Image Asset", mutatesDocument: true),
             CommandDescriptor(name: .setColorTokens, title: "Edit Color Tokens", mutatesDocument: true),
-            CommandDescriptor(name: .setWebsiteMetadata, title: "Edit Site Settings", mutatesDocument: true),
+            CommandDescriptor(name: .setWebsiteMetadata, title: "Edit Website Settings", mutatesDocument: true),
             CommandDescriptor(name: .setProjectPreferences, title: "Edit Project Preferences", mutatesDocument: true),
             CommandDescriptor(name: .setCollections, title: "Edit Collections", mutatesDocument: true),
             CommandDescriptor(name: .setFontAssets, title: "Edit Fonts", mutatesDocument: true),
@@ -1048,6 +1298,15 @@ struct CommandRegistry {
             guard (0...count).contains(value.index) else { return .disabled(reason: "The destination insertion position is no longer valid.") }
             return validationAvailability(afterApplying: command, to: document)
 
+        case .renameNode(let value):
+            guard document.node(pageID: value.pageID, nodeID: value.nodeID) != nil else {
+                return .disabled(reason: "The layer no longer exists on this page.")
+            }
+            guard !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .disabled(reason: "Layer names cannot be empty.")
+            }
+            return validationAvailability(afterApplying: command, to: document)
+
         case .setProperty(let value):
             guard let node = document.node(pageID: value.pageID, nodeID: value.nodeID) else {
                 return .disabled(reason: "The property owner no longer exists on this page.")
@@ -1128,7 +1387,7 @@ struct CommandRegistry {
                 return .disabled(reason: "The image asset no longer exists.")
             }
             guard document.websiteMetadata?.faviconAssetID != value.assetID else {
-                return .disabled(reason: "This image is the site favicon. Choose another favicon or remove it in Site Settings before deleting this asset.")
+                return .disabled(reason: "This image is the site favicon. Choose another favicon or remove it in Website Settings before deleting this asset.")
             }
             guard document.websiteMetadata?.socialImageAssetID != value.assetID else {
                 return .disabled(reason: "This image is the site's social image. Choose another one or remove it in Website Settings before deleting this asset.")
@@ -1378,6 +1637,16 @@ struct CommandRegistry {
             return CommandMutation(inverse: .moveNode(MoveNodeCommand(
                 pageID: value.pageID, nodeID: value.nodeID, destination: sourceParent, index: inverseIndex
             )))
+
+        case .renameNode(let value):
+            guard let location = document.nodeLocation(pageID: value.pageID, nodeID: value.nodeID) else {
+                throw CommandExecutionError.disabled("The layer no longer exists.")
+            }
+            let previousName = document.pages[location.page].nodes[location.node].name
+            document.pages[location.page].nodes[location.node].name = value.name
+            return CommandMutation(
+                inverse: .renameNode(RenameNodeCommand(pageID: value.pageID, nodeID: value.nodeID, name: previousName))
+            )
 
         case .setProperty(let value):
             guard let location = document.nodeLocation(pageID: value.pageID, nodeID: value.nodeID) else {
@@ -1812,8 +2081,8 @@ final class DocumentSession: ObservableObject {
 
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
-    var nextUndoLabel: String? { undoStack.last?.label }
-    var nextRedoLabel: String? { redoStack.last?.label }
+    var nextUndoLabel: String? { undoStack.last.map { labelOverrides[$0.id] ?? $0.label } }
+    var nextRedoLabel: String? { redoStack.last.map { labelOverrides[$0.id] ?? $0.label } }
     /// SF-0306-006: what the next Undo or Redo reverts, for accessibility
     /// values. A grouped step keeps its registry title first (UI tests and
     /// persisted history use it) and adds what it groups, for example
@@ -1822,9 +2091,16 @@ final class DocumentSession: ObservableObject {
     var nextRedoDescription: String? { redoStack.last.map { historyDescription($0) } }
 
     private func historyDescription(_ entry: HistoryEntry) -> String {
+        if let override = labelOverrides[entry.id] { return override }
         let name = transactionName(for: entry)
         return name == entry.label ? name : "\(entry.label): \(name)"
     }
+
+    /// R2-F7: what a few grouped edits are called in Undo/Redo (e.g. "Import 3
+    /// Assets"). Session-only on purpose: `HistoryEntry.label` stays the
+    /// registry title persisted history validates, so after reopening the step
+    /// is named by its registry title again.
+    private var labelOverrides: [TransactionID: String] = [:]
 
     var undoAvailability: CommandAvailability {
         registry.historyAvailability(for: .undo, canUndo: canUndo, canRedo: canRedo)
@@ -1841,29 +2117,40 @@ final class DocumentSession: ObservableObject {
         document = baseline
         undoStack.removeAll()
         redoStack.removeAll()
+        labelOverrides.removeAll()
         historyBoundaryRevision = boundaryRevision ?? baseline.revision
         lastError = nil
         coalescing = nil
     }
 
+    /// `label` (R2-F7): an optional Undo/Redo name for this step (session-only,
+    /// see `labelOverrides`); the stored entry keeps its registry title.
     @discardableResult
     func execute(
         _ command: DocumentCommand,
-        cancellation: CommandCancellation = .never
+        cancellation: CommandCancellation = .never,
+        label: String? = nil
     ) throws -> CanonicalDocument {
         coalescing = nil
         let parentRevision = document.revision
         let effective = try authoringTransform?(command, document) ?? command
         let mutation = try commit(effective, diagnosticName: effective.name, cancellation: cancellation,
                                   check: commitGuard)
-        undoStack.append(HistoryEntry(
+        let entry = HistoryEntry(
             id: TransactionID(), parentRevision: parentRevision, resultRevision: document.revision,
             commandName: effective.name, label: registry.descriptor(for: effective.name).title,
             timestamp: ProjectTimestamp(date: Date()), affectedIdentifiers: effective.targets,
             forward: effective, inverse: mutation.inverse
-        ))
+        )
+        undoStack.append(entry)
+        if let label, !label.isEmpty { labelOverrides[entry.id] = label }
         trimUndoJournal()
         redoStack.removeAll()
+        // Review R12-F12 / R14-F6: forget Undo names of steps no longer in the journal.
+        if !labelOverrides.isEmpty {
+            let live = Set(undoStack.map(\.id))
+            labelOverrides = labelOverrides.filter { live.contains($0.key) }
+        }
         return document
     }
 

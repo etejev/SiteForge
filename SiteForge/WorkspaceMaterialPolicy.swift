@@ -122,6 +122,16 @@ enum SiteForgeVisualSystem {
         return dark ? NSColor(calibratedWhite: 0.12, alpha: increased ? 1 : 0.75)
             : NSColor(calibratedWhite: 0.45, alpha: increased ? 1 : 0.45)
     }
+    /// Editor-only boundary for unselected authored objects (U5). Drawn in the
+    /// canvas outline container, never in authored tiles, Preview or export.
+    /// The website paper is light in either chrome appearance, so this is a
+    /// paper-relative neutral, not the (translucent white in Dark) separator.
+    static let canvasObjectOutlineNSColor = NSColor(
+        name: NSColor.Name("SiteForgeCanvasObjectOutline")
+    ) { _ in
+        let increased = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        return NSColor(srgbRed: 0.33, green: 0.38, blue: 0.47, alpha: increased ? 0.9 : 0.5)
+    }
     static let gridMinorNSColor = NSColor(
         name: NSColor.Name("SiteForgeGridMinor")
     ) { appearance in
@@ -133,6 +143,20 @@ enum SiteForgeVisualSystem {
     ) { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return dark ? NSColor(calibratedWhite: 0.88, alpha: 0.22) : NSColor(calibratedWhite: 0.10, alpha: 0.24)
+    }
+    /// Editor decorations painted on the always-light artboard paper (canvas
+    /// tiles and Preview) resolve against that paper, never the chrome
+    /// appearance: Dark separator/control/label roles are translucent white or
+    /// near-black and vanish on, or blot out, the paper. Values equal the Light
+    /// roles they replace; Increase Contrast strengthens outline and ink.
+    static let paperOutlineNSColor = NSColor(name: NSColor.Name("SiteForgePaperOutline")) { _ in
+        NSColor(calibratedWhite: 0, alpha: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.45 : 0.10)
+    }
+    static let paperPlaceholderSurfaceNSColor = NSColor(name: NSColor.Name("SiteForgePaperPlaceholderSurface")) { _ in
+        NSColor(calibratedWhite: 1, alpha: 1)
+    }
+    static let paperSecondaryInkNSColor = NSColor(name: NSColor.Name("SiteForgePaperSecondaryInk")) { _ in
+        NSColor(calibratedWhite: 0, alpha: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.75 : 0.50)
     }
 
     static var canvasPasteboard: Color { Color(nsColor: canvasPasteboardNSColor) }
@@ -183,10 +207,15 @@ struct SiteForgeChromePalette {
     var text: Color { Color(nsColor: .labelColor) }
     var quiet: Color { Color(nsColor: .secondaryLabelColor) }
     var faint: Color { Color(nsColor: .secondaryLabelColor) }
-    var accent: Color { shade(0xA6ADFF, 0x424FC6) }
-    var action: Color { shade(0x515DE2, 0x4653D0) }
+    // Owner decision 2026-12-01 11:56 (U1): the editor and Start window follow
+    // the Mac's system accent; the macOS accent is reserved for primary
+    // actions, current selection and focus (VISUAL_CONTRACT). The former fixed
+    // indigo/red hex disagreed with canvas selection, native default buttons
+    // and Inspector validation, and ignored the user's accent and Increase Contrast.
+    var accent: Color { Color.accentColor }
+    var action: Color { Color.accentColor }
     var selected: Color { SiteForgeVisualSystem.selectionTint }
-    var danger: Color { shade(0xFFB0AC, 0xAE2F32) }
+    var danger: Color { SiteForgeVisualSystem.danger }
 }
 
 struct SiteForgeChromeButtonStyle: ButtonStyle {

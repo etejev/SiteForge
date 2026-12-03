@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 enum CanvasRenderSurfaceDomain: StableIdentifierDomain {
@@ -940,8 +941,15 @@ enum InternalDocumentRenderTreeCompiler {
     private static func staticBoxStyle(for node: DocumentNode, colorTokens: [LocalColorToken],
                                        reusableStyleIndex: CanonicalReusableStyleIndex?) -> CanonicalBoxStyle? {
         guard DesignBoxStyleCommandRegistry.applicableKinds.contains(node.kind),
-              DesignBoxStyleCommandRegistry.hasWellFormedContentBoxProperties(node) else { return nil }
-        return LocalColorTokenResolver.resolvedBoxStyle(for: node, tokens: colorTokens, reusableStyles: reusableStyleIndex)
+              DesignBoxStyleCommandRegistry.hasWellFormedContentBoxProperties(node),
+              let style = LocalColorTokenResolver.resolvedBoxStyle(for: node, tokens: colorTokens, reusableStyles: reusableStyleIndex)
+        else { return nil }
+        // OD-167 (schema 29): a content box's inner spacing is its one
+        // `layout.padding` value; static output writes it as before.
+        return CanonicalBoxStyle(border: style.border, cornerRadius: style.cornerRadius, shadow: style.shadow,
+            shadowEnabled: style.shadowEnabled,
+            padding: CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: .desktop),
+            clipsContent: style.clipsContent)
     }
 
     /// SF-0806/SF-1102/SF-1203 v1: resolve only typed, prevalidated targets
@@ -1304,7 +1312,7 @@ enum StaticFillLayerStyleOutputEmitter {
             guard images.count == enabled.count else { return nil }
             if let fill = node.imageFill {
                 if let path = fill.outputPath,
-                   path.range(of: "^assets/[a-f0-9]{64}\\.(png|jpg|svg)$", options: .regularExpression) != nil {
+                   path.range(of: "^assets/[a-f0-9]{64}\\.(png|jpg|gif|svg)$", options: .regularExpression) != nil {
                     images.insert("url(\"\(path)\")", at: 0)
                     declarations.append("background-size: \(fill.fitMode == .fit ? "contain" : "cover");")
                     declarations.append("background-position: center;")
@@ -1466,16 +1474,56 @@ enum LocalStaticBuildPlanner {
     }
 }
 
+/// SF-1206-004, SF-1209-004 (ADR-0007): the item at an export destination by
+/// device and inode, never following a final symbolic link. A save panel records
+/// it when the owner confirms; promotion replaces only that item, and an item
+/// that appears or changes afterwards needs a fresh decision.
+struct StaticExportDestinationIdentity: Equatable, Sendable {
+    let device: UInt64
+    let inode: UInt64
+    let isDirectory: Bool
+
+    /// The item now at `url`, or nil when nothing is there.
+    static func current(at url: URL) -> StaticExportDestinationIdentity? {
+        url.standardizedFileURL.withUnsafeFileSystemRepresentation { path -> StaticExportDestinationIdentity? in
+            var information = stat()
+            guard let path, lstat(path, &information) == 0 else { return nil }
+            return StaticExportDestinationIdentity(device: UInt64(bitPattern: Int64(information.st_dev)),
+                                                   inode: UInt64(information.st_ino),
+                                                   isDirectory: information.st_mode & S_IFMT == S_IFDIR)
+        }
+    }
+}
+
 enum LocalStaticBuildWriteError: Error, Equatable, Sendable {
     case unsafeDestination, destinationExists, stale, cancelled, insufficientSpace, permissionDenied, writeFailed
     /// OD-042 zip adapter: the plan is over the ZIP32 limits (65,535 files or 4 GiB).
     case archiveTooLarge
+    /// OD-153 amendment (owner 2026-12-01 1:43 PM, ADR-0153): something else
+    /// replaced the destination between the final identity check and the
+    /// exchange. The website is at the destination; the displaced item is not
+    /// the approved one, so it is never deleted and stays at `retainedItemPath`
+    /// (its hidden `.siteforge-build-<UUID>` stage name).
+    case destinationChanged(retainedItemPath: String)
+    /// Review R21-F2 / R19-F1 (OD-153 amendment): on a volume without
+    /// RENAME_SWAP, something else took the destination after the approved
+    /// item was moved aside, so the website was NOT exported. The other item
+    /// stays at the destination untouched; the approved (user's) item is never
+    /// deleted and stays at `movedAsidePath` (hidden `.siteforge-build-<UUID>`).
+    case destinationTakenDuringReplace(movedAsidePath: String)
 }
 
 enum LocalStaticBuildWriter {
+    /// SF-1206-004 (ADR-0007): `approvedDestination` is the item the owner
+    /// confirmed replacing; nil keeps the item found when writing starts.
+    /// Promotion replaces only that item and creates only where nothing exists;
+    /// any other change throws `destinationExists` and leaves it untouched.
     static func write(_ plan: LocalStaticBuildPlan, to destination: URL, expectedRevision: UInt64,
-                      replacingExisting: Bool = false, cancelled: Bool = false,
-                      cancellation: CooperativeCancellationCheckpoint = .init()) throws {
+                      replacingExisting: Bool = false, approvedDestination: StaticExportDestinationIdentity? = nil,
+                      cancelled: Bool = false,
+                      cancellation: CooperativeCancellationCheckpoint = .init(),
+                      beforePromotion: CooperativeCancellationCheckpoint = .init({}),
+                      beforeExchange: CooperativeCancellationCheckpoint = .init({})) throws {
         guard !cancelled, !Task.isCancelled else { throw LocalStaticBuildWriteError.cancelled }
         guard plan.revision == expectedRevision else { throw LocalStaticBuildWriteError.stale }
         let target = destination.standardizedFileURL
@@ -1483,10 +1531,11 @@ enum LocalStaticBuildWriter {
               (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
             throw LocalStaticBuildWriteError.unsafeDestination
         }
-        let exists = FileManager.default.fileExists(atPath: target.path)
-        guard !exists || replacingExisting else { throw LocalStaticBuildWriteError.destinationExists }
+        let expected = try approvedItem(StaticExportDestinationIdentity.current(at: target),
+                                        replacingExisting: replacingExisting, approved: approvedDestination)
         let parent = target.deletingLastPathComponent()
         let stage = parent.appendingPathComponent(".siteforge-build-\(UUID().uuidString)", isDirectory: true)
+        var stageIsOwned = true
         do {
             try cancellation.check()
             try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
@@ -1519,23 +1568,152 @@ enum LocalStaticBuildWriter {
             // Cancellation must still be observed after staging every byte,
             // before promoting/replacing the user-selected destination.
             try cancellation.check()
-            if exists {
-                _ = try FileManager.default.replaceItemAt(target, withItemAt: stage,
-                    backupItemName: nil, options: [])
-            } else {
-                try FileManager.default.moveItem(at: stage, to: target)
-            }
-        } catch is CancellationError {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.cancelled
-        } catch let error as LocalStaticBuildWriteError {
-            try? FileManager.default.removeItem(at: stage); throw error
-        } catch let error as CocoaError where error.code == .fileWriteNoPermission {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.permissionDenied
-        } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.insufficientSpace
+            try beforePromotion.check()
+            try promote(stage, to: target, replacing: expected, stageIsOwned: &stageIsOwned, beforeExchange: beforeExchange)
         } catch {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.writeFailed
+            if stageIsOwned { try? FileManager.default.removeItem(at: stage) }
+            throw writeError(error)
         }
+    }
+
+    /// The item promotion may replace, or nil when the destination must stay empty.
+    private static func approvedItem(_ observed: StaticExportDestinationIdentity?, replacingExisting: Bool,
+                                     approved: StaticExportDestinationIdentity?) throws -> StaticExportDestinationIdentity? {
+        guard let observed else { return nil }
+        guard replacingExisting, approved == nil || approved == observed else {
+            throw LocalStaticBuildWriteError.destinationExists
+        }
+        return observed
+    }
+
+    /// ADR-0007 boundary for export: the destination must still hold `expected`
+    /// (or nothing) just before the commit. Creation uses RENAME_EXCL and
+    /// replacement RENAME_SWAP; the displaced item is removed only when it is the
+    /// approved one. An item that raced in after the check is never reversed or
+    /// deleted: it stays under the private stage name (OD-014) and the error
+    /// names that path (`destinationChanged`, OD-153 amendment).
+    /// `beforeExchange` is a test seam for that window (empty by default).
+    private static func promote(_ stage: URL, to target: URL, replacing expected: StaticExportDestinationIdentity?,
+                                stageIsOwned: inout Bool,
+                                beforeExchange: CooperativeCancellationCheckpoint) throws {
+        guard StaticExportDestinationIdentity.current(at: target) == expected else {
+            throw LocalStaticBuildWriteError.destinationExists
+        }
+        try beforeExchange.check()
+        guard let expected else {
+            try createAtEmptyDestination(stage, target: target)
+            return
+        }
+        let code = renameStage(stage, to: target, flags: UInt32(RENAME_SWAP))
+        if code == ENOENT {
+            // Review R2-F5: the approved item vanished after the final check.
+            // Nothing is there now, so create exactly as for an empty destination.
+            try createAtEmptyDestination(stage, target: target)
+            return
+        }
+        if code == ENOTSUP || code == EINVAL {
+            try replaceWithoutExchange(stage, target: target, expected: expected, stageIsOwned: &stageIsOwned)
+            return
+        }
+        guard code == 0 else { throw promotionError(code) }
+        // The exchange moved the replaced item to the private stage name.
+        guard StaticExportDestinationIdentity.current(at: stage) == expected else {
+            // Owner 2026-12-01 1:43 PM (OD-153 amendment): another writer raced
+            // the final check. Keep its item where the exchange put it and say so.
+            stageIsOwned = false
+            throw LocalStaticBuildWriteError.destinationChanged(retainedItemPath: stage.path)
+        }
+        try? FileManager.default.removeItem(at: stage)
+    }
+
+    /// Creation where nothing may be: RENAME_EXCL, or on a volume without it a
+    /// move that still refuses an existing item, with the same "already exists"
+    /// as EEXIST (review R2).
+    private static func createAtEmptyDestination(_ stage: URL, target: URL) throws {
+        let code = renameStage(stage, to: target, flags: UInt32(RENAME_EXCL))
+        if code == 0 { return }
+        if code == EEXIST { throw LocalStaticBuildWriteError.destinationExists }
+        guard code == ENOTSUP || code == EINVAL else { throw promotionError(code) }
+        do { try FileManager.default.moveItem(at: stage, to: target) }
+        catch let error as CocoaError where error.code == .fileWriteFileExists {
+            throw LocalStaticBuildWriteError.destinationExists
+        }
+    }
+
+    /// OD-153 amendment on a volume without RENAME_SWAP (review R9-F8, R2-F4a):
+    /// the destination is moved aside under a fresh private name (a plain rename
+    /// to a name nothing uses, so nothing is replaced), the website is moved in
+    /// with a move that refuses an existing item, and the moved item is removed
+    /// only when it is the approved one. An item that raced in is never deleted:
+    /// it stays under that name and `destinationChanged` names it, as after an
+    /// exchange. Previously `replaceItemAt` replaced whatever was there.
+    private static func replaceWithoutExchange(_ stage: URL, target: URL, expected: StaticExportDestinationIdentity,
+                                               stageIsOwned: inout Bool,
+                                               afterMoveAside: () throws -> Void = {}) throws {
+        let suffix = stage.pathExtension.isEmpty ? "" : "." + stage.pathExtension
+        let aside = stage.deletingLastPathComponent()
+            .appendingPathComponent(".siteforge-build-\(UUID().uuidString)\(suffix)", isDirectory: expected.isDirectory)
+        let moved = renameStage(target, to: aside, flags: 0)
+        if moved == ENOENT {
+            try createAtEmptyDestination(stage, target: target)
+            return
+        }
+        guard moved == 0 else { throw promotionError(moved) }
+        let displaced = StaticExportDestinationIdentity.current(at: aside)
+        try afterMoveAside()
+        do {
+            try FileManager.default.moveItem(at: stage, to: target)
+        } catch {
+            // Something appeared at the destination in between. Put the moved
+            // item back if the destination is free; otherwise the website was
+            // NOT exported: keep the moved (user's) item and name it (review
+            // R21-F2 / R19-F1). The stage stays owned, so the caller removes it.
+            do { try FileManager.default.moveItem(at: aside, to: target) }
+            catch { throw LocalStaticBuildWriteError.destinationTakenDuringReplace(movedAsidePath: aside.path) }
+            throw error
+        }
+        stageIsOwned = false
+        guard displaced == expected else {
+            throw LocalStaticBuildWriteError.destinationChanged(retainedItemPath: aside.path)
+        }
+        try? FileManager.default.removeItem(at: aside)
+    }
+
+    /// Test seam (review R21-F2 / R19-F1): the no-exchange replacement on any
+    /// volume, with `afterMoveAside` run between moving the approved item aside
+    /// and moving the website in. On a throw the stage is still the caller's.
+    static func replaceWithoutExchangeForTesting(_ stage: URL, target: URL, expected: StaticExportDestinationIdentity,
+                                                 afterMoveAside: () throws -> Void) throws {
+        var stageIsOwned = true
+        try replaceWithoutExchange(stage, target: target, expected: expected, stageIsOwned: &stageIsOwned,
+                                   afterMoveAside: afterMoveAside)
+    }
+
+    /// `renamex_np` with Foundation's file-system representation; 0 or errno.
+    private static func renameStage(_ source: URL, to destination: URL, flags: UInt32) -> Int32 {
+        source.withUnsafeFileSystemRepresentation { from -> Int32 in
+            destination.withUnsafeFileSystemRepresentation { to -> Int32 in
+                guard let from, let to else { return EINVAL }
+                return renamex_np(from, to, flags) == 0 ? 0 : errno
+            }
+        }
+    }
+
+    private static func promotionError(_ code: Int32) -> LocalStaticBuildWriteError {
+        switch code {
+        case EACCES, EPERM, EROFS: return .permissionDenied
+        case ENOSPC, EDQUOT: return .insufficientSpace
+        default: return .writeFailed
+        }
+    }
+
+    /// The typed category of a staging or promotion failure.
+    private static func writeError(_ error: Error) -> LocalStaticBuildWriteError {
+        if error is CancellationError { return .cancelled }
+        if let error = error as? LocalStaticBuildWriteError { return error }
+        if let error = error as? CocoaError, error.code == .fileWriteNoPermission { return .permissionDenied }
+        if let error = error as? CocoaError, error.code == .fileWriteOutOfSpace { return .insufficientSpace }
+        return .writeFailed
     }
 
     private static func safeOutputURL(path: String, root: URL) throws -> URL {
@@ -1627,6 +1805,8 @@ extension LocalStaticBuildWriteError {
         case .permissionDenied: "permission-denied"
         case .writeFailed: "write-failed"
         case .archiveTooLarge: "archive-too-large"
+        case .destinationChanged: "destination-changed"
+        case .destinationTakenDuringReplace: "destination-taken"
         }
     }
 }
@@ -1830,8 +2010,11 @@ extension LocalStaticBuildWriter {
     /// back and verified, then promoted in one move; a failure leaves no
     /// partial archive and never changes an existing destination.
     static func writeZipArchive(_ plan: LocalStaticBuildPlan, to destination: URL, expectedRevision: UInt64,
-                                replacingExisting: Bool = false, cancelled: Bool = false,
-                                cancellation: CooperativeCancellationCheckpoint = .init()) throws {
+                                replacingExisting: Bool = false, approvedDestination: StaticExportDestinationIdentity? = nil,
+                                cancelled: Bool = false,
+                                cancellation: CooperativeCancellationCheckpoint = .init(),
+                                beforePromotion: CooperativeCancellationCheckpoint = .init({}),
+                                beforeExchange: CooperativeCancellationCheckpoint = .init({})) throws {
         guard !cancelled, !Task.isCancelled else { throw LocalStaticBuildWriteError.cancelled }
         guard plan.revision == expectedRevision else { throw LocalStaticBuildWriteError.stale }
         let target = destination.standardizedFileURL
@@ -1839,11 +2022,10 @@ extension LocalStaticBuildWriter {
               (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
             throw LocalStaticBuildWriteError.unsafeDestination
         }
-        var isDirectory: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory)
+        let observed = StaticExportDestinationIdentity.current(at: target)
         // A zip never replaces a folder (or a package that looks like a file).
-        guard !(exists && isDirectory.boolValue) else { throw LocalStaticBuildWriteError.unsafeDestination }
-        guard !exists || replacingExisting else { throw LocalStaticBuildWriteError.destinationExists }
+        guard observed?.isDirectory != true else { throw LocalStaticBuildWriteError.unsafeDestination }
+        let expected = try approvedItem(observed, replacingExisting: replacingExisting, approved: approvedDestination)
         // SF-1209-003: refuse an oversized plan before allocating the archive.
         guard StaticSiteZipArchive.canArchive(plan) else { throw LocalStaticBuildWriteError.archiveTooLarge }
         let archive: Data
@@ -1858,6 +2040,7 @@ extension LocalStaticBuildWriter {
         }
         let stage = target.deletingLastPathComponent()
             .appendingPathComponent(".siteforge-build-\(UUID().uuidString).zip", isDirectory: false)
+        var stageIsOwned = true
         do {
             try cancellation.check()
             try archive.write(to: stage, options: .withoutOverwriting)
@@ -1868,21 +2051,11 @@ extension LocalStaticBuildWriter {
             }
             // Cancellation is observed again after staging, before promotion.
             try cancellation.check()
-            if exists {
-                _ = try FileManager.default.replaceItemAt(target, withItemAt: stage, backupItemName: nil, options: [])
-            } else {
-                try FileManager.default.moveItem(at: stage, to: target)
-            }
-        } catch is CancellationError {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.cancelled
-        } catch let error as LocalStaticBuildWriteError {
-            try? FileManager.default.removeItem(at: stage); throw error
-        } catch let error as CocoaError where error.code == .fileWriteNoPermission {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.permissionDenied
-        } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.insufficientSpace
+            try beforePromotion.check()
+            try promote(stage, to: target, replacing: expected, stageIsOwned: &stageIsOwned, beforeExchange: beforeExchange)
         } catch {
-            try? FileManager.default.removeItem(at: stage); throw LocalStaticBuildWriteError.writeFailed
+            if stageIsOwned { try? FileManager.default.removeItem(at: stage) }
+            throw writeError(error)
         }
     }
 }
@@ -2147,9 +2320,16 @@ enum CanonicalResponsiveAudit {
         if sample.breakpoint != .desktop {
             let geometryPrefix = ResponsiveGeometryResolver.namespace + "." + sample.breakpoint.id.rawValue.uuidString.lowercased() + "."
             let containerPrefix = CanonicalResponsiveContainerNamespaceValidator.root + sample.breakpoint.id.rawValue.uuidString.lowercased() + "."
+            // Lane Q07 (SF-0605-003, lane V19): on a page without page flow a
+            // container-query Show rule reveals an object hidden here, and its
+            // own settings for this breakpoint then place it on the canvas and
+            // in export (the same objects export's `revealable` names), so
+            // those settings can show.
+            let revealable = StaticContainerQueryWrapping.plan(canonicalPage).shows
             for node in canonicalPage.canonicalDepthFirstNodes() {
                 try checkpoint()
-                guard ResponsiveVisibilityResolver.supports(node), !ResponsiveVisibilityResolver.isVisible(node, breakpoint: sample.breakpoint),
+                guard revealable[node.id] == nil,
+                      ResponsiveVisibilityResolver.supports(node), !ResponsiveVisibilityResolver.isVisible(node, breakpoint: sample.breakpoint),
                       node.properties.contains(where: { $0.key.rawValue.hasPrefix(geometryPrefix) || $0.key.rawValue.hasPrefix(containerPrefix) })
                 else { continue }
                 result.append(finding(.unreachableOverride, node.id, bounds: nil, 0))
@@ -2197,6 +2377,10 @@ struct SiteLanguageOutputPass: Sendable {
 
     /// `""` at the site root, otherwise e.g. `fr/`.
     var pathPrefix: String { routePrefix.isEmpty ? "" : String(routePrefix.dropFirst()) + "/" }
+
+    /// OD-091 (ADR-0167): the formats for text bound from collection items in
+    /// this tree; English (unchanged output) for a site without languages.
+    var formats: SiteValueFormats { SiteValueFormats.forLanguage(language).formats }
 
     var htmlAttributes: String {
         " lang=\"\(language)\"" + (direction.map { " dir=\"\($0.htmlValue)\"" } ?? "")
@@ -2246,6 +2430,12 @@ enum SiteLanguageOutput {
                                                                         to: localeID, in: localization)
             }
         }
+        // OD-080 part B: collection items show this language's values (or a
+        // fallback's); lists still order on the default language's values.
+        copy.collections = CollectionItemTranslations.translatedCollections(copy.collections, to: localeID, in: localization)
+        // OD-090 part 2: page names (navigation, `{page}` titles) and search
+        // titles/descriptions in this language, read from the stored page roots.
+        CanonicalPageTranslations.apply(from: document, to: &copy, localeID: localeID, in: localization)
         return copy
     }
 
@@ -2263,6 +2453,9 @@ enum SiteLanguageOutput {
                 result.properties.append(NodeProperty(key: PropertyKey(rawValue: key), value: .string(value)))
             }
         }
+        // OD-142: text a variant overrides is translated the same way; expansion
+        // then applies the translated override, so canvas, Preview and export agree.
+        result = CanonicalVariantTranslations.translatedOverrides(result, to: localeID, in: localization)
         result.properties.removeAll { $0.key.rawValue.hasPrefix(SiteTranslationKey.namespace) }
         return result
     }
@@ -2341,12 +2534,71 @@ enum SiteLanguageOutput {
                 explanation: "\(report.orphanedCount) translation(s) belong to languages the site no longer has; they are not exported.",
                 repair: "Edit the site's languages once to remove them, or add the language again."))
         }
+        // OD-080 part B / OD-090 part 2: collection values and page names, titles
+        // and descriptions that are not translated yet (counts only).
+        let collectionReport = CollectionItemTranslations.report(document)
+        let pageReport = CanonicalPageTranslations.report(document)
+        for locale in localization.locales where locale.id != localization.defaultLocaleID {
+            guard let resolution = SiteLocaleResolver.resolve(locale.id, in: localization) else { continue }
+            let collectionMissing = collectionReport.missingCount(locale.id)
+            if collectionMissing > 0 {
+                findings.append(.init(severity: .information, code: "collection-translation-missing", requirementID: "SF-1007-002",
+                    outputPath: resolution.routePrefix,
+                    explanation: "\(collectionMissing) collection value(s) are not translated for this language, so its item and list pages show a fallback language's value instead.",
+                    repair: "Translate them in Collections › Items with this language chosen, or keep the fallback text."))
+            }
+            let pageMissing = pageReport.missingCount(locale.id)
+            if pageMissing > 0 {
+                findings.append(.init(severity: .information, code: "page-translation-missing", requirementID: "SF-1007-002",
+                    outputPath: resolution.routePrefix,
+                    explanation: "\(pageMissing) page name(s), title(s) or description(s) are not translated for this language, so navigation and search results show a fallback language's value instead.",
+                    repair: "Translate page names in the Inspector's Page section and page titles and descriptions in Website Settings (the page's Translations), or keep the fallback text."))
+            }
+        }
+        // OD-091 (ADR-0167): a language without built-in formats uses English ones.
+        for locale in localization.locales where !SiteValueFormats.forLanguage(locale.code).isBuiltIn {
+            let routePrefix = SiteLocaleResolver.resolve(locale.id, in: localization)?.routePrefix ?? ""
+            findings.append(.init(severity: .information, code: SiteValueFormats.unsupportedFindingCode, requirementID: "SF-1506-002",
+                outputPath: routePrefix,
+                explanation: "SiteForge has no built-in date and number formats for this language; English formats are used for formatDate, format and formatNumber.",
+                repair: "Keep English formats, or write dates and numbers as text in this language."))
+        }
         if localization.locales.count > 1, document.websiteMetadata?.siteURL == nil {
             findings.append(.init(severity: .warning, code: "language-alternates-need-site-url", requirementID: "SF-1007-005",
                 explanation: "Language versions link to each other by page address only; search engines need the site's full address to match them.",
                 repair: "Enter the site address in Website Settings."))
         }
         return findings
+    }
+}
+
+/// SF-1003-004 (OD-035): template problems the build report must show. A
+/// template with no published item writes no page, and links to it are left
+/// without a destination, so Check Website and Preview say why. Same
+/// condition and message as `CollectionTemplates.findings` (`.noPublishedItems`,
+/// `.languageRouteCollision`). Both name the collection by stable identity.
+enum CollectionTemplateBuildFindings {
+    static let noPublishedItemsCode = "collection-no-published-items"
+    /// SF-1007-004 (OD-038, review R5): item pages written inside a site
+    /// language's address folder. Same condition as `.languageRouteCollision`.
+    static let languageRouteCollisionCode = "collection-inside-language-address"
+
+    static func findings(document: CanonicalDocument) -> [StaticBuildFinding] {
+        let languageSegments = CollectionTemplates.languageRouteSegments(document.localization)
+        return document.collections.compactMap { collection -> StaticBuildFinding? in
+            guard CollectionTemplates.activePage(for: collection, in: document) != nil else { return nil }
+            guard CollectionTemplates.publishedItems(collection).isEmpty else {
+                guard languageSegments.contains(collection.slug.lowercased()) else { return nil }
+                let finding = CollectionTemplateFinding(kind: .languageRouteCollision, collectionID: collection.id)
+                return StaticBuildFinding(severity: .warning, code: languageRouteCollisionCode, requirementID: "SF-1007-004",
+                    affectedCollectionID: collection.id, outputPath: "/" + collection.slug + "/", explanation: finding.message,
+                    repair: "Change the collection's Address in File > Collections\u{2026} > Settings, or use another language code.")
+            }
+            let finding = CollectionTemplateFinding(kind: .noPublishedItems, collectionID: collection.id)
+            return StaticBuildFinding(severity: .warning, code: noPublishedItemsCode, requirementID: "SF-1003-004",
+                affectedCollectionID: collection.id, outputPath: "/" + collection.slug + "/", explanation: finding.message,
+                repair: "Publish an item in Collections, or choose no template page for this collection.")
+        }
     }
 }
 
@@ -2363,8 +2615,10 @@ enum MultiPageStaticBuildPlanner {
     ) throws -> LocalStaticBuildPlan {
         do { try document.validate() } catch { throw MultiPageStaticBuildError.invalidDocument }
         let reusableStyleIndex = try CanonicalReusableStyleIndex(document: document)
-        let pages = try document.pages.filter { $0.role != .componentDefinition }.map {
-            try ComponentGraphResolver.resolvedPage($0, in: document, breakpoint: .desktop)
+        // ADR-0165: a page using the site header/footer is written with its own
+        // deterministic copy of them; pages without the Site setting are unchanged.
+        let pages = try document.pages.filter { $0.role.isWebsiteRoute }.map {
+            try ComponentGraphResolver.resolvedPage(SiteChromeProjection.output($0, in: document), in: document, breakpoint: .desktop)
         }
         let availablePageIDs = Set(pages.map(\.id))
         guard pages.allSatisfy({ CanonicalPageFlow.unsupportedStaticContainers($0,
@@ -2391,10 +2645,20 @@ enum MultiPageStaticBuildPlanner {
         }
         // SF-1003 (OD-035): each template page is written as one page per
         // published item; links to the template open its first item.
-        let outputPages = CollectionTemplates.outputPages(pages, document: document)
+        // OD-091: the default language's formats at the site root (English without languages).
+        let rootFormats = SiteValueFormats.forLanguage(document.localization?.defaultLocale?.code ?? "en").formats
+        let outputPages = CollectionTemplates.outputPages(pages, document: document, formats: rootFormats)
         let templatePageIDs = CollectionTemplates.templatePageIDs(document)
-        for (pageID, route) in CollectionTemplates.linkTargets(document) {
+        let templateLinkTargets = CollectionTemplates.linkTargets(document)
+        for (pageID, route) in templateLinkTargets {
             staticRoutes[pageID] = try outputPath(for: DocumentPage(id: pageID, name: "Item", route: route))
+        }
+        // SF-1003-004: a template with no published item writes no page, so
+        // links to it get no destination (an inert control, like any missing
+        // target) instead of naming a file the build never writes. The build
+        // report carries the collection's no-published-items finding.
+        for pageID in templatePageIDs where templateLinkTargets[pageID] == nil {
+            staticRoutes[pageID] = nil
         }
         // SF-1003-002: links that open one item's page, and Previous/Next
         // links to a list's later pages (identities that are not document pages).
@@ -2425,11 +2689,14 @@ enum MultiPageStaticBuildPlanner {
             let passDocument = language.document
             var passPages = pages
             if !language.isDefault {
-                passPages = try passDocument.pages.filter { $0.role != .componentDefinition }.map {
-                    try ComponentGraphResolver.resolvedPage($0, in: passDocument, breakpoint: .desktop)
+                passPages = try passDocument.pages.filter { $0.role.isWebsiteRoute }.map {
+                    try ComponentGraphResolver.resolvedPage(SiteChromeProjection.output($0, in: passDocument),
+                                                            in: passDocument, breakpoint: .desktop)
                 }
             }
-            let passOutputPages = language.isDefault ? outputPages : CollectionTemplates.outputPages(passPages, document: passDocument)
+            let passOutputPages = language.isDefault ? outputPages
+                : CollectionTemplates.outputPages(passPages, document: passDocument, orderingCollections: document.collections,
+                                                  formats: language.formats)
             let passRoutes = language.isDefault ? staticRoutes : staticRoutes.mapValues { language.pathPrefix + $0 }
             indexableRoutes += passOutputPages.map(\.page).filter { page in
                 page.role != .notFound && WebsiteMetadataResolver.resolve(page: page, document: passDocument).allowsIndexing
@@ -2445,7 +2712,8 @@ enum MultiPageStaticBuildPlanner {
                 guard paths.insert(output).inserted else { throw MultiPageStaticBuildError.collision }
                 let navigation = StaticNavigationEmitter.emit(
                     StaticNavigationEmitter.entries(
-                        pages: document.pages.filter { !templatePageIDs.contains($0.id) },
+                        // OD-090 part 2: labels in this language (`passDocument` is `document` for the default).
+                        pages: passDocument.pages.filter { !templatePageIDs.contains($0.id) },
                         staticRoutes: passRoutes,
                         currentPageID: page.id,
                         currentOutputPath: output
@@ -2671,7 +2939,7 @@ enum MultiPageStaticBuildPlanner {
         if page.role == .notFound { return "404.html" }
         if route == "/" { return "index.html" }
         let slug = String(route.dropFirst())
-        guard !slug.isEmpty, slug.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "/" }) else { throw MultiPageStaticBuildError.invalidRoute }
+        guard !slug.isEmpty, slug.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "/" }) else { throw MultiPageStaticBuildError.invalidRoute }
         return slug + ".html"
     }
 
@@ -2679,7 +2947,8 @@ enum MultiPageStaticBuildPlanner {
     /// It is derived from canonical metadata and never represents a runtime
     /// destination, submitted value, or browser capability.
     static func formCompatibilityReport(document: CanonicalDocument) throws -> FormStaticBuildCompatibilityReport {
-        let pages = document.pages.filter { $0.role != .componentDefinition }.sorted { $0.route.rawValue < $1.route.rawValue }
+        let pages = document.pages.filter { $0.role.isWebsiteRoute }.map { SiteChromeProjection.composed($0, in: document) }
+            .sorted { $0.route.rawValue < $1.route.rawValue }
         let entries = try pages.map { page -> FormStaticBuildCompatibilityReport.Entry in
             let tree = try InternalDocumentRenderTreeCompiler.compile(page: page, documentID: document.id, revision: document.revision)
             let forms = tree.nodes.filter { $0.semanticElement == "form" }.map(\.id)
@@ -4450,26 +4719,39 @@ struct StaticBuildFinding: Identifiable, Equatable, Sendable {
     let code: String
     let requirementID: String
     let affectedNodeID: NodeID?
+    /// SF-1003-004 / SF-1007-004 (reviews R3, R5): the collection a finding is
+    /// about, by stable identity. Its address can be renamed, so a collection
+    /// finding's identity uses this token instead of its output path.
+    let affectedCollectionID: CollectionID?
     let outputPath: String?
     let explanation: String
     let repair: String
 
     init(severity: StaticBuildFindingSeverity, code: String, requirementID: String,
-         affectedNodeID: NodeID? = nil, outputPath: String? = nil,
+         affectedNodeID: NodeID? = nil, affectedCollectionID: CollectionID? = nil, outputPath: String? = nil,
          explanation: String, repair: String) {
         self.severity = severity; self.code = code; self.requirementID = requirementID
-        self.affectedNodeID = affectedNodeID; self.outputPath = outputPath
+        self.affectedNodeID = affectedNodeID; self.affectedCollectionID = affectedCollectionID
+        self.outputPath = outputPath
         self.explanation = explanation; self.repair = repair
-        let identity = affectedNodeID.map {
-            DiagnosticStableIdentifier.sanitize($0.description, domain: .staticBuild, kind: "node")
-        } ?? "project"
-        id = "\(requirementID):\(code):\(identity):\(outputPath ?? "-")"
+        let identity = Self.identityToken(node: affectedNodeID, collection: affectedCollectionID)
+        let place: String = affectedCollectionID == nil ? (outputPath ?? "-") : "-"
+        id = "\(requirementID):\(code):\(identity):\(place)"
+    }
+
+    /// A sanitized token for the affected object or collection, or "project".
+    private static func identityToken(node: NodeID?, collection: CollectionID?) -> String {
+        if let node {
+            return DiagnosticStableIdentifier.sanitize(node.description, domain: .staticBuild, kind: "node")
+        }
+        if let collection {
+            return DiagnosticStableIdentifier.sanitize(collection.description, domain: .staticBuild, kind: "collection")
+        }
+        return "project"
     }
 
     var redactedSummary: String {
-        let identity = affectedNodeID.map {
-            DiagnosticStableIdentifier.sanitize($0.description, domain: .staticBuild, kind: "node")
-        } ?? "project"
+        let identity = Self.identityToken(node: affectedNodeID, collection: affectedCollectionID)
         return "[\(severity.rawValue)] \(code) · \(requirementID) · \(identity) · \(explanation) Repair: \(repair)"
     }
 }
@@ -4576,6 +4858,9 @@ struct StaticBuildFindingTarget: Equatable, Sendable {
 /// caller-owned resource bytes and returns an immutable plan or typed findings.
 /// It never reads paths, writes output, mutates the project, or publishes.
 enum StaticBuildCompiler {
+    /// OD-045 (review R3): an intact SVG that the current cleaning rules reject.
+    static let outdatedSVGCode = "asset-svg-outdated"
+
     /// Safari and local export resolve the same immutable package input on
     /// their workers. Never assemble/hash resource bytes in a SwiftUI event.
     static func compile(document: CanonicalDocument, profileSelection: LocalBuildProfileSelection,
@@ -4628,12 +4913,20 @@ enum StaticBuildCompiler {
             findings.append(.init(severity: .error, code: "plan-invalid",
                 requirementID: "SF-1211-004", explanation: "Canonical document validation failed before compatibility planning.",
                 repair: "Restore the last valid document or undo the invalid edit, then preflight again."))
+            // ADR-0165: name a broken shared header/footer rule specifically.
+            findings += SiteChromeOutputAudit.issueFindings(document)
             return .init(documentID: document.id, revision: document.revision,
                 profile: profileSelection.profile, plan: nil, report: nil, findings: findings)
         }
         let nodes = document.pages.flatMap { $0.canonicalDepthFirstNodes() }
         let websitePages = document.websitePages
-        for page in websitePages {
+        // ADR-0165: each page is checked as it is shown, with the site header and
+        // footer it uses (canonical identities, so a finding selects the shared
+        // object); a finding on a shared object is listed once.
+        let composedPages = websitePages.map { SiteChromeProjection.composed($0, in: document) }
+        let sharedNodeIDs = Set(CanonicalSiteChrome.graph(in: document)?.nodes.map(\.id) ?? [])
+        var sharedFindingIDs = Set<String>()
+        for page in composedPages {
             do { _ = try DecorativeEffectOutput.configurations(page) }
             catch {
                 findings.append(.init(severity: .error, code: "flow-configuration-unavailable",
@@ -4643,19 +4936,26 @@ enum StaticBuildCompiler {
         }
         // OD-039 / SF-1101: missing interaction targets, pointer-only interactions and focus loops.
         let websitePageIDs = Set(websitePages.map(\.id))
-        for original in websitePages {
+        for original in composedPages {
             // Component instances are expanded first, as for page-flow checks above,
             // so interactions and overlays inside instances are checked too.
             let page = (try? ComponentGraphResolver.resolvedPage(original, in: document, breakpoint: .desktop)) ?? original
-            findings += EventGraphOutput.findings(page, availablePageIDs: websitePageIDs)
+            for finding in EventGraphOutput.findings(page, availablePageIDs: websitePageIDs) {
+                if let id = finding.affectedNodeID, sharedNodeIDs.contains(id),
+                   !sharedFindingIDs.insert(finding.id).inserted { continue }
+                findings.append(finding)
+            }
             let failures = CanonicalPageFlow.outputFailures(page, availablePageIDs: websitePageIDs)
             for id in failures.keys.sorted(by: { $0.description < $1.description }) {
                 guard let failure = failures[id] else { continue }
+                if sharedNodeIDs.contains(id), !sharedFindingIDs.insert("page-flow:" + id.description).inserted { continue }
                 findings.append(.init(severity: .error, code: failure.code,
                     requirementID: "SF-0501-004", affectedNodeID: id,
                     explanation: failure.explanation, repair: failure.repair))
             }
         }
+        // ADR-0165 (S4 step 10): advisory notices for the shared header/footer.
+        findings += SiteChromeOutputAudit.findings(document)
         // OD-034: instances inside definitions that a website page uses are
         // output too, so they are checked exactly like page instances.
         for instance in CanonicalComponentGraph.outputInstances(in: document) {
@@ -4712,7 +5012,7 @@ enum StaticBuildCompiler {
            !document.imageAssets.contains(where: { $0.id == favicon }) {
             findings.append(.init(severity: .error, code: "favicon-missing",
                 requirementID: "SF-1207-004", explanation: "The website favicon is unavailable.",
-                repair: "Choose a replacement image or remove the favicon in Site Settings."))
+                repair: "Choose a replacement image or remove the favicon in Website Settings."))
         }
         if let social = document.websiteMetadata?.socialImageAssetID,
            !document.imageAssets.contains(where: { $0.id == social }) {
@@ -4730,6 +5030,7 @@ enum StaticBuildCompiler {
         findings += StaticSEOAudit.findings(document: document)
         findings += customCodeFindings(document: document, included: includesCustomCode)
         findings += SiteLanguageOutput.findings(document: document)
+        findings += CollectionTemplateBuildFindings.findings(document: document)
         // SF-1206-003 (ADR-0121): project files the website does not use are not written; say so once.
         let unusedImageCount = ImageAssetDependencies.unusedAssetIDs(in: document).count
         let unusedFontCount = document.fontAssets.filter { !ProjectFontOutput.isUsed($0.family, in: document) }.count
@@ -4746,6 +5047,14 @@ enum StaticBuildCompiler {
         }
         // SF-1211-003 (ADR-0122): output path → the object that shows it, for budget findings.
         var affectedOutputNodes: [String: NodeID] = [:]
+        // SF-0807-007 / SF-1201-007: the first generated QR Image of each asset,
+        // found in one pass instead of one scan of every node per asset.
+        var firstQRCodeNode: [AssetID: DocumentNode] = [:]
+        for node in nodes {
+            guard let assetID = CanonicalImageStyle.resolve(node)?.assetID, firstQRCodeNode[assetID] == nil,
+                  (try? CanonicalQRCode.resolve(node)) != nil else { continue }
+            firstQRCodeNode[assetID] = node
+        }
         for asset in referencedAssets {
             let affected = firstImageUse[asset.id]
             guard let descriptor = resourceDescriptors[asset.resourceID],
@@ -4756,7 +5065,7 @@ enum StaticBuildCompiler {
                     repair: "Locate, replace, or detach the missing image in Assets."))
                 continue
             }
-            if let qrNode = nodes.first(where: { CanonicalImageStyle.resolve($0)?.assetID == asset.id && (try? CanonicalQRCode.resolve($0)) != nil }),
+            if let qrNode = firstQRCodeNode[asset.id],
                let code = try? CanonicalQRCode.resolve(qrNode) {
                 do { try ProjectQRCodeVerifier.verify(bytes, payload: code.payload) }
                 catch {
@@ -4776,17 +5085,38 @@ enum StaticBuildCompiler {
                 binaries.append(.init(path: entry.outputPath, contents: bytes))
                 if let affected { affectedOutputNodes[entry.outputPath] = affected }
             } catch let error as StaticAssetExportError {
+                // OD-045 (review R3): intact SVG bytes that today's cleaning rules
+                // reject (for example CSS image-set(), which an earlier version kept)
+                // are not damaged. They still fail closed and are never written, but
+                // the report says what happened and how to recover.
+                if error == .corrupt, descriptor.mediaType == ImageAssetFormat.svg.mediaType,
+                   descriptor.sha256 == asset.contentHash, bytes.count == descriptor.byteCount,
+                   ProjectResourceStore.digest(bytes) == descriptor.sha256 {
+                    findings.append(.init(severity: .error, code: StaticBuildCompiler.outdatedSVGCode,
+                        requirementID: "SF-1206-004", affectedNodeID: affected,
+                        explanation: "A referenced SVG is intact, but it contains styling or content this version does not export (an earlier version kept some of it), so it is not exported.",
+                        repair: "Import the original SVG again in Assets so it is cleaned with the current rules, or replace the image."))
+                    continue
+                }
                 let code: String = switch error {
                 case .unsupported: "asset-unsupported"
                 case .corrupt: "asset-corrupt"
                 case .oversized: "asset-oversized"
                 }
+                // OD-158: PNG, JPEG, GIF and SVG are exported; TIFF and HEIC are named as unsupported.
+                let explanation: String = switch error {
+                case .unsupported: "A referenced image is a type web browsers can't all show (such as TIFF or HEIC), so it is not exported."
+                case .corrupt: "A referenced image cannot be exported safely."
+                case .oversized: "A referenced image is larger than the per-file limit, so it cannot be exported."
+                }
+                let repair: String = switch error {
+                case .unsupported: "Replace the image in Assets with a PNG, JPEG, GIF or SVG version."
+                case .corrupt: "Replace the image with a supported intact PNG, JPEG, GIF or SVG."
+                case .oversized: "Replace the image with a smaller PNG, JPEG, GIF or SVG."
+                }
                 findings.append(.init(severity: error == .unsupported ? .unsupported : .error,
                     code: code, requirementID: "SF-1206-004", affectedNodeID: affected,
-                    explanation: error == .oversized ? "A referenced image is larger than the per-file limit, so it cannot be exported."
-                        : "A referenced image cannot be exported safely.",
-                    repair: error == .oversized ? "Replace the image with a smaller PNG, JPEG or SVG."
-                        : "Replace the image with a supported intact PNG, JPEG or SVG."))
+                    explanation: explanation, repair: repair))
             } catch {
                 findings.append(.init(severity: .error, code: "asset-invalid",
                     requirementID: "SF-1206-004", affectedNodeID: affected,
@@ -4797,8 +5127,10 @@ enum StaticBuildCompiler {
         // OD-045 / SF-0803: video, audio and captions that output Images play.
         findings += ProjectMediaOutput.findings(nodes: outputNodes, document: document)
         var mediaEntries: [StaticAssetExportEntry] = []
+        // SF-0807-007: each file's first output use, found in one pass.
+        let firstMediaUse = ProjectMediaOutput.firstUses(nodes: outputNodes)
         for media in ProjectMediaOutput.exportCandidates(nodes: outputNodes, document: document) {
-            let affected = outputNodes.first { ProjectMediaOutput.references(media.id, $0) }?.id
+            let affected = firstMediaUse[media.id]
             guard let descriptor = resourceDescriptors[media.resourceID], let bytes = resourceData[media.resourceID] else {
                 findings.append(.init(severity: .error, code: "media-missing", requirementID: "SF-0803-004", affectedNodeID: affected,
                     explanation: "A video, audio or captions file that a page plays is missing from the project.",
@@ -5244,7 +5576,7 @@ enum SafeHTMLEmitter {
     }
 
     private static func isVerifiedAssetPath(_ value: String) -> Bool {
-        value.range(of: "^assets/[a-f0-9]{64}\\.(png|jpg|svg)$", options: .regularExpression) != nil
+        value.range(of: "^assets/[a-f0-9]{64}\\.(png|jpg|gif|svg)$", options: .regularExpression) != nil
     }
 
     private static func validOptions(_ options: [InternalFormOption]) -> Bool {
@@ -5324,6 +5656,109 @@ struct CanvasRenderPlan: Equatable, Sendable {
     let dirtyWorldRegions: [WorldRect]
     let invalidation: CanvasInvalidationKind
     let deterministicDigest: String
+}
+
+/// OD-157 (owner 2026-12-01 11:53 AM EST, recommended default). On a page whose
+/// export nests every object in its container's element (`usesConnectedOutput`:
+/// the pages with page flow), CSS `opacity` on a container fades the container
+/// and its contents as one group, as browsers paint it. The canvas paints from
+/// these steps so it matches; static-layout pages keep per-object opacity.
+/// Exported CSS and hit-testing are unchanged. Pure and deterministic. Pass the
+/// plan's full paint order (`CanvasRenderPlan.paintObjects`), never a per-tile
+/// subset, so every tile groups the same objects; `index` refers to that array.
+enum CanvasOpacityGrouping {
+    enum Step: Equatable, Sendable {
+        /// Begin one transparency group composited at `opacity` (the root's own).
+        case beginGroup(rootID: NodeID, opacity: Double)
+        /// Paint `objects[index]`'s own surface with this alpha: 1 for a group
+        /// root (the group applies its opacity), otherwise its own opacity.
+        case paint(index: Int, opacity: Double)
+        case endGroup
+    }
+
+    /// True for pages with page flow (connected output), where containers group.
+    static func groupsContents(of page: DocumentPage?) -> Bool { page?.usesConnectedOutput ?? false }
+
+    /// Group roots are visible objects below full opacity with at least one
+    /// child in the plan. Each group paints its root, then its members in paint
+    /// order (nested groups inside), at the root's position; everything else
+    /// keeps its order. Every object appears in exactly one `.paint` step.
+    static func steps(for objects: [CanvasRenderObject], groupsContents: Bool) -> [Step] {
+        let flat = objects.indices.map { Step.paint(index: $0, opacity: objects[$0].opacity) }
+        guard groupsContents else { return flat }
+        let tree = Tree(objects)
+        guard !tree.roots.isEmpty else { return flat }
+        var steps: [Step] = []
+        steps.reserveCapacity(objects.count + tree.roots.count * 2)
+        var done = [Bool](repeating: false, count: objects.count)
+        var opened = Set<Int>()
+        func emit(_ group: Int?) {
+            for index in tree.members[group] ?? [] where !done[index] {
+                done[index] = true
+                if tree.roots.contains(index), opened.insert(index).inserted {
+                    steps.append(.beginGroup(rootID: objects[index].id, opacity: objects[index].opacity))
+                    steps.append(.paint(index: index, opacity: 1))
+                    emit(index)
+                    steps.append(.endGroup)
+                } else {
+                    steps.append(.paint(index: index, opacity: objects[index].opacity))
+                }
+            }
+        }
+        emit(nil)
+        // Only a malformed (looping) ancestry can leave objects unreached: paint them flat.
+        for index in objects.indices where !done[index] {
+            steps.append(.paint(index: index, opacity: objects[index].opacity))
+        }
+        return steps
+    }
+
+    /// For each object inside at least one group, the product of the enclosing
+    /// groups' opacities (its own excluded). Surfaces drawn outside the tile
+    /// groups (the text layers) multiply it into their own opacity.
+    static func enclosingOpacity(for objects: [CanvasRenderObject], groupsContents: Bool) -> [NodeID: Double] {
+        guard groupsContents else { return [:] }
+        let tree = Tree(objects)
+        var result: [NodeID: Double] = [:]
+        for (index, product) in tree.enclosing { result[objects[index].id] = product }
+        return result
+    }
+
+    private struct Tree {
+        let roots: Set<Int>
+        /// Objects by their nearest enclosing group root (nil: none), in paint order.
+        let members: [Int?: [Int]]
+        let enclosing: [Int: Double]
+
+        init(_ objects: [CanvasRenderObject]) {
+            let indexByID = Dictionary(objects.indices.map { (objects[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+            let parents = Set(objects.compactMap(\.parentNodeID))
+            let roots = Set(objects.indices.filter { index in
+                objects[index].isVisible && objects[index].opacity < 1 && parents.contains(objects[index].id)
+            })
+            var members: [Int?: [Int]] = [:]
+            var enclosing: [Int: Double] = [:]
+            for index in objects.indices {
+                var nearest: Int?
+                var product = 1.0
+                var current = objects[index].parentNodeID
+                var hops = 0
+                while let id = current, let parent = indexByID[id], parent != index, hops < objects.count {
+                    if roots.contains(parent) {
+                        if nearest == nil { nearest = parent }
+                        product *= objects[parent].opacity
+                    }
+                    current = objects[parent].parentNodeID
+                    hops += 1
+                }
+                members[nearest, default: []].append(index)
+                if nearest != nil { enclosing[index] = product }
+            }
+            self.roots = roots
+            self.members = members
+            self.enclosing = enclosing
+        }
+    }
 }
 
 enum CanvasRendererError: Error, Equatable, LocalizedError, Sendable {

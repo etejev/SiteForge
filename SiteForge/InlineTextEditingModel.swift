@@ -151,20 +151,32 @@ struct InlineTextEditorPresentation: Equatable, Sendable {
     let selection: TextEditRange
     let frame: WorldRect
     let typography: CanvasTypography?
+    /// OD-090 part 1b (lane E1U): the default language's base direction, so a
+    /// right-to-left default edits right to left. Alignment stays the exported
+    /// `text-align` (CanvasTypography), so glyphs do not jump when editing starts.
+    let baseDirection: InlineTextBaseDirection
 
     init(
         identity: TextEditOperationIdentity,
         text: String,
         selection: TextEditRange,
         frame: WorldRect,
-        typography: CanvasTypography? = nil
+        typography: CanvasTypography? = nil,
+        baseDirection: InlineTextBaseDirection = .natural
     ) {
         self.identity = identity
         self.text = text
         self.selection = selection
         self.frame = frame
         self.typography = typography
+        self.baseDirection = baseDirection
     }
+}
+
+/// The inline editor's paragraph base writing direction (the view maps it to
+/// `NSWritingDirection`).
+enum InlineTextBaseDirection: String, Equatable, Sendable {
+    case natural, leftToRight, rightToLeft
 }
 
 enum InlineTextEditingPolicy {

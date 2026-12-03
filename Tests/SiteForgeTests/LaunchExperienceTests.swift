@@ -885,6 +885,33 @@ final class LaunchExperienceTests: XCTestCase {
         XCTAssertTrue(condition())
     }
 
+    /// OD-080 part A4: the collection file panels return the DEBUG fixture or
+    /// a cancel without showing a panel; release-like compositions ignore it.
+    func testCollectionFilePanelTestHooksReturnTheFixtureOrCancelOnlyInDebugCompositions() {
+        let path = "/tmp/siteforge-collection-import-fixture.csv"
+        let fixture = DebugTestComposition(arguments: ["SiteForge", CollectionFilePanelTestHook.importFixtureArgument, path],
+                                           enabled: true)
+        XCTAssertEqual(CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.importFixtureArgument, in: fixture),
+                       .file(URL(fileURLWithPath: path)))
+        XCTAssertNil(CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.exportDestinationArgument, in: fixture))
+        XCTAssertEqual(NativeCollectionImportOpenPanel.chooseFile(composition: fixture), URL(fileURLWithPath: path))
+
+        let cancel = DebugTestComposition(arguments: [CollectionFilePanelTestHook.exportDestinationArgument, "cancel"], enabled: true)
+        XCTAssertEqual(CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.exportDestinationArgument, in: cancel), .cancel)
+        XCTAssertNil(NativeCollectionExportSavePanel.chooseDestination(suggestedName: "posts.csv", format: .csv, composition: cancel))
+        let destination = DebugTestComposition(arguments: [CollectionFilePanelTestHook.exportDestinationArgument, "/tmp/posts.json"],
+                                               enabled: true)
+        XCTAssertEqual(NativeCollectionExportSavePanel.chooseDestination(suggestedName: "posts.json", format: .json,
+                                                                         composition: destination),
+                       URL(fileURLWithPath: "/tmp/posts.json"))
+
+        let relative = DebugTestComposition(arguments: [CollectionFilePanelTestHook.importFixtureArgument, "fixture.csv"], enabled: true)
+        XCTAssertNil(CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.importFixtureArgument, in: relative),
+                     "Only an absolute path or cancel replaces the panel")
+        let releaseLike = DebugTestComposition(arguments: fixture.arguments, enabled: false)
+        XCTAssertNil(CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.importFixtureArgument, in: releaseLike))
+    }
+
     private var expectedRequirementIDs: Set<String> {
         ["SF-0201-002", "SF-0201-003", "SF-0201-004", "SF-0201-006", "SF-0201-007", "SF-0201-008",
          "SF-0204-001", "SF-0204-002", "SF-0204-003", "SF-0204-004",

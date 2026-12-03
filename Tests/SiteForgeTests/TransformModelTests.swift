@@ -9,7 +9,7 @@ final class TransformModelTests: XCTestCase {
     // SF-0508-001/002/004/005/008, SF-1101-001/004/005: closed configuration,
     // normal command history and strict backward-compatible envelope policy.
     func testDecorativeEffectsTypedValidationHistoryAndHistoricalSchema() throws {
-        var fixture = try formattingFixture()
+        var fixture = try formattingFixture(includeContentBoxes: false)
         let index = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.frame })
         fixture.document.pages[0].nodes[index].properties.removeAll { $0.key.rawValue.hasPrefix("style.fill.layers.") }
         let gradient = CanonicalFillLayer.linearGradient(angleDegrees: 35, stops: [
@@ -228,7 +228,7 @@ final class TransformModelTests: XCTestCase {
     // keep property identity, refuse invalid values without mutation, reject
     // unknown or partial data, and stay out of schema 26 documents.
     func testMotionTypedValidationHistoryPropertyIdentityAndSchemaGate() throws {
-        let fixture = try formattingFixture()
+        let fixture = try formattingFixture(includeContentBoxes: false)
         let session = DocumentSession(document: fixture.document)
         func prepare(_ edit: DecorativeEffectEdit, _ ids: [NodeID], revision: UInt64? = nil) throws -> PreparedDesignInspectorEdit {
             let document = session.document, page = document.pages[0]
@@ -1515,7 +1515,11 @@ final class TransformModelTests: XCTestCase {
     // against actual compiled output (Tests/Tooling/interaction_runtime_browser.py,
     // which reuses the Flow harness's owned Chrome, loopback DevTools client and
     // loopback server). Pure helper checks run first so a helper defect cannot
-    // pass as a browser result. The ledger and captures attach.
+    // pass as a browser result. The ledger and captures attach. Lane Q11
+    // (SF-1101-004, SF-1105-004, SF-1205-003/008, ADR-0124): a button whose only
+    // action lost its target stays disabled and inert, a menu cleans up after use
+    // and an outside click, and the same journey runs from the Static Release
+    // site's one content-hashed runtime (interactions-release/).
     func testInteractionAndMotionRuntimesActualBrowserFocusTrapEscapePlacementAndReveal() throws {
         let root = interactionBrowserToolingRoot
         let files = FileManager.default
@@ -1525,19 +1529,55 @@ final class TransformModelTests: XCTestCase {
         let sites = folder.appendingPathComponent("sites", isDirectory: true)
         let captures = folder.appendingPathComponent("captures", isDirectory: true)
         let report = folder.appendingPathComponent("interaction-runtime-browser-report.json")
-        let plan = try MultiPageStaticBuildPlanner.plan(document: interactionBrowserFixture())
+        let document = try interactionBrowserFixture()
+        let plan = try MultiPageStaticBuildPlanner.plan(document: document)
         XCTAssertTrue(plan.files.contains { $0.path == "siteforge-events.js" && $0.contents == EventGraphRuntime.javascript })
         XCTAssertTrue(plan.files.contains { $0.path == "siteforge-motion.js" && $0.contents == MotionRuntime.javascript })
         XCTAssertTrue(plan.binaryFiles.isEmpty)
-        for file in plan.files {
-            let components = file.path.split(separator: "/")
-            guard !file.path.isEmpty, !file.path.hasPrefix("/"), !components.contains(".."), !components.contains(".") else {
-                throw CocoaError(.fileWriteInvalidFileName)
-            }
-            let destination = sites.appendingPathComponent("interactions/" + file.path)
-            try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data(file.contents.utf8).write(to: destination)
+        // SF-1101-004 (lane Q11): the action that lost its target is left out and
+        // reported, so the button keeps the static page's disabled state.
+        let brokenID = try XCTUnwrap(document.pages[0].nodes.first { $0.name == "Broken action" }?.id)
+        let findings = StaticBuildCompiler.compile(document: document, profileSelection: .init(profile: .development),
+                                                   resourceDescriptors: [:], resourceData: [:])
+            .findings.map { "\($0.code):\($0.affectedNodeID?.description ?? "")" }
+        XCTAssertTrue(findings.contains("interaction-target-missing:\(brokenID.description)"), "\(findings)")
+        let home = try XCTUnwrap(plan.files.first { $0.path == "index.html" }?.contents)
+        let brokenEnd = try XCTUnwrap(home.range(of: ">Broken action</button>"))
+        let brokenStart = try XCTUnwrap(home.range(of: "<button", options: .backwards, range: home.startIndex..<brokenEnd.lowerBound))
+        let brokenTag = String(home[brokenStart.lowerBound..<brokenEnd.upperBound])
+        XCTAssertTrue(brokenTag.hasSuffix(" type=\"button\" disabled aria-disabled=\"true\">Broken action</button>"), brokenTag)
+        XCTAssertFalse(brokenTag.contains("data-siteforge-events"), brokenTag)
+        // SF-1205-003/008 (lane Q11, ADR-0124): the same plan in Static Release is
+        // repeatable and runs from one immutable content-hashed runtime that names
+        // the parts the page uses; pages without interactions load no runtime.
+        let release = LocalBuildProfileCompiler.compile(plan, profile: .staticRelease).0
+        XCTAssertEqual(LocalBuildProfileCompiler.compile(plan, profile: .staticRelease).0, release, "Static Release output is repeatable")
+        XCTAssertTrue(release.binaryFiles.isEmpty)
+        let bundles = release.files.filter { StaticRuntimeBundle.isBundlePath($0.path) }
+        XCTAssertEqual(bundles.count, 1)
+        let bundle = try XCTUnwrap(bundles.first)
+        XCTAssertEqual(bundle.path, StaticRuntimeBundle.path(for: bundle.contents))
+        XCTAssertEqual(StaticOutputCachePolicy.policy(for: bundle.path), .immutable)
+        XCTAssertFalse(release.files.contains { $0.path == "siteforge-events.js" || $0.path == "siteforge-motion.js" })
+        let releaseHome = try XCTUnwrap(release.files.first { $0.path == "index.html" }?.contents)
+        XCTAssertTrue(releaseHome.contains("<script src=\"\(bundle.path)\" data-siteforge-runtime=\"motion events\" defer></script>"), releaseHome)
+        XCTAssertFalse(releaseHome.contains("siteforge-events.js") || releaseHome.contains("siteforge-motion.js"), releaseHome)
+        for page in release.files where page.path.hasSuffix(".html") && page.path != "index.html" {
+            XCTAssertFalse(page.contents.contains("<script src="), page.path)
         }
+        func writeInteractionSite(_ output: [LocalStaticBuildPlan.File], into site: String) throws {
+            for file in output {
+                let components = file.path.split(separator: "/")
+                guard !file.path.isEmpty, !file.path.hasPrefix("/"), !components.contains(".."), !components.contains(".") else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                let destination = sites.appendingPathComponent(site + "/" + file.path)
+                try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(file.contents.utf8).write(to: destination)
+            }
+        }
+        try writeInteractionSite(plan.files, into: "interactions")
+        try writeInteractionSite(release.files, into: "interactions-release")
         func python(_ arguments: [String]) throws -> (status: Int32, output: Data) {
             let process = Process(), pipe = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -1584,7 +1624,8 @@ final class TransformModelTests: XCTestCase {
         "menu-flips-above-at-viewport-edge", "reveal-on-scroll-includes-container-contents",
         "reduced-motion-and-no-javascript-keep-content-visible",
         "key-press-runs-only-on-the-focused-object", "bound-text-starts-with-value-and-follows-variable",
-        "openers-announce-popup-and-expanded-state",
+        "openers-announce-popup-and-expanded-state", "missing-target-control-stays-disabled-and-inert",
+        "menu-closes-after-use-and-outside-click-and-cleans-up", "static-release-runtime-bundle-runs-the-same-journey",
     ]
 
     /// Tooling inputs prepared beside the products (owner-local testing), else
@@ -1602,8 +1643,9 @@ final class TransformModelTests: XCTestCase {
     /// with three buttons; a container far down the page reveals on scroll
     /// with its text. C6/C7 (ADR-0066): a "Key panel" frame (added to the Tab
     /// order by the website) sets variables on Enter, Down Arrow and Escape, and
-    /// two texts show those variables. Labels and values match
-    /// Tests/Tooling/interaction_runtime_browser.py.
+    /// two texts show those variables. Lane Q11: the only action of a "Broken
+    /// action" button opens an overlay that is not on the page. Labels and values
+    /// match Tests/Tooling/interaction_runtime_browser.py.
     private func interactionBrowserFixture() throws -> CanonicalDocument {
         typealias Action = CanonicalInteraction.Action
         var document = ProjectCreation.blank()
@@ -1640,6 +1682,9 @@ final class TransformModelTests: XCTestCase {
         reveal.childIDs = [revealText.id]
         let openDialog = opener("Open dialog", (40, 40, 160, 40), opens: modal.id)
         let openMenu = opener("Open menu", (40, 560, 160, 40), opens: menu.id)
+        // SF-1101-004 (lane Q11): the only action of "Broken action" opens an overlay that is not on the page.
+        let broken = node(.button, "Broken action", parent: root, (220, 40, 180, 40), CanonicalEventGraph(interactions: [
+            CanonicalInteraction(id: UUID(), trigger: .click, actions: [Action(kind: .openOverlay, target: NodeID())])]).properties)
         let status = CanonicalStateVariable(id: UUID(), name: "Status", type: .string, initial: .string("Ready"))
         let step = CanonicalStateVariable(id: UUID(), name: "Step", type: .number, initial: .number(0))
         let rootIndex = try XCTUnwrap(document.pages[0].nodes.firstIndex { $0.id == root })
@@ -1654,8 +1699,8 @@ final class TransformModelTests: XCTestCase {
             ["content.text": PropertyValue.string("Status")].merging(CanonicalTextBinding.properties(.init(variable: status.id))) { first, _ in first })
         let stepText = node(.text, "Step text", parent: root, (40, 260, 300, 40),
             ["content.text": PropertyValue.string("Step")].merging(CanonicalTextBinding.properties(.init(variable: step.id))) { first, _ in first })
-        document.pages[0].nodes[0].childIDs += [openDialog.id, modal.id, openMenu.id, menu.id, reveal.id, keyPanel.id, statusText.id, stepText.id]
-        document.pages[0].nodes += [openDialog, modal, confirm, cancel, openMenu, menu] + items + [reveal, revealText, keyPanel, statusText, stepText]
+        document.pages[0].nodes[0].childIDs += [openDialog.id, modal.id, openMenu.id, menu.id, reveal.id, keyPanel.id, statusText.id, stepText.id, broken.id]
+        document.pages[0].nodes += [openDialog, modal, confirm, cancel, openMenu, menu] + items + [reveal, revealText, keyPanel, statusText, stepText, broken]
         try document.validate()
         XCTAssertFalse(document.pages[0].usesConnectedOutput, "The browser fixture uses static layout")
         return document
@@ -2006,13 +2051,105 @@ final class TransformModelTests: XCTestCase {
         }
     }
 
+    // SF-0702-002/003/004, SF-0506-001, SF-0507-002, SF-0508-002: fill alpha,
+    // gradient stops, border width, corners, spacing, shadow, opacity and
+    // typography drafts all parse with one grammar that accepts exactly what
+    // the controls display. New source only, UNRUN.
+    func testStyleFieldNumberGrammarSharesOneStrictKeyboardGrammarAcrossStyleFields() throws {
+        let posix = Locale(identifier: "en_US_POSIX")
+        let german = Locale(identifier: "de_DE")
+        let accepted: [(String, Double)] = [
+            (" 4 ", 4), ("12.5", 12.5), (".5", 0.5), ("+3", 3), ("-2", -2), ("\u{2212}2", -2),
+            ("1e2", 100), ("1e-07", 0.0000001), ("2.5E+1", 25),
+        ]
+        for (text, expected) in accepted {
+            XCTAssertEqual(StyleFieldNumberGrammar.parse(text, locale: posix), expected, text)
+        }
+        let rejected = ["", " ", "-", "+", ".", "12.", "1.e5", "e5", "1e", "1e+", "0x10", "inf", "nan",
+                        "1,000", "1,5", "1 2", "1..2", "--1", "1-", "12pt"]
+        for text in rejected {
+            XCTAssertNil(StyleFieldNumberGrammar.parse(text, locale: posix), text)
+        }
+        XCTAssertEqual(StyleFieldNumberGrammar.parse("1,5", locale: german), 1.5)
+        XCTAssertEqual(StyleFieldNumberGrammar.parse("1.5", locale: german), 1.5, "The displayed POSIX form stays accepted")
+        let precise: [Double] = [0, 0.1, 1.25, 18.5, 1234.5678, 0.0000001, -42.75, 10_000]
+        for value in precise {
+            let shown = DesignStyleNumberText.string(value)
+            XCTAssertEqual(StyleFieldNumberGrammar.parse(shown, locale: german), value, shown)
+            XCTAssertEqual(DesignStyleNumberText.parse(shown, locale: posix), value, shown)
+        }
+        // The gradient stop validator keeps its typed failures on the shared grammar.
+        XCTAssertEqual(try FillLayerNumericDraftValidator.percentage(" 12.5 ").get(), 0.125)
+        XCTAssertEqual(FillLayerNumericDraftValidator.percentage("12."), .failure(.notFinite))
+        XCTAssertEqual(FillLayerNumericDraftValidator.angle("0x10"), .failure(.notFinite))
+    }
+
+    // R4-F1 (lane PBC), SF-0702-002/004: where "." groups thousands (de_DE),
+    // "1.000" could mean 1000 or 1, so it is refused rather than committed as
+    // 1; displayed values never take that ambiguous form and round-trip in
+    // de_DE, fr_FR and en_US.
+    func testStyleFieldNumberGrammarRefusesAmbiguousGroupingAndDisplaysUnambiguousText() throws {
+        let german = Locale(identifier: "de_DE"), french = Locale(identifier: "fr_FR"), english = Locale(identifier: "en_US")
+        for text in ["1.000", "-1.000", "12.500", "999.999", "+100.125", " 1.000 "] {
+            XCTAssertTrue(StyleFieldNumberGrammar.isAmbiguousGrouping(text, locale: german), text)
+            XCTAssertNil(StyleFieldNumberGrammar.parse(text, locale: german), text)
+            XCTAssertNil(DesignStyleNumberText.parse(text, locale: german), text)
+        }
+        let germanAccepted: [(String, Double)] = [
+            ("1,000", 1), ("1000", 1000), ("1.5", 1.5), ("1.25", 1.25), ("1.1250", 1.125), ("0.125", 0.125),
+            (".125", 0.125), ("1234.567", 1234.567), ("1.000e2", 100), ("1,125", 1.125),
+        ]
+        for (text, expected) in germanAccepted {
+            XCTAssertFalse(StyleFieldNumberGrammar.isAmbiguousGrouping(text, locale: german), text)
+            XCTAssertEqual(StyleFieldNumberGrammar.parse(text, locale: german), expected, text)
+        }
+        XCTAssertNil(StyleFieldNumberGrammar.parse("1.000,5", locale: german), "Grouping never commits")
+        // "." is never a grouping mark in fr_FR (space) or en_US (comma).
+        for locale in [french, english] {
+            XCTAssertFalse(StyleFieldNumberGrammar.isAmbiguousGrouping("1.000", locale: locale), locale.identifier)
+            XCTAssertEqual(StyleFieldNumberGrammar.parse("1.000", locale: locale), 1, locale.identifier)
+            XCTAssertEqual(StyleFieldNumberGrammar.string(1.125, locale: locale), "1.125", locale.identifier)
+        }
+        XCTAssertEqual(StyleFieldNumberGrammar.parse("1,5", locale: french), 1.5)
+        XCTAssertNil(StyleFieldNumberGrammar.parse("1 000", locale: french))
+        XCTAssertNil(StyleFieldNumberGrammar.parse("1,000", locale: english), "en_US grouping is refused, never read as 1")
+        XCTAssertEqual(StyleFieldNumberGrammar.string(1.125, locale: german), "1.1250")
+        XCTAssertEqual(StyleFieldNumberGrammar.string(1000, locale: german), "1000")
+        XCTAssertEqual(StyleFieldNumberGrammar.string(0.125, locale: german), "0.125")
+        for value in [1.125, 12.5, 999.999, -100.125, 0.125, 1000, 0.0000001, 18.5] {
+            for locale in [german, french, english] {
+                let shown = StyleFieldNumberGrammar.string(value, locale: locale)
+                XCTAssertFalse(StyleFieldNumberGrammar.isAmbiguousGrouping(shown, locale: locale), shown)
+                XCTAssertEqual(StyleFieldNumberGrammar.parse(shown, locale: locale), value, "\(shown) \(locale.identifier)")
+            }
+        }
+    }
+
+    // SF-0506-001/005, SF-0702-003: the shadow field shows each authored
+    // component exactly, so editing one component never rounds the others.
+    // New source only, UNRUN.
+    func testShadowInspectorDraftTextRoundTripsFractionalComponentsWithoutDrift() throws {
+        let color = CanonicalSolidColor(red: 0, green: 0, blue: 0, alpha: 0.25)
+        let shadow = CanonicalShadow(color: color, offsetX: 1.5, offsetY: -2.25, blur: 18.5, spread: 0.5)
+        let text = ShadowInspectorDraftParser.text(for: shadow)
+        XCTAssertEqual(text, "1.5, -2.25, 18.5, 0.5")
+        XCTAssertEqual(ShadowInspectorDraftParser.parse(text, color: color), shadow)
+        let whole = CanonicalShadow(color: color, offsetX: 2, offsetY: 10, blur: 20, spread: 1)
+        XCTAssertEqual(ShadowInspectorDraftParser.text(for: whole), "2, 10, 20, 1", "Whole-point shadows keep their compact form")
+        let edited = try XCTUnwrap(ShadowInspectorDraftParser.parse(text.replacingOccurrences(of: "1.5, ", with: "3, "), color: color))
+        XCTAssertEqual(edited, CanonicalShadow(color: color, offsetX: 3, offsetY: -2.25, blur: 18.5, spread: 0.5))
+        for malformed in ["0x2, 1, 2, 3", "1e, 1, 2, 3", "1, 2, 3, 4."] {
+            XCTAssertNil(ShadowInspectorDraftParser.parse(malformed, color: color), malformed)
+        }
+    }
+
     // SF-LOCAL-BUILDER-009 / SF-0702/0703/0308. New source only, UNRUN.
     private struct FormattingFixture {
         var document: CanonicalDocument
         let text: NodeID, targetText: NodeID, frame: NodeID, targetFrame: NodeID
         let scene = CanvasViewportSceneID()
     }
-    private func formattingFixture() throws -> FormattingFixture {
+    private func formattingFixture(includeContentBoxes: Bool = true) throws -> FormattingFixture {
         var document = ProjectCreation.blank()
         let root = document.pages[0].rootNodeIDs[0]
         func node(_ kind: NodeKind, _ name: String, _ x: Double, _ y: Double, _ extras: [NodeProperty]) -> DocumentNode {
@@ -2039,7 +2176,8 @@ final class TransformModelTests: XCTestCase {
             ("style.box.v1.border.style", .string("dashed")), ("style.box.v1.radius.uniform", .number(12)),
             ("style.box.v1.shadow.offsetX", .number(2)), ("style.box.v1.shadow.offsetY", .number(3)),
             ("style.box.v1.shadow.blur", .number(6)), ("style.box.v1.shadow.spread", .number(0)),
-            ("style.box.v1.shadow.enabled", .boolean(false)), ("style.box.v1.padding.uniform", .number(18)),
+            ("style.box.v1.shadow.enabled", .boolean(false)), ("layout.padding", .number(18)),
+            (CanonicalInnerSpacing.contentBoxKey, .boolean(true)),
             ("style.box.v1.clip.content", .boolean(true))].map { .init(key: .init(rawValue: $0.0), value: $0.1) }
         for prefix in ["style.box.v1.border.color.", "style.box.v1.shadow.color."] {
             frame.properties += zip(CanonicalTextForeground.channels, [0.1, 0.2, 0.3, 0.8]).map {
@@ -2047,10 +2185,18 @@ final class TransformModelTests: XCTestCase {
         }
         let targetFrame = node(.frame, "Target appearance", 300, 180, [
             .init(key: .init(rawValue: "style.fill"), value: .string("surface"), origin: .defaulted),
-            .init(key: .init(rawValue: "style.box.v1.padding.uniform"), value: .number(9)),
+            // OD-167 (lane E2U): a content box's inner spacing (formerly box padding).
+            .init(key: .init(rawValue: "layout.padding"), value: .number(9)),
+            .init(key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true)),
             .init(key: .init(rawValue: ResponsiveGeometryResolver.key(.width, breakpoint: .mobile)), value: .number(150))])
         document.pages[0].nodes[0].childIDs = [text.id, targetText.id, frame.id, targetFrame.id]
-        document.pages[0].nodes += [text, targetText, frame, targetFrame]
+        let nodes = [text, targetText, frame, targetFrame].map { node in
+            guard !includeContentBoxes else { return node }
+            var legacy = node
+            legacy.properties.removeAll { CanonicalInnerSpacing.requiresCurrentSchema($0.key.rawValue) }
+            return legacy
+        }
+        document.pages[0].nodes += nodes
         try document.validate()
         return .init(document: document, text: text.id, targetText: targetText.id, frame: frame.id, targetFrame: targetFrame.id)
     }
@@ -2095,7 +2241,8 @@ final class TransformModelTests: XCTestCase {
         let after = try XCTUnwrap(target.document.pages[0].nodes.first { $0.id == fixture.targetFrame })
         XCTAssertEqual(after.id, before.id); XCTAssertEqual(after.parent, before.parent)
         XCTAssertEqual(after.insertionGeometry, before.insertionGeometry)
-        XCTAssertEqual(after.insertionProperty("style.box.v1.padding.uniform"), before.insertionProperty("style.box.v1.padding.uniform"))
+        XCTAssertEqual(after.insertionProperty("layout.padding"), before.insertionProperty("layout.padding"))
+        XCTAssertEqual(after.insertionProperty(CanonicalInnerSpacing.contentBoxKey), before.insertionProperty(CanonicalInnerSpacing.contentBoxKey))
         XCTAssertEqual(after.insertionProperty(ResponsiveGeometryResolver.key(.width, breakpoint: .mobile)), before.insertionProperty(ResponsiveGeometryResolver.key(.width, breakpoint: .mobile)))
         XCTAssertEqual(DesignInspectorCommandRegistry.resolvedLayers(for: after).count, 2)
         XCTAssertEqual(DesignBoxStyleCommandRegistry.resolvedStyle(for: after)?.cornerRadius, 12)
@@ -2326,7 +2473,8 @@ final class TransformModelTests: XCTestCase {
     func testFormattingDoesNotTransferLayoutContentOrStateAndRollsBackInvalidBundle() throws {
         let fixture = try formattingFixture(), session = DocumentSession(document: fixture.document)
         let source = try copyFormatting(.appearance, fixture: fixture, source: fixture.frame)
-        XCTAssertFalse(source.properties.contains { $0.key == "style.box.v1.padding.uniform" || $0.key == "style.box.v1.clip.content" })
+        XCTAssertFalse(source.properties.contains { $0.key == "layout.padding" || $0.key == CanonicalInnerSpacing.contentBoxKey
+            || $0.key == "style.box.v1.clip.content" })
         let before = session.document.pages
         let invalid = FormattingTransfer(family: .appearance, sourceDocumentID: fixture.document.id, sourcePageID: fixture.document.pages[0].id,
             sourceRevision: 0, properties: source.properties.filter { $0.key != "style.box.v1.radius.uniform" }
@@ -2793,6 +2941,33 @@ final class TransformModelTests: XCTestCase {
         XCTAssertEqual(stale.conflict, .contextChanged)
         XCTAssertEqual(stale.text, "160")
     }
+
+    func testStyleNumericNoOpUsesTheStyleGrammarInACommaDecimalLocale() {
+        let scope = LayoutInspectorDraftScope(documentID: DocumentID(), pageID: PageID(), sceneID: CanvasViewportSceneID(),
+            orderedNodeIDs: [NodeID()], breakpoint: .desktop, viewportWidth: 1440)
+        let german = Locale(identifier: "de_DE")
+        let posix = Locale(identifier: "en_US_POSIX")
+        // Opacity and typography display POSIX text, so "1,25" in a comma locale is the unchanged "1.25".
+        for text in ["1.25", "1,25", " 1,25 ", "1,250", "125e-2"] {
+            let draft = LayoutInspectorNumericDraft(text: text, committed: "1.25", scope: scope)
+            XCTAssertTrue(draft.hasUnchangedStyleNumericValue(locale: german), text)
+        }
+        for text in ["1,26", "1,", "-", "1.000,5", "nan", ""] {
+            let draft = LayoutInspectorNumericDraft(text: text, committed: "1.25", scope: scope)
+            XCTAssertFalse(draft.hasUnchangedStyleNumericValue(locale: german), text)
+        }
+        XCTAssertTrue(LayoutInspectorNumericDraft(text: "50,0", committed: "50", scope: scope)
+            .hasUnchangedStyleNumericValue(locale: german))
+        XCTAssertFalse(LayoutInspectorNumericDraft(text: "1,25", committed: "1.25", scope: scope)
+            .hasUnchangedStyleNumericValue(locale: posix), "A comma is not a decimal separator in POSIX")
+        var stale = LayoutInspectorNumericDraft(text: "1,25", committed: "1.25", scope: scope)
+        stale.adopt(committed: "1.25", scope: .init(documentID: scope.documentID, pageID: scope.pageID,
+            sceneID: scope.sceneID, orderedNodeIDs: [NodeID()], breakpoint: .desktop, viewportWidth: 1440))
+        XCTAssertFalse(stale.hasUnchangedStyleNumericValue(locale: german))
+        XCTAssertEqual(stale.conflict, .contextChanged)
+        // Geometry fields keep their own locale grammar: exponent text is still refused there.
+        XCTAssertEqual(GeometryInspectorNumberParser.parse("1e2", locale: posix), .failure(.invalidValue))
+    }
     func testSizingDimensionWinnerAndExactResetPreserveOtherOverridesAndHistory() throws {
         var fixture = makeFixture()
         let widthKey = ResponsiveGeometryResolver.key(.width, breakpoint: .mobile)
@@ -3073,7 +3248,7 @@ final class TransformModelTests: XCTestCase {
         let identity = try XCTUnwrap(state.websiteSettingsIdentity)
         let before = session.document
         XCTAssertTrue(state.commitWebsiteSettings(before.websiteMetadata, identity: identity))
-        XCTAssertEqual(state.websiteSettingsStatus, "Site Settings are unchanged.")
+        XCTAssertEqual(state.websiteSettingsStatus, "Website Settings are unchanged.")
         XCTAssertEqual(session.document, before)
         XCTAssertFalse(session.canUndo)
         XCTAssertFalse(state.lifecycle.isModified)
@@ -3083,6 +3258,66 @@ final class TransformModelTests: XCTestCase {
         XCTAssertFalse(state.commitWebsiteSettings(before.websiteMetadata, identity: stale))
         XCTAssertEqual(session.document, before)
         XCTAssertFalse(session.canUndo)
+    }
+
+    // R17-F6 / OD-189 (lane QZ; R18-F10): a page title translation applied inside
+    // Website Settings is the sheet's own edit, so the sheet's Apply follows that
+    // revision once the canvas has caught up. Any other edit after the sheet
+    // opened keeps the opening identity, which is refused and changes nothing.
+    func testWebsiteSettingsApplyFollowsOnlyTheSheetsOwnPageTranslation() async throws {
+        var document = ProjectCreation.blank()
+        let about = DocumentPage(name: "About", route: .init(rawValue: "/about"))
+        document.pages.append(about)
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        document.localization = localization
+        document.websiteMetadata = .init(siteName: "Aurora")
+        try document.validate()
+        let session = DocumentSession(document: document)
+        let state = WorkspaceShellState(documentSession: session, announcementPoster: AccessibilityAnnouncementPoster { _ in })
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum AdoptionFailure: Error { case timeout }
+        func settle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while state.websiteSettingsIdentity?.revision != session.document.revision {
+                guard ContinuousClock.now < deadline else { throw AdoptionFailure.timeout }
+                await Task.yield()
+            }
+        }
+        try await settle()
+        state.presentWebsiteSettings()
+        let opening = try XCTUnwrap(state.websiteSettingsDraftIdentity)
+        XCTAssertTrue(state.commitPageTranslation("À propos de nous", field: .metaTitle, pageID: about.id,
+                                                  localeID: french.id, openingRevision: session.document.revision))
+        XCTAssertGreaterThan(session.document.revision, opening.revision)
+        try await settle()
+        XCTAssertTrue(state.commitWebsiteSettings(WebsiteMetadata(siteName: "Aurora Studio"), identity: opening),
+                      "The sheet's own translation does not make its Apply stale")
+        XCTAssertEqual(session.document.websiteMetadata?.siteName, "Aurora Studio")
+        let page = try XCTUnwrap(session.document.pages.first { $0.id == about.id })
+        let root = try XCTUnwrap(CanonicalPageTranslations.root(of: page))
+        XCTAssertEqual(CanonicalPageTranslations.value(.metaTitle, for: french.id, on: root), "À propos de nous")
+
+        // After the sheet's own translation, an edit made elsewhere makes Apply stale again.
+        state.presentWebsiteSettings()
+        let second = try XCTUnwrap(state.websiteSettingsDraftIdentity)
+        XCTAssertTrue(state.commitPageTranslation(nil, field: .metaTitle, pageID: about.id,
+                                                  localeID: french.id, openingRevision: session.document.revision))
+        let translatedRevision = session.document.revision
+        state.performDefaultInsertion(.section, provenance: .menu)
+        XCTAssertGreaterThan(session.document.revision, translatedRevision, "Fixture: an edit outside the sheet")
+        try await settle()
+        let edited = session.document
+        XCTAssertFalse(state.commitWebsiteSettings(WebsiteMetadata(siteName: "Overwritten"), identity: second))
+        XCTAssertEqual(session.document, edited, "A stale Apply changes nothing")
+
+        XCTAssertTrue(state.commitPageTranslation("Nouveau titre", field: .metaTitle, pageID: about.id,
+                                                  localeID: french.id, openingRevision: session.document.revision))
+        try await settle()
+        let editedWithTranslation = session.document
+        XCTAssertFalse(state.commitWebsiteSettings(WebsiteMetadata(siteName: "Overwritten"), identity: second),
+                       "A later translation cannot rebase across an unrelated edit")
+        XCTAssertEqual(session.document, editedWithTranslation)
     }
     // SF-0402-003/005, SF-0403-003, SF-0701-003: ordinary edits must not
     // mistake a Layers-selected nested parent for an isolation transition.
@@ -4193,6 +4428,274 @@ final class TransformModelTests: XCTestCase {
         state.undo()
         XCTAssertEqual(state.documentSession.document.nodeGeometry(nodeID)?.frame, original)
         XCTAssertEqual(state.selectionState.primaryID, nodeID)
+    }
+
+    // SF-0403-002, SF-0404-001, SF-0407 (U6, lane PBM; owner 2026-12-01 12:52): a
+    // Section lays its Text out away from the stored frame. At zoom != 1 the live
+    // resize outline and the handles start from the drawn frame and share its
+    // origin with the settled selection outline (no duplicate box elsewhere). The
+    // Section places the Text, so only the width/height handles are offered and a
+    // pointer move is refused with an explanation. The commit still changes the
+    // stored size by the dragged delta, as one undoable transaction.
+    func testPointerTransformPreviewStartsFromDrawnFrameInsideSectionAtZoom() async throws {
+        var announcements: [String] = []
+        let state = WorkspaceShellState(documentSession: DocumentSession(document: ProjectCreation.blank()),
+                                        announcementPoster: AccessibilityAnnouncementPoster { announcements.append($0) })
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum AdoptionFailure: Error { case timeout }
+        func settle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while state.canvasRenderPlan?.identity.revision != state.documentSession.document.revision
+                    || state.selectionState.sceneIdentity?.revision != state.documentSession.document.revision
+                    || state.canvasRenderPlan?.viewport != state.viewportState {
+                guard ContinuousClock.now < deadline else { throw AdoptionFailure.timeout }
+                await Task.yield()
+            }
+        }
+        func near(_ lhs: WorldRect?, _ rhs: WorldRect, _ message: String, line: UInt = #line) {
+            guard let lhs else { return XCTFail("Missing frame: \(message)", line: line) }
+            for (a, b) in [(lhs.origin.x, rhs.origin.x), (lhs.origin.y, rhs.origin.y),
+                           (lhs.size.width, rhs.size.width), (lhs.size.height, rhs.size.height)] {
+                XCTAssertEqual(a, b, accuracy: 1e-6, message, line: line)
+            }
+        }
+        try await settle()
+        state.performDefaultInsertion(.section, provenance: .menu)
+        try await settle()
+        let section = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(section)
+        state.performDefaultInsertion(.text, provenance: .menu)
+        try await settle()
+        let text = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(text)
+        XCTAssertEqual(state.selectionState.activeContainerID, section)
+        state.selectTool(.select)
+        state.setSnappingSuppressed(true)
+        // Whatever the insertion point was, a stored move leaves the Section's
+        // layout slot (and so the drawn frame) where it is.
+        state.performTransform(.move(delta: .init(dx: 37, dy: 23), constraint: .none), provenance: .automation)
+        try await settle()
+        state.zoom(to: 2, around: .init(x: 500, y: 350))
+        try await settle()
+        XCTAssertEqual(state.viewportState.zoom.value, 2, accuracy: 1e-9)
+        let stored = try XCTUnwrap(state.documentSession.document.nodeGeometry(text)?.frame)
+        let drawn = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == text }?.frame)
+        XCTAssertNotEqual(stored.origin, drawn.origin, "Fixture: the Section draws its Text away from the stored origin")
+        near(state.selectionOverlayPlan?.overlays.first { $0.objectID == text }?.frame, drawn, "settled outline")
+        let before = try DocumentSerializer.encode(state.documentSession.document)
+        let history = state.documentSession.historySnapshot().undoEntries.count
+        func overlay(_ kind: String) -> WorldRect? {
+            state.transformOverlays.first { $0.objectID == text && $0.kind == kind }?.frame
+        }
+        func handleCentre(_ handle: TransformHandle) -> WorldRect? {
+            overlay("transform-handle-\(handle.rawValue)").map {
+                WorldRect(origin: .init(x: $0.origin.x + $0.size.width / 2, y: $0.origin.y + $0.size.height / 2),
+                          size: .init(width: 0, height: 0))
+            }
+        }
+
+        // Only the handles the Section's layout honors; a move press is refused.
+        let honored: Set<String> = ["transform-handle-right", "transform-handle-bottom", "transform-handle-bottomRight"]
+        let handleKinds = Set(state.transformOverlays.filter { $0.objectID == text && $0.kind.hasPrefix("transform-handle-") }.map(\.kind))
+        XCTAssertTrue(handleKinds.contains("transform-handle-bottomRight"), "\(handleKinds)")
+        XCTAssertTrue(handleKinds.isSubset(of: honored), "\(handleKinds)")
+        // R16-F1 / R19-F2: a plain click says nothing; a drag of that press past
+        // the click slop shows the explanation in the status bar (canvasPointerRefusal)
+        // and posts it to VoiceOver once.
+        let centre = WorldPoint(x: drawn.origin.x + drawn.size.width / 2, y: drawn.origin.y + drawn.size.height / 2)
+        let explanation = WorkspaceShellState.containerLaidOutMoveExplanation
+        let heard = announcements.count
+        XCTAssertFalse(state.beginPointerTransform(at: centre))
+        state.endRefusedPointerPress()
+        state.explainRefusedPointerDrag(to: .init(x: centre.x + 20, y: centre.y))
+        XCTAssertNil(state.canvasPointerRefusal, "A click alone explains nothing")
+        XCTAssertEqual(announcements.count, heard, "A click alone announces nothing")
+        XCTAssertFalse(state.beginPointerTransform(at: centre))
+        state.explainRefusedPointerDrag(to: .init(x: centre.x + 0.25 / state.viewportState.zoom.value, y: centre.y))
+        XCTAssertEqual(announcements.count, heard, "Nothing is said within the click slop")
+        state.explainRefusedPointerDrag(to: .init(x: centre.x + 20, y: centre.y + 10))
+        state.explainRefusedPointerDrag(to: .init(x: centre.x + 30, y: centre.y + 12))
+        XCTAssertEqual(state.lastTransformAnnouncement, explanation)
+        XCTAssertEqual(state.canvasPointerRefusal, explanation, "Shown in the status bar")
+        XCTAssertEqual(announcements.count, heard + 1, "Posted once for the press")
+        XCTAssertEqual(announcements.last, explanation)
+        state.endRefusedPointerPress()
+        XCTAssertNil(overlay("transform-preview"))
+        XCTAssertEqual(try DocumentSerializer.encode(state.documentSession.document), before)
+
+        // Resize from the bottom-right handle of the drawn box.
+        let corner = WorldPoint(x: drawn.maxX, y: drawn.maxY)
+        XCTAssertEqual(TransformOverlayPlanner.hitHandle(at: corner, frame: drawn,
+            worldRadius: TransformPolicy.handleHitRadius / state.viewportState.zoom.value), .bottomRight)
+        XCTAssertTrue(state.beginPointerTransform(at: corner))
+        near(overlay("transform-preview"), drawn, "resize preview at press")
+        state.updatePointerTransform(delta: .init(dx: 24, dy: 16), constrainAxis: false)
+        let expected = WorldRect(origin: drawn.origin,
+                                 size: .init(width: drawn.size.width + 24, height: drawn.size.height + 16))
+        near(overlay("transform-preview"), expected, "resize preview grows from the drawn origin")
+        near(handleCentre(.bottomRight), WorldRect(origin: .init(x: expected.maxX, y: expected.maxY), size: .init(width: 0, height: 0)),
+             "bottom-right handle follows the pointer")
+        XCTAssertNil(overlay("transform-handle-topLeft"), "A laid-out child has no top-left handle")
+        near(state.selectionOverlayPlan?.overlays.first { $0.objectID == text }?.frame, drawn,
+             "settled outline stays on the drawn box, sharing the live outline's origin")
+        XCTAssertEqual(try DocumentSerializer.encode(state.documentSession.document), before, "Preview is editor-only")
+        state.commitPointerTransform()
+        near(state.documentSession.document.nodeGeometry(text)?.frame,
+             WorldRect(origin: stored.origin, size: .init(width: stored.size.width + 24, height: stored.size.height + 16)),
+             "the document changes the stored values by the dragged delta")
+        XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, history + 1)
+        state.undo()
+        XCTAssertEqual(state.documentSession.document.nodeGeometry(text)?.frame, stored)
+    }
+
+    // U6 (lane PBM; owner 2026-12-01 12:52, SF-0601/SF-0602): at Tablet a pointer
+    // move of a page-level Frame writes the Tablet override keys, like the
+    // Geometry inspector, and leaves the Desktop values alone. It is one
+    // transaction: Undo restores the inherited Tablet position.
+    func testTabletPointerMoveWritesTabletOverrideKeysAsOneUndoableTransaction() async throws {
+        let state = WorkspaceShellState(documentSession: DocumentSession(document: ProjectCreation.blank()))
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum AdoptionFailure: Error { case timeout }
+        func settle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while state.canvasRenderPlan?.identity.revision != state.documentSession.document.revision
+                    || state.selectionState.sceneIdentity?.revision != state.documentSession.document.revision
+                    || state.canvasRenderPlan?.viewport != state.viewportState {
+                guard ContinuousClock.now < deadline else { throw AdoptionFailure.timeout }
+                await Task.yield()
+            }
+        }
+        try await settle()
+        state.viewportPreset = .tablet
+        try await settle()
+        XCTAssertEqual(state.viewportPreset.responsiveBreakpoint, .tablet)
+        state.performDefaultInsertion(.frame, provenance: .menu)
+        try await settle()
+        let frameID = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectTool(.select)
+        state.setSnappingSuppressed(true)
+        func node() throws -> DocumentNode {
+            try XCTUnwrap(state.documentSession.document.pages.flatMap(\.nodes).first { $0.id == frameID })
+        }
+        let xKey = ResponsiveGeometryResolver.key(.x, breakpoint: .tablet)
+        let yKey = ResponsiveGeometryResolver.key(.y, breakpoint: .tablet)
+        let inserted = try node()
+        let desktopX = inserted.insertionProperty("layout.x")?.value
+        let desktopY = inserted.insertionProperty("layout.y")?.value
+        let tabletX = try XCTUnwrap(ResponsiveGeometryResolver.value(for: .x, node: inserted, breakpoint: .tablet)?.0)
+        let tabletY = try XCTUnwrap(ResponsiveGeometryResolver.value(for: .y, node: inserted, breakpoint: .tablet)?.0)
+        let drawn = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == frameID }?.frame)
+        let history = state.documentSession.historySnapshot().undoEntries.count
+        XCTAssertTrue(state.beginPointerTransform(at: .init(x: drawn.origin.x + drawn.size.width / 2,
+                                                            y: drawn.origin.y + drawn.size.height / 2)))
+        state.updatePointerTransform(delta: .init(dx: 12, dy: 8), constrainAxis: false)
+        state.commitPointerTransform()
+        let moved = try node()
+        XCTAssertEqual(ResponsiveGeometryResolver.value(for: .x, node: moved, breakpoint: .tablet)?.0, tabletX + 12)
+        XCTAssertEqual(ResponsiveGeometryResolver.value(for: .y, node: moved, breakpoint: .tablet)?.0, tabletY + 8)
+        XCTAssertEqual(moved.insertionProperty(xKey)?.value, .number(tabletX + 12))
+        XCTAssertEqual(moved.insertionProperty(yKey)?.value, .number(tabletY + 8))
+        XCTAssertEqual(moved.insertionProperty("layout.x")?.value, desktopX, "Desktop x is unchanged")
+        XCTAssertEqual(moved.insertionProperty("layout.y")?.value, desktopY, "Desktop y is unchanged")
+        XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, history + 1)
+        state.undo()
+        let restored = try node()
+        XCTAssertEqual(restored.insertionProperty(xKey)?.value, inserted.insertionProperty(xKey)?.value)
+        XCTAssertEqual(ResponsiveGeometryResolver.value(for: .x, node: restored, breakpoint: .tablet)?.0, tabletX)
+    }
+
+    // Owner 2026-12-01 1:43 PM (lane PB2M; SF-0403-002, SF-0306-002): keyboard,
+    // menu, contextual-menu and accessibility nudges of an object its Section
+    // lays out are refused with the pointer's explanation, announced once each,
+    // and change nothing (no undo entry); the Move menu items are disabled with
+    // that reason. A width nudge the layout honors still commits as one undo
+    // step, and a page-level object still nudges.
+    func testNudgesOfAContainerLaidOutObjectAreRefusedAloudAndHonoredResizesStillCommit() async throws {
+        var announcements: [String] = []
+        let state = WorkspaceShellState(documentSession: DocumentSession(document: ProjectCreation.blank()),
+                                        announcementPoster: AccessibilityAnnouncementPoster { announcements.append($0) })
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum AdoptionFailure: Error { case timeout }
+        func settle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while state.canvasRenderPlan?.identity.revision != state.documentSession.document.revision
+                    || state.selectionState.sceneIdentity?.revision != state.documentSession.document.revision
+                    || state.canvasRenderPlan?.viewport != state.viewportState {
+                guard ContinuousClock.now < deadline else { throw AdoptionFailure.timeout }
+                await Task.yield()
+            }
+        }
+        try await settle()
+        state.performDefaultInsertion(.section, provenance: .menu)
+        try await settle()
+        let section = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(section)
+        state.performDefaultInsertion(.text, provenance: .menu)
+        try await settle()
+        let text = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(text)
+        try await settle()
+        XCTAssertEqual(state.selectionState.activeContainerID, section)
+        state.selectTool(.select)
+        state.setSnappingSuppressed(true)
+        let explanation = WorkspaceShellState.containerLaidOutMoveExplanation
+        let before = try DocumentSerializer.encode(state.documentSession.document)
+        let history = state.documentSession.historySnapshot().undoEntries.count
+        let right = TransformOperation.move(delta: .init(dx: 1, dy: 0), constraint: .horizontal)
+        let down = TransformOperation.move(delta: .init(dx: 0, dy: 10), constraint: .vertical)
+        let leftEdge = TransformOperation.resize(handle: .left, delta: .init(dx: -1, dy: 0), constraint: .horizontal)
+        let refused = [right, down, leftEdge]
+        for operation in refused {
+            XCTAssertEqual(state.transformAvailability(operation), .disabled(explanation))
+        }
+        let provenances: [TransformProvenance] = [.keyboard, .menu, .contextualMenu, .accessibility]
+        for provenance in provenances {
+            for operation in refused {
+                let heard = announcements.count
+                state.performTransform(operation, provenance: provenance)
+                XCTAssertEqual(state.lastTransformAnnouncement, explanation, "\(provenance)")
+                XCTAssertEqual(announcements.count, heard + 1, "Announced once: \(provenance)")
+                XCTAssertEqual(announcements.last, explanation)
+                XCTAssertEqual(try DocumentSerializer.encode(state.documentSession.document), before, "Nothing changed: \(provenance)")
+                XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, history, "No undo entry: \(provenance)")
+            }
+        }
+        XCTAssertTrue(state.refuseContainerLaidOutTransform(right))
+        XCTAssertEqual(state.selectionState.primaryID, text)
+
+        // The layout honors width: the View/contextual Increase Width nudge commits.
+        let wider = TransformOperation.resize(handle: .right, delta: .init(dx: 1, dy: 0), constraint: .horizontal)
+        XCTAssertTrue(state.transformAvailability(wider).isEnabled)
+        XCTAssertFalse(state.refuseContainerLaidOutTransform(wider))
+        let stored = try XCTUnwrap(state.documentSession.document.nodeGeometry(text)?.frame)
+        state.performTransform(wider, provenance: .menu)
+        try await settle()
+        let resized = try XCTUnwrap(state.documentSession.document.nodeGeometry(text)?.frame)
+        XCTAssertEqual(resized.size.width, stored.size.width + 1, accuracy: 1e-9)
+        XCTAssertEqual(resized.origin, stored.origin)
+        XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, history + 1)
+        XCTAssertEqual(state.lastTransformAnnouncement, "Resize committed")
+        state.undo()
+        try await settle()
+        XCTAssertEqual(state.documentSession.document.nodeGeometry(text)?.frame, stored)
+
+        // A page-level object is not laid out by a container: its nudges commit.
+        state.selectLayer(try XCTUnwrap(state.documentSession.document.pages[0].rootNodeIDs.first))
+        state.performDefaultInsertion(.frame, provenance: .menu)
+        try await settle()
+        let frame = try XCTUnwrap(state.selectionState.primaryID)
+        XCTAssertNotEqual(frame, text)
+        state.selectLayer(frame)
+        try await settle()
+        let original = try XCTUnwrap(state.documentSession.document.nodeGeometry(frame)?.frame)
+        XCTAssertTrue(state.transformAvailability(right).isEnabled)
+        XCTAssertFalse(state.refuseContainerLaidOutTransform(right))
+        let beforeNudge = state.documentSession.historySnapshot().undoEntries.count
+        state.performTransform(right, provenance: .keyboard)
+        try await settle()
+        XCTAssertEqual(state.documentSession.document.nodeGeometry(frame)?.frame.origin,
+                       .init(x: original.origin.x + 1, y: original.origin.y))
+        XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, beforeNudge + 1)
     }
 
     // SF-0403-002, SF-0403-005, SF-0403-008
@@ -5342,9 +5845,11 @@ final class TransformModelTests: XCTestCase {
         }
     }
 
-    // SF-0506-001...005/008 — Frame/Section content padding and clipping
-    // share the existing box-style transaction; unsupported structural kinds
-    // cannot inherit a primary Frame's content-box value.
+    // SF-0506-001...005/008 — Frame/Section clipping shares the existing
+    // box-style transaction; unsupported structural kinds cannot inherit a
+    // primary Frame's content-box value. OD-167 (lane E2U): box padding is no
+    // longer stored (schema 29) — the padding edit is refused, nothing changes;
+    // Inner spacing is `layout.padding` (see the Inner spacing field test).
     func testDesignBoxStyleContentPaddingAndClipAreTypedReversibleAndScoped() throws {
         var fixture = makeFixture(selectedIDs: [NodeID]())
         let frameIndex = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.nodeID })
@@ -5356,22 +5861,24 @@ final class TransformModelTests: XCTestCase {
                   orderedNodeIDs: ids, edit: edit, provenance: .automation, cancelled: cancelled)
         }
         let session = DocumentSession(document: fixture.document)
-        let padding = try registry.prepare(
-            command(session.document, ids: [fixture.nodeID], edit: .padding(32)),
-            in: session.document, context: fixture.context(selectedIDs: [fixture.nodeID])
-        )
-        XCTAssertEqual(padding.applicableNodeIDs, [fixture.nodeID])
-        XCTAssertTrue(padding.skippedNodeIDs.isEmpty)
+        let moved = DesignBoxStyleError.unavailable(DesignBoxStyleCommandRegistry.innerSpacingMovedMessage)
+        for value in [32.0, .infinity] {
+            XCTAssertThrowsError(try registry.prepare(
+                command(session.document, ids: [fixture.nodeID], edit: .padding(value)),
+                in: session.document, context: fixture.context(selectedIDs: [fixture.nodeID])
+            )) { XCTAssertEqual($0 as? DesignBoxStyleError, moved) }
+        }
+        XCTAssertEqual(session.document.pages, fixture.document.pages)
+        XCTAssertTrue(session.historySnapshot().undoEntries.isEmpty)
         XCTAssertFalse(DesignBoxStyleCommandRegistry.supports(.padding(12), kind: .stack))
         XCTAssertFalse(DesignBoxStyleCommandRegistry.supports(.clipsContent(true), kind: .grid))
-        _ = try session.execute(padding.documentCommand)
         let clipped = try registry.prepare(
             command(session.document, ids: [fixture.nodeID], edit: .clipsContent(true)),
             in: session.document, context: fixture.context(selectedIDs: [fixture.nodeID])
         )
         _ = try session.execute(clipped.documentCommand)
         let node = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == fixture.nodeID })
-        XCTAssertEqual(DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding, 32)
+        XCTAssertNil(DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding)
         XCTAssertEqual(DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.clipsContent, true)
         XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(session.document)), session.document)
         try session.undo()
@@ -5381,24 +5888,221 @@ final class TransformModelTests: XCTestCase {
         let afterRedo = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == fixture.nodeID })
         XCTAssertEqual(DesignBoxStyleCommandRegistry.resolvedStyle(for: afterRedo)?.clipsContent, true)
         XCTAssertThrowsError(try registry.prepare(
-            command(session.document, ids: [fixture.nodeID], edit: .padding(.infinity)),
-            in: session.document, context: fixture.context(selectedIDs: [fixture.nodeID])
-        )) { XCTAssertEqual($0 as? DesignBoxStyleError, .invalidValue) }
-        XCTAssertThrowsError(try registry.prepare(
             command(session.document, ids: [fixture.nodeID], edit: .clipsContent(false), cancelled: true),
             in: session.document, context: fixture.context(selectedIDs: [fixture.nodeID])
         )) { XCTAssertEqual($0 as? DesignBoxStyleError, .cancelled) }
+        // A malformed legacy value (in memory only; decode migrates real ones)
+        // still blocks editing instead of being treated as an omitted default.
         var malformed = session.document
-        let propertyIndex = try XCTUnwrap(malformed.pages[0].nodes[frameIndex].properties.firstIndex {
-            $0.key.rawValue == "style.box.v1.padding.uniform"
-        })
-        malformed.pages[0].nodes[frameIndex].properties[propertyIndex].value = .string("not-a-number")
+        malformed.pages[0].nodes[frameIndex].properties.append(.init(
+            key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey), value: .string("not-a-number")))
         XCTAssertEqual(DesignBoxStyleCommandRegistry.selectionValue(nodes: [malformed.pages[0].nodes[frameIndex]]),
                        .unavailable("A selected object has invalid persisted content-box data and cannot be edited safely."))
         XCTAssertThrowsError(try registry.prepare(
             command(malformed, ids: [fixture.nodeID], edit: .padding(12)), in: malformed,
             context: fixture.context(selectedIDs: [fixture.nodeID])
         )) { XCTAssertEqual($0 as? DesignBoxStyleError, .invalidValue) }
+    }
+
+    // R11-F3 (lane E3U, E1 §B3): a copy's appearance group is editable only
+    // when the original's outer element can show it, i.e. exactly when the
+    // expansion (`CanonicalInstanceAppearance.isValid(_:kind:)`) draws it.
+    func testInstanceAppearanceGroupIsReadOnlyWhenTheOriginalsOuterElementCannotShowIt() {
+        let color = CanonicalSolidColor(red: 0.2, green: 0.4, blue: 1, alpha: 1)
+        func appearanceProperties(_ values: [String: PropertyValue]) -> [NodeProperty] {
+            values.sorted { $0.key < $1.key }.map { NodeProperty(key: PropertyKey(rawValue: $0.key), value: $0.value) }
+        }
+        let shadow = CanonicalShadow(color: color, offsetX: 0, offsetY: 2, blur: 8, spread: 0)
+        let samples: [CanonicalInstanceAppearance.Group: [NodeProperty]] = [
+            .fill: appearanceProperties(CanonicalFillLayerCodec.propertyValues(for: [.solid(color: color)])),
+            .borderCorners: appearanceProperties(DesignBoxStyleCommandRegistry.propertyValues(
+                for: CanonicalBoxStyle(border: nil, cornerRadius: 8, shadow: nil))),
+            .shadowEffects: appearanceProperties(DesignBoxStyleCommandRegistry.propertyValues(
+                for: CanonicalBoxStyle(border: nil, cornerRadius: nil, shadow: shadow)))
+        ]
+        for group in CanonicalInstanceAppearance.Group.allCases {
+            let sample = samples[group] ?? []
+            XCTAssertFalse(sample.isEmpty, "\(group)")
+            for kind in NodeKind.allCases {
+                let drawn = CanonicalInstanceAppearance.isValid(sample, kind: kind)
+                let reason = InstanceAppearanceAvailability.unsupportedReason(group, rootKind: kind)
+                XCTAssertEqual(reason == nil, drawn, "\(group) on \(kind)")
+            }
+        }
+        XCTAssertEqual(InstanceAppearanceAvailability.unsupportedReason(.fill, rootKind: .text),
+                       "This component's outer element has no fill.")
+        XCTAssertEqual(InstanceAppearanceAvailability.unsupportedReason(.borderCorners, rootKind: .image),
+                       "This component's outer element has no border or corners.")
+        XCTAssertEqual(InstanceAppearanceAvailability.unsupportedReason(.shadowEffects, rootKind: .link),
+                       "This component's outer element has no shadow.")
+        XCTAssertNil(InstanceAppearanceAvailability.unsupportedReason(.fill, rootKind: .frame))
+        XCTAssertNil(InstanceAppearanceAvailability.unsupportedReason(.shadowEffects, rootKind: .button))
+    }
+
+    // OD-142 cascade (lane E3U, R10-F12): removing or re-keying a variant's
+    // text override carries its translations in the same batch.
+    func testVariantTranslationCascadeRemovesAndRekeysTranslationsWithTheTextOverride() throws {
+        let target = CanonicalVariantTarget.value(ComponentVariantValueID())
+        let moved = CanonicalVariantTarget.value(ComponentVariantValueID())
+        let other = CanonicalVariantTarget.value(ComponentVariantValueID())
+        let textKey = try XCTUnwrap(SiteTranslationField.text.baseKey(for: .text))
+        let french = SiteLocaleID(), german = SiteLocaleID()
+        let pageID = PageID()
+        let translation = NodeProperty(
+            key: PropertyKey(rawValue: SiteVariantTranslationKey(localeID: french, target: target).rawValue), value: .string("Bonjour"))
+        let otherTranslation = NodeProperty(
+            key: PropertyKey(rawValue: SiteVariantTranslationKey(localeID: german, target: other).rawValue), value: .string("Hallo"))
+        let overrides = [
+            NodeProperty(key: PropertyKey(rawValue: CanonicalComponentVariants.overrideKey(target, textKey)), value: .string("Hello")),
+            NodeProperty(key: PropertyKey(rawValue: CanonicalComponentVariants.overrideKey(other, textKey)), value: .string("Hi"))
+        ]
+        let node = DocumentNode(kind: .text, name: "Title", parent: .page(pageID),
+                                properties: overrides + [translation, otherTranslation])
+        XCTAssertEqual(CanonicalVariantTranslations.translations(on: node).count, 2)
+
+        let removals = VariantTranslationCascade.removals(target, propertyKey: textKey, on: node, pageID: pageID)
+        XCTAssertEqual(removals, [.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: translation.id))])
+        XCTAssertTrue(VariantTranslationCascade.removals(target, propertyKey: "style.opacity", on: node, pageID: pageID).isEmpty)
+
+        let rekeyed = VariantTranslationCascade.remapped(node, pageID: pageID, remap: { $0 == target ? moved : $0 })
+        XCTAssertEqual(rekeyed.removals, [.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: translation.id))])
+        XCTAssertEqual(rekeyed.additions.count, 1)
+        if case .setProperty(let value)? = rekeyed.additions.first {
+            XCTAssertEqual(value.nodeID, node.id)
+            XCTAssertEqual(value.property.key.rawValue, SiteVariantTranslationKey(localeID: french, target: moved).rawValue)
+            XCTAssertEqual(value.property.value, .string("Bonjour"))
+        } else {
+            XCTFail("Expected the moved translation")
+        }
+        let dropped = VariantTranslationCascade.remapped(node, pageID: pageID, remap: { $0 == other ? nil : $0 })
+        XCTAssertEqual(dropped.removals, [.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: otherTranslation.id))])
+        XCTAssertTrue(dropped.additions.isEmpty)
+    }
+
+    // OD-090 part 2 (lane E3U): the Page scope's translation fields commit
+    // through `commitPageTranslation` — one undoable edit each, refusals
+    // change nothing and say why, an unchanged value is not an error.
+    func testPageScopeTranslationCommitIsOneUndoableEditAndRefusalsChangeNothing() throws {
+        var document = ProjectCreation.blank()
+        let about = DocumentPage(name: "About", route: .init(rawValue: "/about"))
+        document.pages.append(about)
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let english = localization.defaultLocaleID
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        document.localization = localization
+        try document.validate()
+        let session = DocumentSession(document: document)
+        let shell = WorkspaceShellState(documentSession: session, announcementPoster: AccessibilityAnnouncementPoster { _ in })
+        func frenchName() throws -> String? {
+            let page = try XCTUnwrap(session.document.pages.first { $0.id == about.id })
+            let root = try XCTUnwrap(CanonicalPageTranslations.root(of: page))
+            return CanonicalPageTranslations.value(.name, for: french.id, on: root)
+        }
+        XCTAssertEqual(shell.translationInspectorEffectiveLocaleID, french.id, "The Page scope edits the first non-default language")
+        let missingBefore = CanonicalPageTranslations.report(session.document).missingCount(french.id)
+        XCTAssertGreaterThan(missingBefore, 0)
+
+        XCTAssertTrue(shell.commitPageTranslation("À propos", field: .name, pageID: about.id, localeID: french.id,
+                                                  openingRevision: session.document.revision))
+        XCTAssertEqual(shell.pageTranslationStatus, "Page name translation saved.")
+        XCTAssertEqual(try frenchName(), "À propos")
+        XCTAssertEqual(CanonicalPageTranslations.report(session.document).missingCount(french.id), missingBefore - 1)
+
+        // Refusals change nothing and say why.
+        let translated = session.document
+        XCTAssertFalse(shell.commitPageTranslation("About", field: .name, pageID: about.id, localeID: english,
+                                                   openingRevision: session.document.revision))
+        XCTAssertEqual(shell.pageTranslationStatus, SiteTranslationEditError.refused(
+            "The default language's value is the page's own. Edit it in the page settings. Nothing changed.").localizedDescription)
+        XCTAssertEqual(session.document, translated)
+        XCTAssertFalse(shell.commitPageTranslation("Ancien", field: .name, pageID: about.id, localeID: french.id,
+                                                   openingRevision: translated.revision - 1))
+        XCTAssertEqual(shell.pageTranslationStatus, SiteTranslationEditError.stale.localizedDescription)
+        XCTAssertEqual(session.document, translated)
+        XCTAssertTrue(shell.commitPageTranslation("À propos", field: .name, pageID: about.id, localeID: french.id,
+                                                  openingRevision: session.document.revision), "Unchanged is not an error")
+        XCTAssertEqual(shell.pageTranslationStatus, SiteTranslationEditError.unchanged.localizedDescription)
+        XCTAssertEqual(session.document, translated)
+
+        // Use Fallback removes it as one more undoable edit; Undo restores each step.
+        XCTAssertTrue(shell.commitPageTranslation(nil, field: .name, pageID: about.id, localeID: french.id,
+                                                  openingRevision: session.document.revision))
+        XCTAssertEqual(shell.pageTranslationStatus, "Page name translation removed; the fallback value is shown again.")
+        XCTAssertNil(try frenchName())
+        try session.undo()
+        XCTAssertEqual(try frenchName(), "À propos")
+        try session.undo()
+        XCTAssertNil(try frenchName())
+    }
+
+    // OD-167 (lane E2U): the one Inner spacing field (Properties › Layout,
+    // Container Layout) edits a Frame's content box: a value makes it a
+    // content box (`layout.padding` + `style.box.v1.contentBox`), every screen
+    // size edits the one base value, a box appearance edit keeps the marker,
+    // and Reset removes both keys in one undoable step with exact IDs.
+    func testInnerSpacingFieldMakesFrameAContentBoxEditsOneValueAndResetKeepsHistoryExact() throws {
+        var fixture = makeFixture(selectedIDs: [NodeID]())
+        fixture.selectedIDs = [fixture.nodeID]
+        let session = DocumentSession(document: fixture.document), registry = ContainerLayoutCommandRegistry()
+        func command(_ value: ContainerLayoutValue?, breakpoint: ResponsiveBreakpoint = .desktop,
+                     reset: Bool = false) -> ContainerLayoutCommand {
+            .init(identity: .init(editID: GeometryInspectorEditID(), documentID: session.document.id, pageID: fixture.pageID,
+                revision: session.document.revision, sceneID: fixture.sceneID,
+                rendererGeneration: fixture.rendererGeneration), orderedNodeIDs: fixture.selectedIDs,
+                field: .padding, value: value, provenance: .keyboard, cancelled: false,
+                breakpoint: breakpoint, removesOverride: reset)
+        }
+        func prepare(_ value: ContainerLayoutCommand) throws -> PreparedContainerLayoutEdit {
+            try registry.prepare(value, in: session.document, context: fixture.with(document: session.document).context)
+        }
+        func frame() throws -> DocumentNode {
+            try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == fixture.nodeID })
+        }
+        func innerSpacingIDs() throws -> [PropertyID] {
+            try frame().properties.filter {
+                $0.key.rawValue == "layout.padding" || $0.key.rawValue == CanonicalInnerSpacing.contentBoxKey
+            }.map(\.id)
+        }
+        let original = session.document.pages
+        XCTAssertTrue(ContainerLayoutCommandRegistry.usesContentBoxInnerSpacing(.padding, node: try frame()))
+        XCTAssertFalse(ContainerLayoutCommandRegistry.supports(.gap, node: try frame()))
+        XCTAssertEqual(registry.value(for: .padding, in: session.document, context: fixture.context),
+            .single(.number(0), .defaulted, applicableCount: 1, skippedCount: 0))
+        XCTAssertThrowsError(try prepare(command(.number(0)))) { XCTAssertEqual($0 as? ContainerLayoutError, .noChanges) }
+
+        _ = try session.execute(try prepare(command(.number(24))).documentCommand)
+        XCTAssertTrue(CanonicalInnerSpacing.isContentBox(try frame()))
+        XCTAssertEqual(CanonicalInnerSpacing.contentBoxPadding(try frame(), breakpoint: .mobile), 24)
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, 1)
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(session.document)), session.document)
+
+        // Tablet edits the one value; no screen-size override is written.
+        _ = try session.execute(try prepare(command(.number(30), breakpoint: .tablet)).documentCommand)
+        XCTAssertEqual(try frame().insertionNumberProperty("layout.padding"), 30)
+        XCTAssertNil(try frame().insertionProperty(ResponsiveContainerLayoutResolver.key(.padding, breakpoint: .tablet)))
+        XCTAssertThrowsError(try prepare(command(nil, breakpoint: .tablet, reset: true))) {
+            XCTAssertEqual($0 as? ContainerLayoutError, .noChanges)
+        }
+
+        // Box appearance edits never remove the content-box marker.
+        let radius = try DesignBoxStyleCommandRegistry().prepare(
+            .init(identity: .init(documentID: session.document.id, pageID: fixture.pageID, revision: session.document.revision,
+                                  sceneID: fixture.sceneID, rendererGeneration: fixture.rendererGeneration),
+                  orderedNodeIDs: [fixture.nodeID], edit: .cornerRadius(8), provenance: .automation, cancelled: false),
+            in: session.document, context: fixture.with(document: session.document).context(selectedIDs: [fixture.nodeID]))
+        _ = try session.execute(radius.documentCommand)
+        XCTAssertTrue(CanonicalInnerSpacing.isContentBox(try frame()))
+
+        let contentBoxIDs = try innerSpacingIDs()
+        XCTAssertEqual(contentBoxIDs.count, 2)
+        _ = try session.execute(try prepare(command(nil)).documentCommand)
+        XCTAssertFalse(CanonicalInnerSpacing.isContentBox(try frame()))
+        XCTAssertNil(try frame().insertionProperty("layout.padding"))
+        XCTAssertNil(CanonicalInnerSpacing.contentBoxPadding(try frame(), breakpoint: .desktop))
+        try session.undo()
+        XCTAssertEqual(try innerSpacingIDs(), contentBoxIDs)
+        for _ in 0..<3 { try session.undo() }
+        XCTAssertEqual(session.document.pages, original)
     }
 
     // SF-0507-002/003/005: installed family+weight is one authored
@@ -8177,6 +8881,84 @@ final class TransformModelTests: XCTestCase {
         XCTAssertEqual(record.sanitizedIdentifiers.count, 2)
         XCTAssertFalse(record.sanitizedIdentifiers.joined().contains(fixture.nodeID.description))
         XCTAssertTrue(record.requirementIDs.contains("SF-0511-008"))
+    }
+
+    // OD-090 part 1b (lane E1U, owner 2026-12-01 3:47 PM): the pure mapping
+    // between the mirrored canvas and authored values.
+    func testRightToLeftTransformMappingIsAnInvolutionForMovesAndEveryHandle() {
+        let mapping = RightToLeftTransformMapping(sign: -1)
+        let move = TransformOperation.move(delta: WorldVector(dx: 8, dy: 3), constraint: .none)
+        XCTAssertEqual(mapping.map(move), .move(delta: WorldVector(dx: -8, dy: 3), constraint: .none))
+        XCTAssertEqual(mapping.map(mapping.map(move)), move)
+        XCTAssertEqual(RightToLeftTransformMapping.identity.map(move), move)
+        for handle in TransformHandle.allCases {
+            let resize = TransformOperation.resize(handle: handle, delta: WorldVector(dx: -10, dy: 2), constraint: .none)
+            XCTAssertEqual(mapping.map(mapping.map(resize)), resize, handle.rawValue)
+            XCTAssertEqual(RightToLeftTransformMapping.identity.map(resize), resize, handle.rawValue)
+        }
+        XCTAssertEqual(mapping.map(.resize(handle: .left, delta: WorldVector(dx: -10, dy: 0), constraint: .none)),
+                       .resize(handle: .right, delta: WorldVector(dx: 10, dy: 0), constraint: .none),
+                       "Dragging the drawn left handle outward widens from the authored right handle")
+        let width = TransformOperation.resize(handle: .right, delta: WorldVector(dx: 1, dy: 0), constraint: .horizontal)
+        XCTAssertEqual(mapping.mapSpatialMove(width), width, "Increase Width is semantic and never mirrored")
+        XCTAssertEqual(mapping.mapSpatialMove(move), mapping.map(move))
+    }
+
+    func testMirroredHorizontallySwapsTheThreeLeftRightPairsAndKeepsTopAndBottom() {
+        let pairs: [(TransformHandle, TransformHandle)] = [
+            (.topLeft, .topRight), (.left, .right), (.bottomLeft, .bottomRight), (.top, .top), (.bottom, .bottom),
+        ]
+        for (lhs, rhs) in pairs {
+            XCTAssertEqual(RightToLeftTransformMapping.mirroredHorizontally(lhs), rhs)
+            XCTAssertEqual(RightToLeftTransformMapping.mirroredHorizontally(rhs), lhs)
+        }
+        XCTAssertEqual(RightToLeftTransformMapping(sign: -1).handle(.bottomRight), .bottomLeft)
+        XCTAssertEqual(RightToLeftTransformMapping.identity.handle(.bottomRight), .bottomRight)
+    }
+
+    func testRightToLeftMappingRefusesMixedDirectionsAndKeepsTheStartEdgeWhileResizing() {
+        XCTAssertNil(RightToLeftTransformMapping(signs: [1, -1]))
+        XCTAssertEqual(RightToLeftTransformMapping(signs: [-1, -1])?.sign, -1)
+        XCTAssertEqual(RightToLeftTransformMapping(signs: [])?.sign, 1)
+        XCTAssertFalse(RightToLeftTransformMapping.mixedDirectionRefusal.isEmpty)
+        let stored = WorldRect(origin: WorldPoint(x: 10, y: 0), size: WorldSize(width: 100, height: 40))
+        let widened = WorldRect(origin: WorldPoint(x: 10, y: 0), size: WorldSize(width: 110, height: 40))
+        let drawnFrame = WorldRect(origin: WorldPoint(x: 290, y: 20), size: WorldSize(width: 100, height: 40))
+        let mirrored = RightToLeftTransformMapping(sign: -1).drawn(original: stored, preview: widened, drawnFrame: drawnFrame)
+        XCTAssertEqual(mirrored, WorldRect(origin: WorldPoint(x: 280, y: 20), size: WorldSize(width: 110, height: 40)))
+        XCTAssertEqual(mirrored.maxX, drawnFrame.maxX, "the right (start) edge stays where the layout puts it")
+        let moved = WorldRect(origin: WorldPoint(x: 18, y: 4), size: stored.size)
+        XCTAssertEqual(RightToLeftTransformMapping.identity.drawn(original: stored, preview: moved, drawnFrame: drawnFrame),
+                       WorldRect(origin: WorldPoint(x: 298, y: 24), size: drawnFrame.size),
+                       "+1 keeps the U6 rule: drawn frame plus the stored change")
+    }
+
+    func testHorizontalSignIsMinusOneOnlyForChildrenTheirParentLaysOutAndMirrors() {
+        var document = ProjectCreation.blank()
+        let rootID = document.pages[0].rootNodeIDs[0]
+        let stackID = NodeID(), textID = NodeID()
+        var stack = DocumentNode(id: stackID, kind: .stack, name: "RTL Stack", parent: .node(rootID), properties: [
+            .init(key: .init(rawValue: "layout.x"), value: .number(40), origin: .authored),
+            .init(key: .init(rawValue: "layout.y"), value: .number(40), origin: .authored),
+            .init(key: .init(rawValue: "layout.width"), value: .number(400), origin: .authored),
+            .init(key: .init(rawValue: "layout.height"), value: .number(200), origin: .authored),
+        ])
+        stack.childIDs = [textID]
+        let text = DocumentNode(id: textID, kind: .text, name: "RTL Text", parent: .node(stackID), properties: [
+            .init(key: .init(rawValue: "layout.width"), value: .number(120), origin: .authored),
+            .init(key: .init(rawValue: "layout.height"), value: .number(24), origin: .authored),
+        ])
+        document.pages[0].nodes[0].childIDs = [stackID]
+        document.pages[0].nodes.append(stack)
+        document.pages[0].nodes.append(text)
+        let page = document.pages[0]
+        func sign(_ id: NodeID) -> Int {
+            RightToLeftTransformMapping.horizontalSign(of: id, in: page, breakpoint: .desktop, viewportWidth: 1_440)
+        }
+        XCTAssertEqual(sign(rootID), 1, "a page root keeps its frame")
+        XCTAssertEqual(sign(stackID), 1, "an unstyled Frame places its children absolutely")
+        XCTAssertEqual(sign(textID), -1, "a Stack lays out its children, which run from its right edge")
+        XCTAssertEqual(sign(NodeID()), 1, "an unknown node is never mirrored")
     }
 }
 

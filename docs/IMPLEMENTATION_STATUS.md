@@ -1,5 +1,195 @@
 # SiteForge Implementation Status
 
+## December 1 — AWS Quick lanes Q, PB–PF (all UNVERIFIED: nothing compiled or run)
+
+Built in source on a Windows PC without a Swift toolchain; every line below stays unverified until Codex adds the 23 new
+Swift files, builds and runs the named selectors on the Mac ([Mac checks](CODEX_MAC_CHECKS-2026-12-01.md),
+[review manifest](CODEX_REVIEW_MANIFEST.md)). Requirement rows are not Met until a Mac receipt exists. Document schema is
+29 (28 = shared site header/footer, 29 = backlog keys; clipboard v9). Lines are taken from each lane report's doc section,
+with the reviewers' corrections applied (see the correction note at the top of each report).
+
+**Lane Q (prompts 02–13, audit P1, follow-ups)**
+- SF-0301-004/SF-0306-004/SF-1504-004 — late cancellation after a committed Save/autosave/recovery retirement no longer drops
+  the ownership proof or strands `.saving` (`FoundationProjectFileCoordinator.coordinate`, `DocumentLifecycleController.performSave`;
+  [Q02](reviews/LANE-Q02-2026-12-01.md)). Phase B PBF: a Save that drains a running autosave no longer leaves the phase at
+  Autosaving; snapshot + resource-sidecar round trips covered by new tests (not run) ([PBF](reviews/LANE-PB-PBF-2026-12-01.md)).
+- SF-1206-004, SF-1209-004, SF-0803-004, SF-1201-004 — export promotion is bound to the confirmed destination identity
+  (ADR-0153, OD-153); folder and ZIP writers refuse a changed or newly occupied destination and keep the foreign item; races
+  after the final check are reported as destination-changed (PB2M, Amendment 1) and handled on volumes without exchange
+  (PF-F1, Amendment 2); Preview byte ranges are digit-only and saturating ([Q03](reviews/LANE-Q03-2026-12-01.md)).
+- SF-0906 / OD-046 — unreadable, unsupported or foreign component-library records keep definitions and color tokens
+  read-only until Remove All Library Records (audit finding 5, [Q04](reviews/LANE-Q04-2026-12-01.md)); SF-0906-004 the damage
+  is announced on open and shown in Components (QU); snapshot restore and Restore Original stay refused meanwhile (PBF, OD-179).
+  SF-0906 remains Partial.
+- Prompt 05 — one revision-scoped asset reference index incl. collection items for Uses, Reveal Usage, replacement and delete;
+  a template without published items leaves no dead link, reports `collection-no-published-items`, Preview opens Home; one-pass
+  QR/media lookups ([Q05](reviews/LANE-Q05-2026-12-01.md)). SF-1003-004 Partial: stable identity + Open Collections built
+  (PB-PBO, PB2V), diagnostic record and UI test pending.
+- SF-0702-002/004, SF-0506-001 — one keyboard number grammar for all style fields (`StyleFieldNumberGrammar`) and drift-free
+  shadow text ([Q06](reviews/LANE-Q06-2026-12-01.md)); '1.000' refused in '.'-grouping locales (PBC, R4-F1); locale-safe no-op
+  checks for opacity/typography (QU; SF-0702-002 Partial, improved).
+- SF-0602-003, SF-0605-003, SF-0606-003, SF-0704-003 — responsive audit, Compare Widths and the value trace follow container
+  queries like the canvas ([Q07](reviews/LANE-Q07-2026-12-01.md)).
+- Media/fonts/assets — missing originals are named (`file-unavailable`), oversized images/fonts refused before reading, SVG
+  `image-set()` removed, pasted SVG must be canonical sanitized ([Q08](reviews/LANE-Q08-2026-12-01.md)); SF-0801-004 Partial
+  (raster import failure record added by PB-PBO).
+- Prompt 09 — footer groups use one typed operation (`FooterGroupContent`, `prepareGroup(content:)`) with address content and
+  validated optional QR; Flow bounds are one set of constants; the live Flow preview's resting gradient equals the compiled
+  static CSS ([Q09](reviews/LANE-Q09-2026-12-01.md)); the Add Footer Section sheet offers custom lines and an optional QR
+  (QU; SF-0508/SF-0802).
+- SF-1001–SF-1007 — `CollectionImport.read` reads at most 5 MB + 1 byte (`readBounded`); a collection whose address is a
+  site language's address segment is reported in Collections, the Languages sheet (QU) and Check Website (PB-PBO)
+  ([Q10](reviews/LANE-Q10-2026-12-01.md)). SF-1005-007 Partial (scale receipt pending). SF-1001–SF-1007 remain Partial overall.
+- SF-1101, SF-1105, SF-1205 — missing-target, menu-cleanup and Static Release parity browser cases (14 total) in
+  `TransformModelTests/testInteractionAndMotionRuntimesActualBrowserFocusTrapEscapePlacementAndReveal`; helper checks 8/8 in
+  the cloud Python sandbox; Mac run pending ([Q11](reviews/LANE-Q11-2026-12-01.md)). SF-1101-006, SF-1105-002/-006 Partial.
+- Website output — GIF images, GIF fills and GIF video posters export their original bytes (`assets/<sha256>.gif`, OD-158,
+  lanes Q12 + PB-PBO); TIFF and HEIC are reported as unsupported with a repair; intact SVGs cleaned by an older rule are
+  `asset-svg-outdated` ([Q12](reviews/LANE-Q12-2026-12-01.md), [PBO](reviews/LANE-PB-PBO-2026-12-01.md)).
+- SF-1301/SF-1306 — deleting the kept upgrade original withdraws Restore Original; changing the compared pair discards the
+  shown or running comparison (applied by QU) and is announced (PB2V) ([Q13](reviews/LANE-Q13-2026-12-01.md)).
+- SF-1902-008 — local Regular and UI testing passes a stage only when every result bundle, including pause continuations,
+  exported its per-test results; every expected selector exactly once, only policy-approved skips; stubbed Linux sandbox
+  42/53 passed, 0 failed; macOS replay pending ([QA](reviews/LANE-QA-2026-12-01.md)).
+
+**Phase B — UI bug fixes (owner 11:31 AM)**
+- SF-0201-006/009, SF-1505-006, SF-1605-006 — editor colors: system accent and system red in the shared palette,
+  paper-relative canvas/Preview decorations, one status-color source, native window toolbar, aligned canvas context bars
+  (OD-173, OD-178; [PB2V](reviews/LANE-PB-PB2V-2026-12-01.md)). SF-1306-006 Compare Versions announces a cleared result.
+- SF-1601-007 / SF-0407 / SF-0406 — canvas view change checks (plan, overlays, appearance), inline-edit committed-text hiding and
+  editor-only Object Outlines with View › Object Outlines ([PBV](reviews/LANE-PB-PBV-2026-12-01.md)); image-bytes cache keyed by
+  `projectGeneration` (PBM). Lag work: built, unverified, **partial** — not measured (review R4-F2).
+- SF-0402-002/003, SF-0403-002, SF-0404 — canvas selection of header/footer empty areas; header/footer height floor on the
+  canvas and in the Inspector (`CanonicalPageFlow.minimumHeight`), new Header/Footer fill #E2E7EF and 24-pt inner spacing
+  (floor 72); resize preview in drawn space; laid-out children get size handles only and refuse moves from every input
+  (OD-174, OD-176, OD-177; [PBC](reviews/LANE-PB-PBC-2026-12-01.md), [PBM](reviews/LANE-PB-PBM-2026-12-01.md),
+  [PB2M](reviews/LANE-PB-PB2M-2026-12-01.md)).
+
+**Phases C/D — Inspector, Navigator, shared site header/footer**
+- Inspector: three panes Properties | Interactions | Accessibility with fixed, collapsible, per-window remembered sections;
+  Page scope in every pane with nothing selected; scope header with breakpoint chip and breadcrumb; Geometry X/Y disabled for
+  container-laid-out objects (OD-180; [C1](reviews/LANE-PC-C1-2026-12-01.md)). Built except site-wide definitions (not yet in
+  Website Settings › Colors & Styles) — not Met.
+- Navigator outline (OD-181): Website section, grouped pages, the open page's Header/Body/Footer contents, collapsible Layers
+  tree with kind icons and badges, drop before/into/after ([C2](reviews/LANE-PC-C2-2026-12-01.md)).
+- SF-0303/0304/0308/0806 (shared chrome) — PARTIAL (ADR-0165, OD-165): `PageRole.siteChrome`, `CanonicalSiteChrome`
+  validation, schema 28 + no-op migration, `SiteChromeProjection` (static build, Browser Preview, every language, Check
+  Website), `SiteChromeCommandRegistry`, new pages default to Site ([C3a](reviews/LANE-PC-C3a-2026-12-01.md)); canvas shows Site
+  pages composed, Inspector edits of the site header/footer apply in place (slice C), Edit Site Header for move/resize/insert,
+  Page › Header & Footer picker, promote/use/detach/delete sheets, Navigator Site badges, one-time hint
+  ([C3b](reviews/LANE-PD-C3b-2026-12-01.md)).
+- Layer Rename and Lock/Unlock as typed undoable commands (OD-182; [C4](reviews/LANE-PD-C4-2026-12-01.md)).
+
+**Waves E1–E3 — approved backlog**
+- SF-1005 export / SF-1001 field defaults / SF-1003 binding display (OD-080 A) — CSV/JSON export with Import round trip,
+  `CollectionBindingDisplays`, canvas chips and import UI journey (applied by E1U), field defaults live at schema 29 with their
+  editor ([E1D](reviews/LANE-PE-E1D-2026-12-01.md), E2M, E2U). OD-080 B item translations (E3M, E3U).
+- SF-1301 automatic snapshots (OD-050a, ADR-0169: per-project setting, at most one per 30 min, 5 newest, additive
+  `autosnapshots/` members); SF-1306 visual comparison (OD-050b, Mac-only WebKit verification); SF-0309 staged asset importer
+  (OD-130, ADR-0170; files + folders, one undoable import, reachable from File › Import Assets… since lane F2)
+  ([E1S](reviews/LANE-PE-E1S-2026-12-01.md)).
+- SF-xxxx-006 command registry — PARTIAL (ADR-0166, OD-166): `WorkspaceCommandRegistry` drives the File-group sheets, Show
+  History, New Page, Page › Header/Footer, Selection › Rename/Lock/Select Parent, View nudges (⌥⌘/⇧⌥⌘ arrows), the Mirror
+  toggle and Quick Open; menus observe the window state (F2). SF-1007-002 / SF-1506-003 mirrored canvas editing
+  (`RightToLeftTransformMapping`, OD-090 part 1b) ([E1U](reviews/LANE-PE-E1U-2026-12-01.md)).
+- Document schema 29 (one bump): OD-167 inner spacing merge (one Inner spacing field), OD-080 A defaults, OD-141 nested override
+  paths (ADR-0168), per-instance appearance (OD-183), OD-142 variant translations; clipboard v9
+  ([E2M](reviews/LANE-PE-E2M-2026-12-01.md), [E2U](reviews/LANE-PE-E2U-2026-12-01.md)).
+- Wave E3 (schema 29, no new bump): OD-080 B item translations, OD-090 part 2 page translations, OD-091 site formatting
+  (ADR-0167; SF-1506-002 in model, Mac verification pending), OD-050c library file version 2 core, New Page Site/None,
+  'Import N Assets' undo name, appearance token references; UI for each ([E3M](reviews/LANE-PE-E3M-2026-12-01.md),
+  [E3U](reviews/LANE-PE-E3U-2026-12-01.md)).
+- Addendum lane QZ (owner 9:35 PM): OD-189 page title/description translations in Website Settings › page › Translations
+  (Page scope › Search & Sharing shows a summary); OD-190 CSV export formula sentence ([QZ](reviews/LANE-QZ-2026-12-01.md)).
+
+**Fix wave F (after review rounds 2 and 3)**
+- [F1](reviews/LANE-PF-F1-2026-12-01.md): export fallback never deletes a raced-in item (OD-153), a vanished destination is
+  created; OD-157 grouping planner; site chrome determinism with interactions; Import Assets re-review, announcement and
+  folder fixes; Compare Versions missing-image message and single timeout; variant Design padding migration (R10-F2) and
+  variant translation validation (R10-F1).
+- [F2](reviews/LANE-PF-F2-2026-12-01.md): review2 UI findings applied/adapted, OD-157 canvas drawing, registry menus observe
+  the window, Import Assets… / automatic snapshots / visual compare commands, `scripts/ci-ui-timings.txt` lines for the 4 new
+  journeys (estimates; replace with measured seconds).
+- Last fixes by admin lane QM: R12-F1–F3 (library import identity conflict, page-key paste, unused results) and
+  R13-F1–F3, F8, F9, F12 (appearance draft identity/scope/Escape, comments, New Page caption).
+
+**Final fix wave G (after final review R14–R21)**
+- [G1](reviews/LANE-PG-G1-2026-12-01.md): no-exchange export race now reports "not exported" and where the user's item is
+  kept (`destinationTakenDuringReplace`, OD-153 / ADR-0153 Amendment 2); a schema-<29 upgrade that converted Design padding
+  starts a clean undo-history baseline (R21-F3); imported library digests re-recorded on upgrade (R21-F1); v8 clipboards
+  migrate to v9 envelopes; upgrade summary wording; Undo-label cleanup; ADR amendments + ADR-0171 (library file v2);
+  `scripts/select-test-scope.py` maps the Dec 1 files. Unverified. UI/test-side fixes: lane G2 (its own report).
+
+## December 1 AWS Quick Mac verification
+
+Mac arm64 Xcode 27.2 build-for-testing passed after fixing the SVG
+delimiter, private geometry helper, test actor isolation and locale
+ID references. Full Verification `20261203-061911-fadf3d3a` started from
+native Testing against frozen source fingerprint
+`aa5ac5b6dd00bf4340a0024a67727c57a2031674e65c44c3209a9c8f56f54d30`.
+Repository checks passed. The regular target finished with 1,338 passed,
+nine failed and zero skipped. macOS authentication timed out during UI
+enumeration. The UI-only retry `20261203-062912-c2cc8900` discovered
+185 methods and started execution on the same frozen fingerprint after
+the owner approved automation.
+
+Post-freeze changes and pending coverage:
+
+- SF-0308-004, SF-0309-004 — validate legacy clipboard inputs by their
+  stored version before re-encoding migrated padding as v9. Require
+  schema 29 for variant Inner spacing. Coverage in
+  `ClipboardTransferTests` and `CommandKernelTests`.
+- SF-0303-004, SF-0306-004, SF-0309-004 — require a fresh undo baseline
+  when recovering migrated padding and refuse resource commits that would
+  be overwritten by a pending durable save. Coverage in
+  `DocumentLifecycleTests` and `DocumentLifecycleRaceTests`.
+- SF-1902-007/008 — select `InspectorScopeSectionTests` from the file
+  that actually hosts it and for changes to its mapped source. Six
+  scope-selector self-tests passed within the 102-check tooling ledger.
+- SF-1207-004, OD-189 — only consecutive translations applied from the
+  open Website Settings draft advance its revision. A later translation
+  cannot make a stale draft current after a separate edit. Coverage in
+  `TransformModelTests/testWebsiteSettingsApplyFollowsOnlyTheSheetsOwnPageTranslation`.
+
+The post-freeze build-for-testing and disposable Testing app signature
+checks passed for source fingerprint
+`27b02b3ca6e9f9f26daa80e6b638b461220024252790ca0bfd7c3dd746893aed`.
+The owner authorized a failed-only delivery replay. All nine regular
+failures passed in `20261203-105352-9578d4c4` at
+`853385539774f60a55983b0570b48cad29a3e30c5e79256b13864be9be93cd7d`.
+The baseline UI receipt finished with 162 passed, 20 failed and three
+skipped. Exact failed UI replay `20261203-105630-467c3149` finished with
+12 passed and eight failed. The next replay, `20261203-112958-4d32923d`, passed heading semantics,
+image import, page identifiers and shared Header editing. Replay
+`20261203-115637-2049045b` cleared keyboard traversal and practical-minimum
+layout. Replay `20261203-120746-1a89fd87` passed compact Fill and Safari
+title parity at `3cf262e4fa84bbab24a0af5a5427aef14c81252cd828074968aed28d6779e255`.
+Every originally failed selector now has a passing replay. The earlier
+passing cases were retained under the owner's failed-only verification
+scope.
+
+Chapter 3 review has started. A second Mac build-for-testing and strict
+disposable signature check passed at
+`8124eab0cb28cc5f2359e46cf5feb466b0a4265830291c26dc18a767eba55b3a`.
+The candidate checks available snapshot blobs and accepts underscore
+routes in Preview and export. See the
+[ownership map and exact pending regressions](evidence/SF-PROJECT-DOCUMENT-STRUCTURE-REVIEW.md).
+
+## Hosted test compilation
+
+[GitHub Actions run 46113723458](https://github.com/etejev/SiteForge/actions/runs/46113723458)
+at `acb56b3` stopped in compilation on the core job and all eight UI
+shards. Xcode 26.6 could not infer the nested-component scale fixture's
+property expression. The fixture now builds its coordinates and typed
+properties in separate statements (SF-0901-007, SF-1702-008, SF-1802-008).
+The app and both test targets compiled locally on arm64 with Xcode 27.2.
+Local Full Verification `20261128-110022-d33776f1`
+passed repository and build checks and all 1,150 regular tests.
+macOS authentication timed out at Enable UI Automation before UI
+inventory. Retry `20261128-111949-2fe7bd66` discovered both targets
+and passed repository, build and all 1,150 regular tests again. Its
+181-case native UI stage is running. The hosted receipt is pending.
+
 ## Gradient ramp editing
 
 Owner-local build `26.11.28` delivers a single ramp for the active gradient fill, with native

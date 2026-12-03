@@ -23,10 +23,10 @@ struct DecorativeEffectsInspector: View {
                             if let node, CanonicalFlowGradient.gradient(on: node) == nil {
                                 Text(CanonicalFlowGradient.unavailableReason).font(.caption).foregroundStyle(.secondary)
                             }
-                            effectNumber("Pull radius", value: flow.radius, range: 24...1_200, unit: "px", key: "radius") { var next = flow; next.radius = $0; return .flow(next) }
-                            effectNumber("Pull strength", value: flow.strength * 100, range: 0...100, unit: "%", key: "strength") { var next = flow; next.strength = $0 / 100; return .flow(next) }
-                            effectNumber("Follow response", value: flow.response, range: 0.5...30, unit: "/s", key: "response") { var next = flow; next.response = $0; return .flow(next) }
-                            effectNumber("Return smoothing", value: flow.returnSeconds, range: 0.1...5, unit: "s", key: "return") { var next = flow; next.returnSeconds = $0; return .flow(next) }
+                            effectNumber("Pull radius", value: flow.radius, range: CanonicalFlowGradient.radiusRange, unit: "px", key: "radius") { var next = flow; next.radius = $0; return .flow(next) }
+                            effectNumber("Pull strength", value: flow.strength * 100, range: CanonicalFlowGradient.strengthPercentRange, unit: "%", key: "strength") { var next = flow; next.strength = $0 / 100; return .flow(next) }
+                            effectNumber("Follow response", value: flow.response, range: CanonicalFlowGradient.responseRange, unit: "/s", key: "response") { var next = flow; next.response = $0; return .flow(next) }
+                            effectNumber("Return smoothing", value: flow.returnSeconds, range: CanonicalFlowGradient.returnSecondsRange, unit: "s", key: "return") { var next = flow; next.returnSeconds = $0; return .flow(next) }
                             Text("Higher response follows motion faster. Return smoothing is the time for displacement to decay to 37%. Preview the website to move the gradient.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             Button(showsLivePreview ? "Close Live Effect Preview" : "Live Effect Preview") { showsLivePreview.toggle() }
@@ -85,8 +85,11 @@ struct MotionInspector: View {
     @ObservedObject var state: WorkspaceShellState
     private var node: DocumentNode? { state.selectedCanonicalNodes.count == 1 ? state.selectedCanonicalNodes.first : nil }
     private var current: CanonicalMotion { node.flatMap { try? CanonicalMotion.resolve($0) } ?? CanonicalMotion() }
-    private var supported: Bool {
-        guard let node, !state.isInspectingPageBackground else { return false }
+    private var supported: Bool { Self.supports(state) }
+    /// Phase C1: the Interactions pane shows the Motion section only when this applies.
+    static func supports(_ state: WorkspaceShellState) -> Bool {
+        guard state.selectedCanonicalNodes.count == 1, let node = state.selectedCanonicalNodes.first,
+              !state.isInspectingPageBackground else { return false }
         return CanonicalMotion.supportedKinds.contains(node.kind)
             && !node.properties.contains { $0.key.rawValue.hasPrefix("form.field.v1.") }
     }
@@ -169,8 +172,11 @@ struct InteractionInspector: View {
     private var variables: [CanonicalStateVariable] {
         document.pages.first { $0.id == state.effectiveSelectedPageID }.map { CanonicalPageState.variables(on: $0) } ?? []
     }
-    private var supported: Bool {
-        guard let node, !state.isInspectingPageBackground else { return false }
+    private var supported: Bool { Self.supports(state) }
+    /// Phase C1: the Interactions pane shows the Interactions section only when this applies.
+    static func supports(_ state: WorkspaceShellState) -> Bool {
+        guard state.selectedCanonicalNodes.count == 1, let node = state.selectedCanonicalNodes.first,
+              !state.isInspectingPageBackground else { return false }
         return CanonicalEventGraph.supportedKinds.contains(node.kind)
             && !node.properties.contains { $0.key.rawValue.hasPrefix("form.field.v1.") }
     }
@@ -194,10 +200,14 @@ struct InteractionInspector: View {
                     .disabled(graph.interactions.count >= CanonicalEventGraph.maximumInteractions)
                     .accessibilityIdentifier("inspector.interactions.add")
                     // C7 (ADR-0066): the page background lists every interaction on the page.
-                    Button("Show All Interactions on This Page") {
-                        if let pageID = state.effectiveSelectedPageID { state.revealPageBackground(pageID: pageID) }
+                    InspectorActionLayout {
+                        Button {
+                            if let pageID = state.effectiveSelectedPageID { state.revealPageBackground(pageID: pageID) }
+                        } label: {
+                            InspectorActionLabel(title: "Show All Interactions on This Page")
+                        }
+                        .accessibilityIdentifier("inspector.interactions.pageOverview")
                     }
-                    .accessibilityIdentifier("inspector.interactions.pageOverview")
                     Text("Interactions run in Preview and the exported website, in the order listed. Click is available on buttons and links; key presses run while the object has keyboard focus; pair pointer interactions with Focus In or Focus Out for keyboard users.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -339,8 +349,11 @@ struct RuntimeStateInspector: View {
     private var variables: [CanonicalStateVariable] { page.map { CanonicalPageState.variables(on: $0) } ?? [] }
     private var overlay: CanonicalOverlay? { node.flatMap { try? CanonicalOverlay.resolve($0) } }
     private var condition: CanonicalPageState.Condition? { node.flatMap { try? CanonicalPageState.condition($0) } }
-    private var supportsObject: Bool {
-        guard let node, !state.isInspectingPageBackground else { return false }
+    private var supportsObject: Bool { Self.supportsObjectSection(state) }
+    /// Phase C1: the Interactions pane shows Overlay & Conditions only when this applies.
+    static func supportsObjectSection(_ state: WorkspaceShellState) -> Bool {
+        guard state.selectedCanonicalNodes.count == 1, let node = state.selectedCanonicalNodes.first,
+              !state.isInspectingPageBackground else { return false }
         return CanonicalEventGraph.supportedKinds.contains(node.kind)
             && !node.properties.contains { $0.key.rawValue.hasPrefix("form.field.v1.") }
     }
@@ -590,7 +603,7 @@ struct VariableValueField: View {
         guard let text = draft else { return }
         let next: CanonicalVariableValue
         if type == .number {
-            guard let number = Double(text.trimmingCharacters(in: .whitespaces)) else { reject(Self.numberProblem); return }
+            guard let number = DesignStyleNumberText.parse(text) else { reject(Self.numberProblem); return }
             next = .number(number)
         } else {
             next = .string(text)
@@ -633,7 +646,7 @@ private struct EffectNumberControl: View {
                     guard text != (draft ?? DesignStyleNumberText.string(displayed ?? value)) else { return }
                     if context == nil { context = state.responsiveInspectorEditContext }
                     draft = text
-                    guard let next = Double(text), next.isFinite, range.contains(next) else {
+                    guard let next = DesignStyleNumberText.parse(text), range.contains(next) else {
                         validation = "Enter \(DesignStyleNumberText.string(range.lowerBound))–\(DesignStyleNumberText.string(range.upperBound)) \(unit)."; return
                     }
                     update(next)
@@ -706,10 +719,13 @@ struct FlowEffectPreview: NSViewRepresentable {
         func update(_ webView: WKWebView) {
             guard ready else { return }
             // Only validated numeric configuration is serialized. The program
-            // itself is fixed SiteForge-owned code and has no author text.
+            // itself is fixed SiteForge-owned code and has no author text. The
+            // resting gradient is the compiled site's static CSS (sorted stops),
+            // built in Swift from the same numbers; it contains no quotes.
+            let background = configuration.staticBackgroundImage
             webView.evaluateJavaScript("""
                 (()=>{const c=\(configuration.json),e=document.getElementById('preview');
-                e.style.backgroundImage='linear-gradient('+(c.angle+90)+'deg,'+c.stops.map(s=>'rgba('+s.red*255+','+s.green*255+','+s.blue*255+','+s.alpha+') '+s.position*100+'%').join(',')+')';
+                e.style.backgroundImage='\(background)';
                 window.SiteForgeDecorativeEffects.update(e,c);})();
                 """)
         }

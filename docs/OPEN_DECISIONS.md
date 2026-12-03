@@ -1,5 +1,37 @@
 # Open Decisions
 
+> **Recorded 2026-12-01 by lane QD (AWS Quick).** Every owner decision of 2026-11-26 (lane V) and 2026-12-01 (lane Q) is now
+> recorded below, appended at the end of this file in number order: OD-050, OD-060, OD-080, OD-090, OD-091, OD-101, OD-121,
+> OD-122, OD-123, OD-130, OD-141–OD-145, OD-153 (with Amendment 1), OD-157, OD-158, OD-159 (closed), OD-165, OD-166, OD-167 and
+> OD-168–OD-190; OD-100 is now Approved. Implementation statuses say who built what on Dec 1; nothing built on Dec 1 has been
+> compiled or run — it is unverified until Codex builds and tests it on the Mac. Open decisions from these lanes: OD-070 and OD-071 (kept Open), OD-120,
+> OD-170 (OD-189 and OD-190 were approved by the owner 2026-12-01 9:35 PM EST). Numbers given to decisions that had none (next free after OD-167; OD-150–OD-164 other than 153/157/158/159
+> were reserved by lanes and left unused):
+>
+> - OD-168: Nov 26 9:55 PM — container queries on static-layout pages (V14a/V19)
+> - OD-169: Nov 26 9:55 PM — container-query Show keeps the object's display (V19)
+> - OD-170: V19 proposal — Show on page-flow pages for a breakpoint-hidden object (OPEN)
+> - OD-171: Nov 26 9:55 PM — nudge shortcut collision (V14b/V20)
+> - OD-172: Nov 26 9:55 PM — Delete with Uses keeps its refusal (V05/V14e, closed)
+> - OD-173: Dec 1 11:56 AM — editor colors follow the system accent (U1)
+> - OD-174: Dec 1 11:58 AM / 12:52 PM — new Header/Footer fill, 24-pt spacing, visible floor (U3/U4/U5)
+> - OD-175: Dec 1 11:58 AM / 2:18 PM — editor-only Object Outlines (U5)
+> - OD-176: Dec 1 11:58 AM — empty header/footer row selects the header/footer (U4)
+> - OD-177: Dec 1 12:52 PM / 1:43 PM / 2:18 PM — laid-out objects: size only (U6, PBM, PB2M, C1)
+> - OD-178: Dec 1 12:52 PM — native window toolbar and canvas context bars (U1b)
+> - OD-179: Dec 1 1:37 PM — snapshot restore while library records are damaged (PBF, closed)
+> - OD-180: Dec 1 2:11 PM (+3:20 PM defaults) — Inspector panes, Page scope, scope header
+> - OD-181: Dec 1 2:11 PM / 3:14 PM / 3:20 PM — left sidebar outline
+> - OD-182: Dec 1 3:14 PM — Layer Rename/Lock commands
+> - OD-183: Dec 1 3:20 PM / 3:47 PM — per-instance Fill/Border/Effects
+> - OD-184: Dec 1 2:18 PM — keep the tile base-stroke hairline (owner choice)
+> - OD-185: Dec 1 3:47 PM / 3:55 PM — schema 28 vs one bump to 29
+> - OD-186: Dec 1 4:28 PM — keep the checkout in iCloud Drive (owner choice)
+> - OD-187: Dec 1 12:52 PM / 3:20 PM — sheet layout style deferred
+> - OD-188: Dec 1 11:58 AM / 12:52 PM — U3/U4 behaviors kept (closed)
+> - OD-189: Dec 1 8:59 PM — R13-F4 per-language page title/description placement (approved 9:35 PM: Website Settings)
+> - OD-190: Dec 1 — collection CSV export and spreadsheet formulas (R2-F13/R8-F13; approved 9:35 PM: keep the round trip, warning sentence)
+
 ## OD-033 — Component variants (SF-0904)
 
 Status: Approved by the owner — 2026-11-25 3:57 PM EST (recorded by Code Forge). The recommended default below is the decision. Raised by Code Forge 2026-11-25.
@@ -1217,7 +1249,7 @@ Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge
 
 ## OD-037 — Data sources and connectors
 
-Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: not started; each needs its own planned batch before code. Lane R review (RD, 2026-11-26): local CSV/JSON import engine (SF-1005, files only) complete in source, not verified (Code Forge batch D05, ADR-0073, 2 tests); the Import tab of the Collections editor is not built; connectors stay deferred.
+Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: not started; each needs its own planned batch before code. Lane R review (RD, 2026-11-26): local CSV/JSON import engine (SF-1005, files only) complete in source, not verified (Code Forge batch D05, ADR-0073, 2 tests); the Import tab of the Collections editor is not built; connectors stay deferred. Lane Q10 (2026-12-01): import read bounded by bytes read (`CollectionImport.readBounded`). Still unverified.
 
 - Affected requirements: SF-1005.
 - Recommended default: Defer: only local collections and file import (CSV/JSON) until a connector permission model and credential storage design is approved.
@@ -1227,7 +1259,7 @@ Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge
 
 ## OD-038 — Localization of authored sites
 
-Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: parts 1–4 written (4c without a right-to-left default language), unverified — batch E02 (ADR-0080): language model, rules, resolution and the `setLocalization` command; batch E03 (ADR-0081): per-node text, alternative-text and image translations, resolution through fallbacks, the missing-translation report, and language changes that drop or swap translations in the same undoable edit; batch E04 (ADR-0082): export writes one tree per language (`/<code>/`) with translations or fallbacks, `lang`/`dir`, hreflang alternates with x-default, every language in the sitemap, translated images, and missing-translation warnings before export; batch E05 (ADR-0083): File > Languages… sheet behind the `localization.site-languages` flag — add, name, remove, order fallbacks, direction, make default, turn languages on/off as one undoable edit, with the number of translations removed shown before Apply and the missing-translation summary; batch E06 (ADR-0084): the Inspector's Translations section — pick a language, see which rule chose each value, translate or clear text, alternative text and images as one undoable edit each, the element's missing translations per language, right-to-left typing; batch E07 (ADR-0085): the canvas and Local Preview show a chosen language exactly as export writes it (view state only, never saved or undone), with a Canvas Language bar, missing-translation count, canvas text editing refused with a recovery, and the Inspector following the shown language; batch E08 (ADR-0086): a shown right-to-left language mirrors the canvas layout the way `dir="rtl"` does in export (laid-out children run from the right, absolutely placed children keep their offset), also in Local Preview, with moving and resizing refused while it is shown. Not built: a right-to-left default language mirrored on the canvas, right alignment of text without authored typography, Website Preview at the shown language's address. Lane R review (RE, 2026-11-26): duplicate comparison entry removed, Make Default + Remove of the old default in one edit, translated images carried and remapped by copy/paste, mirrored-canvas clicks announce only on the selection, Languages pickers labelled; remaining gaps in docs/reviews/LANE-RE-review-2026-11-26.md. Still unverified.
+Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: parts 1–4 written (4c without a right-to-left default language), unverified — batch E02 (ADR-0080): language model, rules, resolution and the `setLocalization` command; batch E03 (ADR-0081): per-node text, alternative-text and image translations, resolution through fallbacks, the missing-translation report, and language changes that drop or swap translations in the same undoable edit; batch E04 (ADR-0082): export writes one tree per language (`/<code>/`) with translations or fallbacks, `lang`/`dir`, hreflang alternates with x-default, every language in the sitemap, translated images, and missing-translation warnings before export; batch E05 (ADR-0083): File > Languages… sheet behind the `localization.site-languages` flag — add, name, remove, order fallbacks, direction, make default, turn languages on/off as one undoable edit, with the number of translations removed shown before Apply and the missing-translation summary; batch E06 (ADR-0084): the Inspector's Translations section — pick a language, see which rule chose each value, translate or clear text, alternative text and images as one undoable edit each, the element's missing translations per language, right-to-left typing; batch E07 (ADR-0085): the canvas and Local Preview show a chosen language exactly as export writes it (view state only, never saved or undone), with a Canvas Language bar, missing-translation count, canvas text editing refused with a recovery, and the Inspector following the shown language; batch E08 (ADR-0086): a shown right-to-left language mirrors the canvas layout the way `dir="rtl"` does in export (laid-out children run from the right, absolutely placed children keep their offset), also in Local Preview, with moving and resizing refused while it is shown. Website Preview opens the shown language's address (ADR-0087, `SiteLanguageOutput.previewPath`; confirmed by lane Q12 2026-12-01). A right-to-left default language is mirrored on the canvas and can be edited there (OD-090 part 1b, lane E1U 2026-12-01, unverified). Not built: right alignment of text without authored typography (OD-090 part 3). Lane Q10 (2026-12-01): item pages inside a language's address are reported (`.languageRouteCollision`; also in Check Website, lane PB-PBO, and the Languages sheet, lane QU). Still unverified. Lane R review (RE, 2026-11-26): duplicate comparison entry removed, Make Default + Remove of the old default in one edit, translated images carried and remapped by copy/paste, mirrored-canvas clicks announce only on the selection, Languages pickers labelled; remaining gaps in docs/reviews/LANE-RE-review-2026-11-26.md. Still unverified.
 
 - Affected requirements: SF-1007, SF-1506.
 - Recommended default: Per-project locales with a default; translatable text and media stored per locale on the node; per-locale routes (/fr/…); export writes one tree per locale with hreflang. App UI localization stays English-only until release.
@@ -1297,7 +1329,7 @@ Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge
 
 ## OD-045 — Video, audio, SVG and fonts
 
-Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: SF-0804 SVG complete in source, not verified (Code Forge batches B01 and B04, 2026-11-26, ADR-0050); SF-0805 fonts complete in source, not verified (Code Forge batches B02 and B04, 2026-11-26, ADR-0051); SF-0803 video/audio complete in source, not verified (Code Forge batch F01, 2026-11-26, ADR-0100; files limited to 16 MB, see OD-100). Lane R review (RB, 2026-11-26): playback edits validated before commit, new-project resources check fonts and media, Video & Audio… in the Site menu, media diagnostic records. Still unverified.
+Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: SF-0804 SVG complete in source, not verified (Code Forge batches B01 and B04, 2026-11-26, ADR-0050); SF-0805 fonts complete in source, not verified (Code Forge batches B02 and B04, 2026-11-26, ADR-0051); SF-0803 video/audio complete in source, not verified (Code Forge batch F01, 2026-11-26, ADR-0100; files limited to 16 MB, see OD-100). Lane R review (RB, 2026-11-26): playback edits validated before commit, new-project resources check fonts and media, Video & Audio… in the Site menu, media diagnostic records. Still unverified. Lane Q08 2026-12-01: unavailable originals named, pre-read size check for images and fonts, SVG `image-set()` removed, clipboard SVG must be canonical sanitized; lane PB-PBO: an intact SVG cleaned by an older rule is reported `asset-svg-outdated` with a re-import repair; GIF output per OD-158. Still unverified.
 
 - Affected requirements: SF-0803, SF-0804, SF-0805.
 - Recommended default: Video/audio as local assets with poster image and native controls (no transcoding); SVG imported as a sanitized asset (scripts, external references and event attributes removed) rendered as an image; fonts: project-embedded WOFF2/TTF with license note and system-font fallback stacks.
@@ -1307,7 +1339,7 @@ Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge
 
 ## OD-046 — Shared component libraries
 
-Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: partial in source, not verified (Code Forge lane A batch A03, 2026-11-26, ADR-0041): exported versioned library files of component definitions and color tokens, import as a read-only copy, reviewed update with comparison, detach; images, fonts, nested library dependencies and live linking not built. Lane R review (RA, 2026-11-26): an update's record keeps every identity its versions delivered, so Undo of an update shows the earlier version and keeps it read-only; library row buttons name their library for VoiceOver. Still unverified.
+Status: Approved by the owner — 2026-11-26 1:30 PM EST (recorded by Code Forge). The recommended default is the decision. Implementation status: partial in source, not verified (Code Forge lane A batch A03, 2026-11-26, ADR-0041): exported versioned library files of component definitions and color tokens, import as a read-only copy, reviewed update with comparison, detach; images, fonts, nested library dependencies and live linking not built. Lane R review (RA, 2026-11-26): an update's record keeps every identity its versions delivered, so Undo of an update shows the earlier version and keeps it read-only; library row buttons name their library for VoiceOver. Still unverified. Lane Q04 (2026-12-01): damaged, unsupported or foreign library records keep every definition and token protected until Remove All Library Records (audit finding 5); lane QU announces the damage on open; snapshot restore stays refused meanwhile (OD-179). Images and fonts in library files: OD-050 (c). Still unverified.
 
 - Affected requirements: SF-0906.
 - Recommended default: A library is an exported, versioned package of component definitions and tokens that other projects import as a read-only copy with update/compare; no live linking across projects in the first slice.
@@ -1349,7 +1381,7 @@ Status: Open — raised by Code Forge lane C, 2026-11-26. Implementation status:
 
 ## OD-100 — Video and audio files larger than 16 MB
 
-Status: Open — raised by Code Forge lane F, 2026-11-26. Implementation status: not started (waiting for this decision); files over 16 MB are refused with a plain message (ADR-0100).
+Status: Approved by the owner — 2026-11-26 8:17 PM EST (recommended default; recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md`). Implementation status: Built (lane F01 / V08, unverified); files over 16 MB are refused with a plain message (ADR-0100).
 
 - Affected requirements: SF-0803-004, SF-0803-007.
 - Context: OD-045 says video/audio are local assets with no transcoding. Project resources are kept in memory and in the package with a 16 MB per-file limit (`ImageAsset.maximumResourceBytes`), which is small for video.
@@ -1368,3 +1400,404 @@ Status: Open — raised by Code Forge lane H, 2026-11-26. Implementation status:
 - Alternative: no budgets by default (0 = no limit) and/or "Block Static Release on warnings" as the default policy.
 - Tradeoff: the default flags heavy pages and files without blocking anyone; no-budget defaults hide size problems, and a blocking default would stop builds that write today.
 - Safe temporary assumption: the recommended default.
+
+## OD-050 — Later versioning and library slices: automatic snapshots, rendered comparison, resources in libraries
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default); design choices D1 A, D4 A, D5 A and D6 A approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V07-review-2026-11-26.md`. Implementation status: (a) automatic snapshots and (b) rendered comparison built Dec 1 by lane E1S (ADR-0169; File menu and Quick Open entries by lane F2); (c) component library file version 2 core (images and project fonts) built Dec 1 by lane E3M, library-sheet listing by lane E3U, identity-conflict refusal R12-F1 applied by lane QM — all unverified until Codex builds and tests on the Mac (rendered comparison needs WebKit on the Mac). Not built: read-only protection of library-owned images/fonts (library index v2), outside reusable styles in libraries, "From <library>" badges, update releasing assets a new version dropped, a `components.library-resources` flag (review R12-F6).
+
+- Affected requirements: SF-1301-004 (automatic checkpoints and pruning), SF-1306 (rendered comparison mode), SF-0906 (resources and styles in libraries).
+- Context: OD-043 approved named snapshots and a structural/visual diff; the structural diff is built (ADR-0040, ADR-0042). OD-046 approved definitions and tokens only; components using images, video/audio, translations, project fonts, page links or outside reusable styles were refused by name.
+- Recommended default (the decision): (a) automatic snapshots off by default, one per save at most every 30 minutes, at most 5 kept and pruned oldest first, never counting toward the 10 named snapshots; (b) a rendered comparison of one page of both versions with the Local Preview renderer at a chosen breakpoint width and language, side by side and as a difference overlay with a stated 1% pixel tolerance, built and verified on a Mac; (c) library files version 2 carrying the images and fonts their components use (size-limited), imported as read-only copies with identity-conflict refusal; video/audio and translations stay refused.
+- Dec 1 choices (3:47 PM EST): D1 A — the automatic-snapshot setting is per project; D4 A — a carried font's licence keeps web-embedding-allowed + unconfirmed, Editing-only fonts are refused; D5 A — a same-name face from a different file is refused; D6 A — limits 16 MiB per library file, 4 MiB per resource, 64 resources; library file version 2 is written only when resources are carried (version 1 otherwise).
+- Alternative: keep the current slices (named snapshots, structural diff, definitions and tokens only).
+- Tradeoff: each part adds storage, rendering and test surface that Codex must verify.
+- Open for Codex/owner: reuse an existing identical asset on library import instead of refusing (R12-F1 design part); misleading message when an update replaced a carried file under the same identity (R12-F4).
+
+## OD-060 — WOFF2 fonts that Core Text can't read
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V08-review-2026-11-26.md`. Implementation status: Built (lane V08, unverified): the specific refusal is the shipped behavior.
+
+- Affected requirements: SF-0805-002/003/004/007.
+- Context: OD-045 approves WOFF2/TTF project fonts; import reads family, weight, style and embedding rights through Core Text. When Core Text can't read a WOFF2 file whose header is intact, SiteForge can't check those facts.
+- Recommended default (the decision): keep refusing such files with the specific "unreadable-woff2" message (import the TrueType version or export the WOFF2 again).
+- Alternatives: import with guessed facts (family from the file name, 400 normal, rights not confirmed); or add a WOFF2 decoder to read the OS/2 and name tables.
+- Tradeoff: guessed facts can export a damaged file or a wrong weight unnoticed; a decoder adds code and attack surface.
+- Safe temporary assumption: refuse (current behavior).
+
+## OD-080 — CMS scope after local collections and file import
+
+Status: Approved by the owner — 2026-11-26 8:04 PM EST (recommended default); parts A and B confirmed and part B designed 2026-12-01 3:47 PM EST (recommended: B-1 a, B-2 a, B-3 a, B-4 a); part C deferred. Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md`, `LANE-V10-review-2026-11-26.md` and `_quick-scratch/handoff/phaseE/E2.md`. Implementation status: Part A built Dec 1 by lane E1D (collection CSV/JSON export `CollectionExport.swift`, binding display model `CollectionBindingDisplays`, import/export UI-test hooks; export UI, canvas binding chips and the import UI journey applied by lane E1U), field defaults live at document schema 29 (lane E2M) with the Collections › Fields default editor and Inspector "Value from collection" (lane E2U). Part B built Dec 1 by lane E3M (`CollectionItem.translations`, schema 29) with the Items-pane language editing UI by lane E3U. All unverified until Codex builds and tests on the Mac. Part C: not built (deferred by decision).
+
+- Affected requirements: SF-1001-003, SF-1002-003, SF-1003-006, SF-1005, SF-1001-006/SF-1002-006/SF-1005-006 (UI tests).
+- Part A (approved): CSV/JSON export of a collection from the Import & Export tab, the mirror of import (round trip tested); an optional default value per field (`CollectionField.defaultValue`, copy-on-create; stored from document schema 29 — the Nov 26 text said schema 27, superseded by the 3:47 PM schema rule, see OD-185); binding display on the canvas and in the Inspector; a test-only hook that hands the Collections editor a fixture file.
+- Part B (approved 2026-12-01 3:47 PM EST): per-item translations stored in `CollectionItem.translations` (B-1 a); text and rich text fields only (B-2 a); lists filter, order and paginate on default-language values and show translated values (B-3 a); import/export of the default language only in v1 (B-4 a).
+- Part C (as decided 2026-12-01 3:47 PM EST): publish scheduling and authors stay deferred; authors are modelled as an ordinary reference field to an "Authors" collection (works today without code).
+- Alternative: keep the CMS at OD-035/OD-037 scope for the first release.
+- Tradeoff: each item adds schema/UI/test surface Codex must verify; deferring leaves the listed requirements Partial.
+- CSV formula risk of the export: OD-190, approved 9:35 PM EST (round trip kept, warning sentence in the Export group; lane QZ); deleting the item a reference default points to fails Apply generically (R8-F7, design-level).
+
+## OD-090 — Site languages: mirrored editing, more translatable values, logical alignment
+
+Status: Approved by the owner — 2026-11-26 8:16 PM EST (recommended default); part 1b choices D-090-a A, D-090-b A, D-090-c A and the part 2 storage form approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md`, `LANE-V11-review-2026-11-26.md` and `_quick-scratch/handoff/phaseE/E2.md` §1.5. Implementation status: Part 1 first half built Nov 26 (lane V11, unverified). Part 1b built Dec 1 by lane E1U: moving/resizing on the mirrored canvas map through `RightToLeftTransformMapping` (shown right-to-left translations too, D-090-a A); Mirror Layout is on at every open for a right-to-left default and off per window (D-090-b A); inline text editing while mirrored with exported alignment and right-to-left base direction (D-090-c A). Part 2, as decided 2026-12-01 3:47 PM EST — page name/title/description translations stored as `locale.translation.v1.<id>.page.*` on the page root — built Dec 1 by lane E3M (model, schema 29) and lane E3U (Page scope fields); routes are not translated. The other half of the Nov 26 part 2, translations of component-instance text overrides (`locale.translation.v1.<id>.override.<property>`), is NOT built: the `override.` scope is reserved and refused (OD-142 decision, 3:47 PM). Part 3 (logical `start`/`end` text alignment in export): not built. Everything built is unverified until Codex builds and tests on the Mac.
+
+- Affected requirements: SF-1007-002, SF-1007-007, SF-1506-002, SF-1506-003.
+- Recommended default (the decision, Nov 26): (1) keep moving and resizing refused while the canvas is mirrored until Codex verifies the mirrored geometry, then map pointer deltas through the mirrored layout and mirror a right-to-left default by default; (2) translate component instance text overrides and page titles/descriptions; (3) export `leading`/`trailing` text alignment as CSS `start`/`end`.
+- Overlap: collection item values stay under OD-080 part B; variant overrides stay under OD-142.
+- Alternative: keep authoring left to right only and rely on export for right-to-left review.
+- Tradeoff: (1)–(3) touch transforms, schema-adjacent keys and every exported stylesheet, which Codex must verify.
+- Per-language page title/description are edited in Website Settings (OD-189, approved 9:35 PM EST, review R13-F4; lane QZ). Open: E4 step 0 mirrored-geometry gate and the manual RTL checks in `LANE-PE-E1U-2026-12-01.md`.
+
+## OD-091 — Site date and number formatting per language
+
+Status: Approved in principle by the owner — 2026-11-26 8:16 PM EST; design approved 2026-12-01 3:47 PM EST (recommended: D1 a, D2 a, D3 a, D4 a). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `_quick-scratch/handoff/phaseE/E2.md` §2. Implementation status: Built Dec 1 by lane E3M (`SiteForge/SiteValueFormatting.swift`, ADR-0167, no schema change; 32-language table) with the Languages-sheet sample line and the expression formatting note by lane E3U; unverified until Codex builds and tests on the Mac. Open: verify the table against the pinned CLDR 44 (review R12-F8, e.g. bare `pt`); canvas template previews and the Collections editor preview keep English formats.
+
+- Affected requirements: SF-1506-002, SF-1003 (expression output), SF-1007.
+- Decision: D1 a — F1, automatic from each language's code with a built-in deterministic table, no setting and no schema change; D2 a — `formatDate` short/medium/long/dayMonthYear, the decimal mark of `format()`, and a new `formatNumber()` with grouping, while plain numbers and `text(number)` stay machine form; D3 a — Western digits 0–9 in every language for v1; D4 a — about 30 seed languages with language-only fallback, English otherwise with a Check Website note.
+- Alternatives: a site switch (F2) or per-language authored formats (F3); Foundation/ICU at export time (breaks byte-identical exports across macOS versions).
+- Tradeoff: the built-in table keeps output deterministic; it must be maintained by hand against CLDR.
+
+## OD-101 — Project file retention and compaction (images, fonts, media)
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V08-review-2026-11-26.md`. Implementation status: Built (current behavior, unverified): project files nothing uses are never removed automatically; images, fonts and media share the 2,000-file limit. An explicit Compact Project command is not built.
+
+- Affected requirements: SF-0803-004/005, SF-0804-005, SF-0805-005, SF-0807, SF-1301.
+- Recommended default (the decision): keep never-pruning so Undo, saved history and snapshots stay exact; later add an explicit, undo-safe "Compact Project" that removes only resources no document state, retained history entry or snapshot references.
+- Alternatives: automatic save-time compaction; separate caps per kind.
+- Safe temporary assumption: never prune (current behavior).
+
+## OD-121 — Browser targets for Check Website's browser support report
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V12-review-2026-11-26.md`. Implementation status: Built (lane V12, ADR-0123, unverified): the browser support table uses these targets.
+
+- Affected requirements: SF-1211-003, SF-1208-003, SF-1205.
+- Decision: grade generated output for Safari 17, Chrome 120, Edge 120 and Firefox 121; every feature SiteForge uses keeps a written fallback, so older targets degrade visibly and never break. Targets are app constants, not project settings.
+- Alternative: per-project targets or a rolling "last two years" baseline.
+- Tradeoff: fixed targets need no schema or UI and keep reports comparable.
+
+## OD-122 — Authored CSS-rule model and "which rule wins" view (SF-1204)
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default: defer). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V12-review-2026-11-26.md` (number assigned by lane QD as the owner log asked: "OD-122 unless taken"). Implementation status: Deferred by approved decision; not built.
+
+- Affected requirements: SF-1204-001/002/003.
+- Context: an authored CSS-rule model and an Inspector view of which rule wins are outside OD-042 (static export only).
+- Decision: keep CSS generated-only for now and expose `StaticCSSOptimizer.trace` in a later Inspector item.
+- Safe temporary assumption: generated CSS only.
+
+## OD-123 — Authored runtime modules and runtime provenance in Check Website
+
+Status: Approved by the owner — 2026-11-26 8:34 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V12b-review-2026-11-26.md`. Implementation status: Built (lane V12b, ADR-0124, unverified). Lane Q11 (2026-12-01) added Static Release browser parity cases.
+
+- Affected requirements: SF-1205-001, SF-1205-002, SF-1205-003, SF-1205-008.
+- Decision: the runtime stays generated-only (menus, Flow, motion, interactions) in one content-hashed file per site in Static Release; authors add their own scripts through Custom Code (SF-1107); Check Website shows the bundle in Output files and Profile comparison; no source maps.
+- Alternative: an authored module model, a per-page runtime parts list and source maps.
+- Tradeoff: the alternative adds a canonical model, schema change, UI and security review of author code.
+
+## OD-130 — External markup and asset import (SF-0309 importer)
+
+Status: Approved by the owner — 2026-11-26 8:06 PM EST (recommended default); D7 A, D8 A and D9 A approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V13-review-2026-11-26.md`. Implementation status: Staged File › Import Assets… built Dec 1 by lane E1S (ADR-0170), reachable from the File menu and Quick Open through the command registry by lane F2 (it had no caller before, review R9-F5), "Import N Assets" undo name by lane E3M, folder-name fix by lane F1 (R2-F9); unverified until Codex builds and tests on the Mac. HTML/CSS markup import: deferred by decision, not built.
+
+- Affected requirements: SF-0309-001, SF-0309-002, SF-0309-006, SF-0309-007.
+- Decision: a first importer for images, fonts and media only (already canonical asset kinds), staged in a preview sheet and committed as one undoable transaction; HTML/CSS markup import deferred.
+- Dec 1 choices: D7 A — files and folders; an image subfolder becomes an asset folder; D8 A — keep the per-kind immediate imports; D9 A — no shortcut until the command registry.
+- Alternative: include a static HTML/CSS importer mapping a supported subset to frames, text and styles.
+- Tradeoff: assets-only ships safely on today's model; markup import needs mapping rules and fidelity limits.
+
+## OD-141 — Nested override paths and slot filling of inner instances (SF-0905, SF-0903)
+
+Status: Approved by the owner — 2026-11-26 7:40 PM EST (recommended default); design approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V02-review-2026-11-26.md`. Implementation status: Model built Dec 1 by lane E2M (`SiteForge/ComponentOverridePaths.swift`, ADR-0168, document schema 29, clipboard v9); Inspector breadcrumb (Properties › Component › Inner Components) and Layers rows for text and visibility values by lane E2U; path media values count as asset uses and Detach refuses while a path's first step is missing (lane F1, reviews R10-F4/F5). All unverified until Codex builds and tests on the Mac. Not built: choice, media, action and variant values from the UI, path slot supply, canvas drill-in.
+
+- Affected requirements: SF-0905-001/003/004/005, SF-0903-002/003, SF-0901-003, SF-0308-003/004.
+- Decision: an override path is the ordered list of stable instance node IDs from the outer definition down to the inner instance (at most `CanonicalComponentGraph.maximumNestingDepth` − 1 steps), stored on the page copy as `component.path.v1.<path>.<typed property key>`; the deepest authored value wins (page path value, then the value authored inside the outer definition, then the inner default); a path that stops resolving becomes the existing retained conflict (OD-019); slot markers and membership of inner instances use the same path.
+- Dec 1 design choices: path keys on any copy, including copies inside definitions; the inner variant choice is set through a path now; Inspector breadcrumb and Layers now, canvas drill-in later.
+- Alternatives: keep one level; or promotion (the outer definition re-exposes chosen inner properties).
+- Tradeoff: paths give full control but add a key format, migration and transfer remapping for every copy path.
+
+## OD-142 — Translating a component variant's own text (SF-0904 × SF-1007)
+
+Status: Approved by the owner — 2026-11-26 8:00 PM EST (recommended default); key form approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V03-review-2026-11-26.md`. Implementation status: Model built Dec 1 by lane E2M (schema 29, ADR-0087 amendment); validation inside real component definitions fixed by lane F1 (review R10-F1, was a high finding); removing or re-keying a variant text override carries its translations in the same batch (`VariantTranslationCascade`, lane E3U, R10-F12). All unverified until Codex builds and tests on the Mac. Not built: editing variant text translations in the Inspector (needs `SiteTranslationEditing.prepare(variantTarget:)`).
+
+- Affected requirements: SF-0904, SF-1007.
+- Context: OD-033 variants may override `content.text` and the control label per variant; OD-038 translations were stored for the base value only, so a copy showing a variant with its own text printed the default language.
+- Decision: variant text is translatable like base text, stored as `locale.translation.v1.<locale>.variant.<target>.text` next to the override; fallback chain → the default-language variant text, reported as missing; the `override.` scope is reserved now for OD-090 part 2 (instance text overrides) and refused until built.
+- Alternatives: ignore a variant's text override in other languages; or report each untranslated variant text as missing only.
+- Tradeoff: the decision needs a new translation key shape (schema 29) and Inspector work.
+
+## OD-143 — Container query width basis for padded or bordered containers
+
+Status: Approved by the owner — 2026-11-26 8:06 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V04-review-2026-11-26.md`. Implementation status: Built (lane V16, unverified): content-box container width via `contentInset` and one `evaluated` path.
+
+- Affected requirements: SF-0605-003, SF-1204-003.
+- Decision: the canvas measures a container's content box (inside padding and border), like the browser, through one shared inset helper also used by the layout and box-style emitters.
+- Alternative: keep the frame width and document the difference.
+
+## OD-144 — Structured data (SF-1207)
+
+Status: Approved by the owner — 2026-11-26 8:06 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V05-review-2026-11-26.md`. Implementation status: Built (lane V16, unverified): one JSON-LD block per page when a site address is set.
+
+- Affected requirements: SF-1207-001, SF-1207-003.
+- Decision: schema.org WebSite and WebPage JSON-LD generated only from typed metadata (site name, page title, description, absolute URL), only when the site address is set; no authored JSON.
+- Alternative: defer structured data.
+
+## OD-145 — Saving the export target
+
+Status: Approved by the owner — 2026-11-26 8:09 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V06-review-2026-11-26.md`. Implementation status: Built (current behavior, unverified).
+
+- Affected requirements: SF-1209-001, SF-1209-006.
+- Decision: the export target stays a choice made at each export (folder or zip), never stored in the project; revisit with publishing adapters (SF-1210).
+- Alternative: store a preferred target in `ProjectPreferences.build` with a bound File command.
+
+## OD-153 — What happens to the item an export replaces
+
+Status: Approved by the owner — 2026-12-01 10:16 AM EST (recommended default); Amendment 1 approved 2026-12-01 1:43 PM EST (recommended default). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-Q03-2026-12-01.md`. Implementation status: Built Dec 1 by lane Q03 (ADR-0153; identity-bound folder/ZIP promotion), Amendment 1 by lane PB2M (`LocalStaticBuildWriteError.destinationChanged(retainedItemPath:)`), the no-exchange fallback by lane PF-F1 (ADR-0153 Amendment 2) with its "website was not exported; your item is kept as <path>" report when another item takes the destination during the replace by lane G1 (`destinationTakenDuringReplace(movedAsidePath:)`, reviews R21-F2/R19-F1); unverified until Codex builds and tests on the Mac (export selectors plus an exFAT/SMB check). Open (design-level): a failed removal of the approved displaced item is still silent (review R2-F4b).
+
+- Affected requirements: SF-1206-004, SF-1209-004.
+- Decision: after the atomic swap, delete only the device/inode-verified item the user approved; any other item at the destination is never deleted. ADR-0007 never unlinks a displaced package; export intentionally deletes the approved item, matching the previous `replaceItemAt` behavior.
+- Amendment 1 (1:43 PM EST): if something else writes the destination between the final identity check and the atomic swap, the export detects it after the swap (the swapped-out item is not the approved one), reports that the destination changed (specific status text in the Build window and Website Preview, naming the kept item's hidden `.siteforge-build-<UUID>` path), and never deletes or moves that item back. Deletion applies only to the verified approved item.
+- Alternatives: move the replaced item to the Trash; or always retain it under OD-014.
+- Safe temporary assumption: the recommended default.
+
+## OD-157 — Container opacity on pages with page flow (SF-0508-003, SF-0601-003, SF-1204-003)
+
+Status: Approved by the owner — 2026-12-01 11:53 AM EST (recommended default). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-Q07-2026-12-01.md`. Implementation status: Built Dec 1 in fix wave F (not in Phase B as the decision asked — coordinator omission, review R4-F1): renderer grouping planner `CanvasOpacityGrouping` by lane PF-F1; canvas tile/text drawing as one transparency group and the Value Sources note "Applies to its contents" by lane PF-F2; export CSS and hit-testing unchanged; unverified until Codex builds and tests on the Mac (`CanvasTextRenderingTests/testPageFlowContainerOpacityPaintsItsSubtreeAsOneGroupLikeBrowsers`, Mac check 4 in `LANE-PF-F2-2026-12-01.md`). Open for the owner: pages with automatic sizing (LANE-PF-F2 remaining work).
+
+- Affected requirements: SF-0508-003, SF-0601-003, SF-1204-003, SF-0605-003.
+- Context: the canvas applied opacity per object; pages with page flow nest children inside their container's element, so CSS `opacity` on a container fades the container and its contents as one group.
+- Decision: on pages with page flow the canvas paints a container whose opacity is below 1 together with its contents as one group (transparency layer over the subtree), matching browsers; static-layout pages keep per-object opacity; Value Sources says "Applies to its contents" for such containers; exported CSS unchanged; hit-testing unchanged.
+- Alternative: keep per-object opacity and change export instead.
+- Tradeoff: needs a renderer change (grouped painting); the alternative changes exported CSS for existing sites.
+
+## OD-158 — Website output for GIF, TIFF and HEIC images
+
+Status: Approved by the owner — 2026-12-01 10:16 AM EST (recommended default). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-Q08-2026-12-01.md`. Implementation status: Built Dec 1 by lanes Q12 (`StaticAssetExportPlanner` GIF output) and PB-PBO (GIF gates in `isVerifiedAssetPath` and `StaticFillLayerStyleOutputEmitter.rule(for:)`; GIF fills and video posters); TIFF/HEIC stay `asset-unsupported` with a specific message at build; unverified until Codex builds and tests on the Mac. Not built: saying at import (panel text and Assets row) that TIFF/HEIC are editor-only (review R3-F4).
+
+- Affected requirements: SF-0802-004, SF-0801-004, SF-1206-004, SF-1209.
+- Decision: website output for GIF images exports the original bytes unchanged (`assets/<sha256>.gif`, same integrity checks); TIFF and HEIC stay refused with `asset-unsupported` and a clear message.
+- Alternatives: convert TIFF/HEIC at export; or refuse GIF/TIFF/HEIC at import.
+- Tradeoff: the decision is a small planner/compiler change and keeps originals.
+
+## OD-159 — Semantic footer contact output (mailto:/tel: and `<address>`)
+
+Status: Approved by the owner — 2026-12-01 10:16 AM EST (option A, recommended). Closed — keep current behavior. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-Q09-2026-12-01.md`. Implementation status: Closed — keep current behavior. Lane QU 2026-12-01: custom footer lines are built as plain Text (tested, unverified).
+
+- Affected requirements: SF-0502, SF-0802, SF-1102 (footer content).
+- Decision: footer contact details stay plain Text (option A). No `mailto:`/`tel:` link kinds, no `<address>` element, no widening of `CanonicalLinkTarget.validateExternal`.
+- Alternatives: (B) strict `mailto:`/`tel:` link kinds plus an `<address>` element; (C) B without `<address>`.
+
+## OD-165 — Shared site header and footer
+
+Status: Approved by the owner — 2026-12-01 2:11 PM EST (S3 D3=B: make a shared site header and footer; overrides the earlier "no live-linked header/footer" rule) and D1–D12 approved 2026-12-01 2:27 PM EST (all recommendations). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `_quick-scratch/handoff/phaseS/S4.md` §6. ADR-0165. Implementation status: Storage, schema 28 migration (no-op), export, Browser Preview, Check Website and commands built Dec 1 by lane C3a; canvas editing, the Page › Header & Footer picker, promote/use/detach/delete sheets, Navigator Site badges and the one-time hint by lane C3b; New Page Site/None by lanes E3M/E3U; deterministic output keeps interaction identities (lane PF-F1). D4 shipped as slice C: Inspector style, typography, opacity/fill, advanced style, visibility, link and image edits apply in place; Geometry/Sizing/Fluid/Container layout/Container query and formatting paste stay in Edit Site Header (isolation). All unverified until Codex builds and tests on the Mac.
+
+- Affected requirements: SF-0303, SF-0304, SF-0308, SF-0806.
+- D1 A′: a site chrome page (`PageRole.siteChrome`, stored like component definitions) with a per-page root property `site.chrome.v1.header/footer = "site"`.
+- D2 a: migration changes nothing (every page keeps "This page only"); "Make this the site header…" promote sheet (one undo, pre-ticks matching pages) and a one-time hint.
+- D3 A: new pages default to Site when the site has a site header/footer. D4 A (target), shipped via slice C: edit in place with the "used on N pages" banner.
+- D5 A: no per-page differences in v1 (detach instead). D6 A: 404 and template pages may use Site.
+- D7 A: always write schema 28 (28 = shared site header/footer only; see OD-185). D8 A: Use site header replaces a page copy with confirmation, refused while inbound references exist.
+- D9 A: promoting over an existing site header replaces it with a warning. D10 A: projected deterministic per-page IDs in export.
+- D11 A: delete asks Remove from all pages vs Keep a copy on each page. D12 A: keep Copy Header/Footer to Pages… with new text.
+- Supersedes: the CODEX_QUEUE / PageChromeCopySheet rule "No live-linked Header/Footer model" (independent copies remain available).
+- Open (design-level, LANE-PF-F1): navigate-to-graph references (R3-F07), refusing This page only while links point into the header (R3-F08), hint cost on large projects (R3-F09).
+
+## OD-166 — Central workspace command registry
+
+Status: Approved by the owner — 2026-11-26 8:17 PM EST; D-REG-a A, D-REG-b A and D-REG-c A approved 2026-12-01 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-PE-E1U-2026-12-01.md`. ADR-0166. Implementation status: Built Dec 1 by lane E1U (`SiteForge/WorkspaceCommandRegistry.swift`: File-group sheets, Show History, New Page, Page › Header/Footer, Selection › Rename/Lock/Select Parent, View nudges and Mirror toggle, Quick Open); lane F2 added `assets.import.present`, `snapshots.automatic.toggle`, `versions.compare.visual` (no shortcuts, D9 A) and made the menu views observe the window state (`ObservedRegistryMenuButton`, reviews R7-F1/R9-F4). unverified until Codex builds and tests on the Mac. Not built: Return renames a Layers row (D-REG-b second half), migration of hand-written menu items, toolbar, keyDown and accessibility actions.
+
+- Affected requirements: SF-xxxx-006 for every lane's sheets and commands (Project Fonts…, Video & Audio…, Recolor SVG…, Snapshots…, Languages…, Collections…, History…).
+- Decision (Nov 26): every lane sheet and command added since batch 17 joins the central command registry as menu commands, discoverable by keyboard; one cross-lane batch after Codex review.
+- Dec 1 choices: D-REG-a A — site-sheet commands stay in the File group; D-REG-b A — Rename/Lock have no shortcut and Return renames a Layers row; D-REG-c A — disabled commands are listed dimmed with the reason in Quick Open.
+- Consequence to profile: each Commands render evaluates about 30 registry availabilities (review R7-F6).
+
+## OD-167 — Inner spacing: one value, and how content-box behavior is kept
+
+Status: Approved by the owner — 2026-12-01 3:55 PM EST (Option A, recommended); interpretation for Sections with defaulted inner spacing confirmed 2026-12-01 6:33 PM EST (recommended). Proposed by lane C4 as "OD-166"; recorded as OD-167 because OD-166 is the command registry. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-PD-C4-2026-12-01.md`. Implementation status: Built Dec 1 at document schema 29 by lane E2M (model, migration, `DocumentMigrationReport.conversions`) and lane E2U (one Inner spacing field in Properties › Layout, Design field removed, Apply Inner Spacing always enabled); variant overrides/unsets of Design padding converted too (lane PF-F1, review R10-F2); unverified until Codex builds and tests on the Mac. Mac check: static-build golden comparison against pre-E2 output for box-only and container-only documents (review R10-F3 — the source tests compare two schema-29 builds).
+
+- Affected requirements: SF-0506 (box style), SF-0601/SF-0603 (container layout), SF-0309 (migration).
+- Decision (Option A): one value in `layout.padding` (plus breakpoint overrides and fluid values as today) and a closed boolean marker `style.box.v1.contentBox` on Frame/Section that keeps today's box-padding behavior (content box, static CSS padding, natural-flow padding, non-responsive).
+- Migration on decode: box only → `layout.padding = P` + marker; container only → unchanged; both equal → drop the box key + marker; both differ → keep the container value, drop the box value + marker, and record "Node <name>: inner spacing <P> dropped, kept <C>" in `DocumentMigrationReport.conversions`. Reusable style definitions with padding move to each linked node the same way.
+- Interpretation (6:33 PM EST): a Section with Design padding whose inner spacing is the untouched default (48) keeps its Design padding (`layout.padding` = box value + marker), so its export stays byte-identical; "keep the container value" applies only when the container padding was authored.
+- All readers use `CanonicalInnerSpacing.contentBoxPadding(node, breakpoint:)`. Export stays byte-identical for box-only and container-only documents; both-differ documents change and are reported.
+- Schema: built with the shared bump to 29 (3:55 PM EST; supersedes the 3:14/3:47 PM notes that put it in 28).
+- Alternatives: B — no marker, every Frame/Section with inner spacing is a content box; C — no marker, the merged value is never a content box.
+- Open for owner/Codex: Inner spacing is now variant-capable (R10-F2 coordinator default); pasting a clipboard or importing a library file from an older SiteForge converts silently (R10-F7, R21-F6).
+- Wave G (lane G1, unverified): an upgrade from schema < 29 that converted Design padding opens with a clean undo-history baseline (persisted entries could replay with a new meaning, R21-F3/R14-F3); imported library digests are re-recorded so padded library copies stay Current (R21-F1); a migrated v8 clipboard becomes a v9 envelope (R14-F1); the upgrade summary says "Changed N value(s) during the upgrade" (R21-F5).
+
+## OD-168 — Container queries on static-layout pages work in browsers (SF-0605-003)
+
+Status: Approved by the owner — 2026-11-26 9:55 PM EST (owner choice: the alternative, not the recommended default — make them work in the browser). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V19-review-2026-11-26.md` (V14a proposal, number assigned by lane QD). Implementation status: Built (lane V19, ADR-0031 amendment, unverified until Codex builds and runs the tests and a browser check).
+
+- Affected requirements: SF-0605-003/004, SF-0603-003.
+- Decision: static-layout export gives every container-query container a real DOM container ancestor: each queried container's contents are written in a zero-origin content-box wrapper (`container-type: inline-size`, `sf-cq-<name> sf-cqid-<id>`), so `@container` rules match in browsers as on the canvas, without changing positions, order, accessibility, interactions/overlays, motion, language trees, collection pages or Static Release/integrity outputs.
+- A container holding a positioned object or overlay can't be queried on such pages (`container-query-container-positioned`).
+- Recommended default that was not chosen: report such rules as "applies on the canvas only" in Check Website.
+
+## OD-169 — Container-query Show restores the object's own display (SF-0605-003)
+
+Status: Approved by the owner — 2026-11-26 9:55 PM EST (fix now). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V19-review-2026-11-26.md`. Implementation status: Built (lane V19, ADR-0143 amendment, unverified).
+
+- Decision: Show writes no `display` and lifts hides (later rule wins in browsers as on the canvas); static pages reveal objects hidden at another breakpoint or by a less specific rule; containers keep flex/grid/inline-flex, text and controls their own display.
+- On pages with page flow an object hidden at that breakpoint stays hidden (`container-query-show-without-layout`) — see OD-170.
+
+## OD-170 — Container-query Show on pages with page flow for an object hidden at that breakpoint
+
+Status: Open — proposed by lane V19, 2026-11-26 (recorded by lane QD 2026-12-01); the owner has not decided. The recommended default is built as the safe temporary assumption. Implementation status: Recommended default built (lane V19, unverified): the object stays hidden on canvas and in export with the `container-query-show-without-layout` finding.
+
+- Affected requirements: SF-0605-003/004, SF-0603-003.
+- Context: `ConnectedPageOutput` lays out only visible objects per breakpoint, so a revealed object would have no position and its siblings would not make room.
+- Recommended default: keep it hidden there on canvas and in export and say why (recovery: show it at that breakpoint in Visibility and hide it with a rule).
+- Alternative: write a second layout for that breakpoint under the container condition (the object and its reflowed siblings), a larger change to `ConnectedPageOutput`.
+- Tradeoff: the default is small and truthful; the alternative changes connected output for every such page.
+- Deadline: before SF-0605 is release-complete. Safe temporary assumption: the recommended default.
+
+## OD-171 — Nudge shortcuts without macOS system collisions
+
+Status: Approved by the owner — 2026-11-26 9:55 PM EST (change the shortcut). Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md`, `LANE-V14b-review-2026-11-26.md` and `LANE-V20-review-2026-11-26.md`. Implementation status: Built (lane V20: View › Move Selection Right 1 px ⌃→ → ⌥⌘→, ADR-0014 amendment; lane E1U 2026-12-01 completed the family: Move Selection Left/Right/Up/Down 1 px = ⌥⌘ + arrow, 10 px = ⇧⌥⌘ + arrow), unverified.
+
+- Context: ⌃→ is macOS's default Mission Control "Move right a space" shortcut, so the command never reached SiteForge.
+- Decision: use a shortcut family with no system collision, consistent with the other nudge commands; update the UI test that presses it.
+- Open: the Navigator's ⌥⌘←/⌥⌘→ collapse/expand-all collides with the nudges and needs another chord (review R7-F13).
+
+## OD-172 — Delete with Uses for images used only by translations or collection items
+
+Status: Approved by the owner — 2026-11-26 9:55 PM EST (recommended — keep the refusal). Closed — keep current behavior. Recorded by lane QD 2026-12-01 from `docs/reviews/LANE-V-OWNER-DECISIONS-2026-11-26.md` and `LANE-V14e-review-2026-11-26.md`. Implementation status: Closed — keep current behavior (ADR-0087); no code change.
+
+- Affected requirements: SF-0806, SF-0807, OD-035, OD-038.
+- Decision: Delete with Uses detaches Image objects, image fills, component media values, the favicon and the social image, and refuses with a specific reason while a translation or a collection item shows the image; Replace Everywhere retargets both.
+- Alternative (not chosen): Detach also removes translated images and clears collection image fields.
+
+## OD-173 — Editor colors follow the system accent
+
+Status: Approved by the owner — 2026-12-01 11:56 AM EST (all recommended, review U1). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane PB2V (shared palette uses the system accent and system red, one status-color source, Check Website warning color; component-editing bar on the canvas-bar gray) with the canvas-side part E6 by lane PBV; unverified until Codex builds and tests on the Mac plus a Light/Dark/Increase Contrast visual pass.
+
+- Affected requirements: SF-0201-006/009, SF-1505-006, SF-1605-006.
+- Decision: the editor follows the Mac's system accent color everywhere (selection, primary buttons, tool rail, tab underline, Pages/Layers rows, focus), including the Start window; the hard-coded SiteForge indigo is replaced by the system accent and the palette's red by the system red/error color.
+- The component-editing bar uses the same gray/material as the other canvas bars; its label keeps signalling the mode.
+- Check Website: "unsupported" and "policy-blocked" findings drop the faint yellow and use the standard warning color; their icons keep them distinct.
+- Not decided here: the standard sheet layout style (OD-187).
+
+## OD-174 — New Header and Footer defaults and a visible height floor
+
+Status: Approved by the owner — 2026-12-01 11:58 AM EST (fill, review U4/U5) and 12:52 PM EST (floor and inner spacing, review U3) — all recommended. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lanes PBC (`CanonicalPageFlow.minimumNavigationOwnerHeight`, `minimumHeight(for:in:editing:)`, preflight messages, new insert defaults) and PBM (handle drag clamps at the floor with one commit and an announced explanation); unverified until Codex builds and tests on the Mac.
+
+- Affected requirements: SF-0303, SF-0404, SF-0502.
+- New Header and Footer sections default to the fill #E2E7EF (light gray-blue band) instead of #F0F2F7; only newly inserted headers/footers; existing documents, other sections and templates keep their stored colors; export writes the same color; text defaults keep sufficient contrast.
+- The canonical floor stays (2 × inner spacing + 24 for navigation owners) but is visible: the drag and the Inspector clamp at the floor with a clear message ("… Nothing changed." for refused values), one commit on mouse-up, announced.
+- New Header/Footer inserts use 24-pt inner spacing (floor 72 pt); existing documents keep their stored spacing and height.
+
+## OD-175 — Editor-only object outlines, on by default
+
+Status: Approved by the owner — 2026-12-01 11:58 AM EST (recommended, review U5); menu label "Object Outlines" kept 2:18 PM EST (recommended). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane PBV (`CanvasObjectOutlinePlanner`, `renderer.editor-outlines`, View › Object Outlines, `CanvasObjectOutlinePreference.storageKey`); unverified until Codex builds and tests on the Mac including the two lag measurements.
+
+- Decision: editor-only outlines for unselected objects are always on by default (solid for containers, dashed for text and links, stronger with Increase Contrast, follow pan/zoom), with a View menu toggle to turn them off (app/view preference, not document state). Never drawn in Preview, export or page snapshots.
+- Constraint (11:59 AM EST): outlines are redrawn on pan/zoom, so they must be cheap and rebuild only on change.
+
+## OD-176 — Clicking the empty part of a header or footer selects it
+
+Status: Approved by the owner — 2026-12-01 11:58 AM EST (recommended, review U4). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane PBM (`SelectionSceneSnapshot.enclosingHit`); unverified until Codex builds and tests on the Mac.
+
+- Decision: clicking the empty part of a header's/footer's inner content row selects the header/footer itself (the structural row passes through to its section); children are still hit first.
+
+## OD-177 — Objects a container lays out: size only, never moved
+
+Status: Approved by the owner — 2026-12-01 12:52 PM EST (pointer, review U6), 1:43 PM EST (nudges) and 2:18 PM EST (Inspector X/Y) — all recommended. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lanes PBM (duplicate outline fixed — preview drawn in the drawn frame; right/bottom/bottom-right handles only; pointer move refused with an explanation; Tablet/Mobile pointer drags write the current breakpoint's overrides), PB2M (keyboard, menu, contextual and accessibility moves refused aloud with `containerLaidOutMoveExplanation`, no undo entry; Move menu items disabled) and C1 (Geometry X/Y disabled with the same explanation; W/H stay editable); unverified until Codex builds and tests on the Mac.
+
+- Decision: show only the handles the layout honors (width/height) for objects a container lays out; refuse moves from every input with the same explanation; size nudges the layout honors keep working; at Tablet/Mobile, pointer drags write the current breakpoint's override scope like the Geometry inspector.
+- Open for the owner (design-level, review R4-F4): keyboard/menu/accessibility nudges at Tablet/Mobile still write Desktop keys (recommended: scope every non-automation provenance). Kept for Codex (1:43 PM EST): centred/stretch alignment preview mismatch on right-handle resize of laid-out children.
+
+## OD-178 — Window toolbar and canvas context bars
+
+Status: Approved by the owner — 2026-12-01 12:52 PM EST (recommended, review U1b). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane PB2V (`WorkspaceToolbar.previewItem`, More tools selected surface, `CanvasContextBarChrome`); accessibility identifiers unchanged; unverified until Codex builds and tests on the Mac plus the visual pass (review R5: the More tools tint on a borderless `Menu` label needs a Mac check).
+
+- Decision: all window-toolbar items are native toolbar buttons; Preview is the prominent button in the system accent in its own primaryAction item; Website Settings and Preview keep their titles; on macOS 26+ native glass for all items (only Preview opts out of the shared glass); the More tools menu matches the rail glyph size/color with a selected surface.
+- Canvas context bars (language, component editing, isolation) use small controls, a 34-pt row, 12/4-pt padding, chromeSurface and a divider, matching the viewport bar (opaque gray per the Nov 21 decision).
+
+## OD-179 — Snapshot restore while component-library records are unverifiable
+
+Status: Approved by the owner — 2026-12-01 1:37 PM EST (recommended — keep current behavior). Closed — keep current behavior. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md` and `LANE-PB-PBF-2026-12-01.md`. Implementation status: Closed — keep current behavior; locked by `DocumentLifecycleTests/testDamagedLibraryRecordsRefuseSnapshotRestoreThatChangesAComponentUntilRemoveAll` (lane PBF, unverified).
+
+- Affected requirements: SF-0906-004, SF-0906-005, SF-1301-003, SF-0309-004.
+- Decision: keep refusing snapshot restore and Restore Original when they would change a component definition or color token while library records are damaged; restore is an ordinary edit through the same commit guard, and a snapshot holds only the document, so restoring can't repair the records. The user removes the damaged records first.
+- Alternative (not chosen): exempt snapshot restore and Restore Original from the library guard.
+
+## OD-180 — Inspector organization: three panes, Page scope and a scope header
+
+Status: Approved by the owner — 2026-12-01 2:11 PM EST (combined S1/S2/S3 layout as shown 2:09 PM); defaults taken 3:20 PM EST (owner did not object). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane C1 (`InspectorScope.swift`, `InspectorSection.swift`, `PageInspectorView.swift`) except site-wide definitions, which have not moved to Website Settings (S3 step 10, review R5-F11) — do not mark the layout Met; unverified until Codex builds and tests on the Mac. Open (design-level): section collapse can strand drafts of about 12 views without an `editCommitRequests` subscription (review R5-F3).
+
+- Decision: right Inspector panes Properties | Interactions | Accessibility. Properties in fixed order: <Type> → Position & Size → Layout (containers) → Typography (text) → Fill (opacity, colors, gradients, image fill — one list) → Border & Corners → Shadow & Effects → Styles & States → Responsive (visibility, smooth scaling, container queries, value sources) → Translations. Interactions: link target, interactions, motion, overlays/runtime state. Accessibility: Element & Role, name, description, form accessibility, read-only alt mirror. Each value appears once; collapsed sections show a summary and a set-value dot; expansion is remembered per window; scope header (kind icon, name, breakpoint chip) and a clickable breadcrumb Website › Page › ancestors.
+- Nothing selected / Esc / empty canvas / page row click → Page scope in every pane: Page, Background, Header & Footer, Page Flow, Search & Sharing (summary + "Edit in Website Settings…"), Page Variables, Page Interactions, Canvas. Site-wide definitions only in Website Settings; one name "Website Settings" everywhere.
+- Defaults (owner silent, 2:11/3:20 PM EST): alt text edited in the Image section (+ mirror); page SEO stays in Website Settings for now; color tokens and reusable style definitions move to Website Settings › Colors & Styles (not built); hover/pressed stays in Styles & States; the Inspector keeps today's width (resizable narrower).
+
+## OD-181 — Left sidebar: pages expand inline into their contents
+
+Status: Approved by the owner — 2026-12-01 2:11 PM EST (S1 D1=a); Pages-list default depth approved 3:14 PM EST (recommended); defaults taken 3:20 PM EST. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane C2 (`NavigatorOutline.swift`, `NavigatorOutlineViews.swift`, `DragDropModel` drop zones) with Site badges by lane C3b and the marker fix by lane F2 (review R6-F1); unverified until Codex builds and tests on the Mac. Not built: page drag-reorder within a group, compact rows, hover auto-expand (review R6 claims 24–25).
+
+- Decision: Website section (Website Settings, Languages, Collections) → Pages (Home pinned, pages, virtual /route folders) → Collection Templates → Utility (404); a page row discloses Header / Body sections / Footer → nested objects with kind icons and badges; every level collapsible and remembered (editor-only, per document on this Mac); reveal-to-selection; drag into containers; context menu Rename/Show-Hide/Lock/Select Parent. Layers stays the search/filter power view using the same tree. Route-prefix folders are virtual (no schema change).
+- 3:14 PM EST: the Pages-list inline outline of the current page opens to top-level objects only by default (`pagesTabAutoExpandedDepth = 0`); user expansion is remembered; Layers stays fully expanded.
+- 3:20 PM EST defaults: page drag-reorder within a group; compact sidebar rows.
+
+## OD-182 — Layer Rename and Lock commands
+
+Status: Approved by the owner — 2026-12-01 3:14 PM EST (recommended). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane C4 (`DocumentCommand.renameNode` / `document.node.rename`, `LayerCommandRegistry`; Lock reuses the `locked` property), menus and context menus by lane C3b, the Inspector name field fixes by lane F2; unverified until Codex builds and tests on the Mac. Not built: Return renames a Layers row (OD-166).
+
+- Decision: add typed, undoable layer commands (rename = name property; lock/unlock = the existing lock state), one history entry each, refused for managed/navigation rows with an explanation; wired to the Navigator layer context menu and the Inspector.
+- Open (design-level, review R1-F8): history schema version for `.renameNode`.
+
+## OD-183 — Per-instance Fill, Border and Effects overrides on component copies
+
+Status: Approved by the owner — 2026-12-01 3:20 PM EST (default taken, owner did not object) and design approved 3:47 PM EST (recommended). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lanes E2M (model, schema 29) and E2U (Fill / Border & Corners / Shadow & Effects sections with Reset to Original, compact editors), token references by lane E3M (review R10-F11), read-only reasons on roots that can't show a group by lane E3U (R11-F3), draft identity/focus fixes by lane QM (R13-F1–F3); unverified until Codex builds and tests on the Mac. Not built: the full editors (gradients, opacity, tokens UI, border style/color, shadow color).
+
+- Decision: typed namespace `component.instance.v1.appearance.<styleKey>`; color tokens only (no image fill or reusable styles in the first build); atomic reset per section; no hover/pressed on instances.
+
+## OD-184 — Tile base-stroke hairline stays in the page image
+
+Status: Approved by the owner — 2026-12-01 2:18 PM EST (owner choice: Keep, over the recommendation). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built (lane PB2V recolored the hairline with paper tokens; no pixel re-baseline), unverified.
+
+- Decision: keep the tile baseStroke hairline drawn into the page image.
+
+## OD-185 — Document schema policy for Dec 1 work: 28 for the shared site header/footer, one bump to 29
+
+Status: Approved by the owner — 2026-12-01 3:47 PM EST (recommended), with inner spacing moved to 29 at 3:55 PM EST. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Built Dec 1 by lane E2M (schema 29, clipboard v9; no second bump in wave E3); unverified until Codex builds and tests on the Mac (open/save/reopen of schema 27 and 28 projects, including variant Design padding).
+
+- Decision: schema 28 = the shared site header/footer only. All additive backlog keys (OD-141 paths, per-instance appearance, OD-142, OD-080 part B, OD-090 part 2, OD-080 part A defaults, OD-167) share ONE bump to 29; clipboard v9.
+- Open (design-level, review R10-F9): discard persisted history when the document schema changes on open, and say so in the upgrade details.
+
+## OD-186 — Repository location stays in iCloud Drive
+
+Status: Approved by the owner — 2026-12-01 4:28 PM EST (owner choice: keep the checkout in iCloud Drive for now, over the recommendation to move it). Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: No move. Mitigations in force: in-place writes with a 15-second gap (forge_io), `icloud_duplicates()` including the `.git` scan before/after every write batch, restore points per wave.
+
+- Context: iCloud renamed `.git/index` on Dec 1 (repaired 2:24 PM EST; backups in `_quick-scratch/git-index-fix-2026-12-01/`) and `OPEN_DECISIONS.md` on Nov 26.
+- Codex: keep step 1 of `CODEX_MAC_CHECKS-2026-12-01.md` (git index check) and run `git status` before every commit; if `.git` shows renamed copies again, recover with `git read-tree HEAD` and tell the owner. Revisit the move if it recurs.
+- Recommended alternative (not chosen): move the checkout out of iCloud Drive (for example `~/Developer/SiteForge`) and sync through GitHub only.
+
+## OD-187 — Standard sheet layout style
+
+Status: Deferred by the owner — 2026-12-01 12:52 PM EST (agent recommendation, owner did not object; reaffirmed 3:20 PM EST): a separate layout pass after Codex verifies the Dec 1 work. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Not built (deferred by decision).
+
+- Context: review U1 found two groups of sheet layout styles in the editor.
+- Decision: choose the standard in a separate layout pass after Codex review, asking the owner then.
+
+## OD-188 — Selection and resize behaviors kept as they are
+
+Status: Approved by the owner — 2026-12-01 11:58 AM and 12:52 PM EST (keep current behavior). Closed — keep current behavior. Recorded by lane QD 2026-12-01 from `_quick-scratch/handoff/OWNER_DECISIONS_LANE_Q.md`. Implementation status: Closed — keep current behavior; the Hug-footer handle explanation was built by lane PBM (unverified).
+
+- Shift/Command clicks don't step out of a container; there is no double-click-to-enter-container gesture; locked objects remain selectable on the canvas (review U4).
+- Hug footers at Desktop hide the height handle with a "fits its content" explanation; raising inner spacing gets the same preflight message as height (review U3).
+
+## OD-189 — Where per-language page titles and descriptions are edited
+
+Status: Approved by the owner 2026-12-01 9:35 PM EST (recommended). Raised by review R13-F4 (lane QM, 2026-12-01 8:59 PM EST; recorded by lane QD). Decision: the per-language page title and description editor moves into the Website Settings sheet's per-page form, per language, with the same Missing markers, fallback explanation and Apply / Use Fallback (one undo step each, same `commitPageTranslation` path); Page scope › Search & Sharing keeps a read-only summary ("Translated in N of M languages") and "Edit in Website Settings…", which opens Website Settings on that page; the page name translation stays in Page scope › Page (OD-090 part 2). Implementation status: Built Dec 1 by lane QZ, unverified until Codex builds and tests (`docs/reviews/LANE-QZ-2026-12-01.md`; identifiers kept, `inspector.page.search.translations` added). Before: lane E3U had the editor in Page scope › Search & Sharing.
+
+- Affected requirements: SF-1007, SF-1207, OD-090 part 2.
+- Context: the 2:11 PM EST default keeps page SEO editing in Website Settings (Page scope shows a summary + "Edit in Website Settings…"), and `phaseE/E2.md` §1.5 put per-language title/description under Website Settings › Search & Sharing; as built, one value is edited in two places (2:11 PM: "each value appears once").
+- Recommended default (reviewer): move the per-language title/description editor into Website Settings › Search & Sharing and leave a read-only per-language summary in Page scope.
+- Alternative: keep as built and record it as an amendment to the 2:11 PM default.
+- Safe temporary assumption: as built (the page name row in Page scope matches the design).
+
+## OD-190 — Collection CSV export and spreadsheet formulas
+
+Status: Approved by the owner 2026-12-01 9:35 PM EST (recommended). Raised by reviews R2-F13/R8-F13 and lane PF-F1 (2026-12-01; recorded by lane QD). Decision: CSV export keeps the exact round trip (cells written as authored; no change to `CollectionExport` output), and the Collections sheet's Export group says in one sentence that cells starting with =, +, - or @ are written as authored and may be treated as formulas by spreadsheet apps. Implementation status: Built Dec 1 by lane QZ, unverified until Codex builds and tests (`docs/reviews/LANE-QZ-2026-12-01.md`; identifier `collections.export.formulaNote`, shown while CSV is chosen).
+
+- Affected requirements: SF-1005 (export), OD-080 part A.
+- Context: a cell starting with =, +, - or @ may be evaluated as a formula when the CSV is opened in a spreadsheet.
+- Recommended default: keep the round trip and accept the risk, with one summary sentence in the export sheet.
+- Alternative: an "Excel-safe" export option that prefixes such cells (then Import must undo it).
+- Safe temporary assumption: as built.

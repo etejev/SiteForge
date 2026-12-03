@@ -39,6 +39,34 @@ enum DragDestination: Equatable, Sendable {
     var requestedIndex: Int { switch self { case .root(_, let index), .container(_, let index): index } }
 }
 
+extension DragDestination {
+    /// Lane C2 (S1 step 10): the slot right after the row this destination precedes
+    /// (a Layers "after" drop). The canonical move adjusts it for the source's removal.
+    var following: DragDestination {
+        switch self {
+        case .root(let pageID, let index): .root(pageID, index: index + 1)
+        case .container(let id, let index): .container(id, index: index + 1)
+        }
+    }
+}
+
+/// Lane C2 (S1 step 10): where a Layers drop lands relative to the hovered row. Rows
+/// that accept children split 30 / 40 / 30 into before / into / after; other rows
+/// split in half. An unmeasured row keeps the historical "before" behavior. The
+/// canonical registry (`prepare`) stays authoritative for every destination.
+enum LayerDropZone: String, Equatable, Sendable {
+    case before, into, after
+
+    static func resolve(locationY: Double, rowHeight: Double, acceptsChildren: Bool) -> LayerDropZone {
+        guard rowHeight.isFinite, rowHeight > 0, locationY.isFinite else { return .before }
+        let fraction = min(max(locationY / rowHeight, 0), 1)
+        if acceptsChildren {
+            return fraction < 0.3 ? .before : fraction <= 0.7 ? .into : .after
+        }
+        return fraction < 0.5 ? .before : .after
+    }
+}
+
 struct DragOperationIdentity: Equatable, Sendable {
     let sessionID: DragSessionID
     let documentID: DocumentID
@@ -72,6 +100,10 @@ enum DragDropError: Error, Equatable, LocalizedError, Sendable {
     case incompatibleContainer, invalidIndex, noOp, cycle, depthLimit, revisionExhausted, cancelled
     /// OD-018: a top-level item of a copy's slot moves with slot commands.
     case slotItem
+    /// ADR-0165 (S4 step 9, D4 first slice): a page shows the shared site
+    /// header/footer, but its objects are stored once, in the site chrome
+    /// graph; reorder and nesting there happen in Edit Site Header.
+    case sharedSiteChrome
 
     var errorDescription: String? {
         switch self {
@@ -99,6 +131,7 @@ enum DragDropError: Error, Equatable, LocalizedError, Sendable {
         case .revisionExhausted: "The document revision cannot accept another drag operation."
         case .cancelled: "The drag was cancelled; the committed document is unchanged."
         case .slotItem: "Top-level items in a copy's slot move with Move Up and Move Down in the Inspector. Cut and Paste moves them elsewhere."
+        case .sharedSiteChrome: "This is part of the site header or footer, which every page using it shares. Choose Edit Site Header to move or nest its objects. Nothing changed."
         }
     }
 }
@@ -183,12 +216,15 @@ struct DragDropCommandRegistry: Sendable {
         let hierarchy = HierarchyIndex(page: page)
         guard !hierarchy.hasDuplicateNodeIDs else { throw DragDropError.invalidIndex }
         guard let source = hierarchy.nodes[command.sourceNodeID] else {
+            if Self.isSiteChromeNode(command.sourceNodeID, in: document) { throw DragDropError.sharedSiteChrome }
             if document.pages.flatMap(\.nodes).contains(where: { $0.id == command.sourceNodeID }) { throw DragDropError.crossPageSource }
             throw DragDropError.missingSource
         }
         guard context.availableNodeIDs.contains(source.id) else { throw DragDropError.unavailableSource }
         guard !source.dragBoolean("locked") else { throw DragDropError.lockedSource }
         guard !source.dragBoolean("hidden") else { throw DragDropError.hiddenSource }
+        if case .node(let parentID) = command.destination.parent, hierarchy.nodes[parentID] == nil,
+           Self.isSiteChromeNode(parentID, in: document) { throw DragDropError.sharedSiteChrome }
         let destination = try resolve(command.destination, hierarchy: hierarchy, context: context)
         if let role = CanonicalPageFlow.role(source) {
             guard role == .body else { throw DragDropError.incompatibleContainer }
@@ -252,6 +288,12 @@ struct DragDropCommandRegistry: Sendable {
             if delta.dx != 0 || delta.dy != 0 { result[breakpoint] = delta }
         }
         return result
+    }
+
+    /// ADR-0165: true when `id` is stored in the site chrome graph (shown on a
+    /// page through `SiteChromeProjection.composed`, never moved from there).
+    static func isSiteChromeNode(_ id: NodeID, in document: CanonicalDocument) -> Bool {
+        CanonicalSiteChrome.graph(in: document)?.nodes.contains(where: { $0.id == id }) == true
     }
 
     private func resolve(_ destination: DragDestination, hierarchy: HierarchyIndex, context: DragDropValidationContext) throws -> DragDestination {
@@ -430,6 +472,7 @@ private extension DragDropError {
         case .revisionExhausted: "revision-exhausted"
         case .cancelled: "cancelled"
         case .slotItem: "slot-item"
+        case .sharedSiteChrome: "shared-site-chrome"
         }
     }
 }

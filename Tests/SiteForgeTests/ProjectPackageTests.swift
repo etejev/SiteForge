@@ -1394,6 +1394,325 @@ final class ProjectPackageTests: XCTestCase {
         XCTAssertEqual(ProjectSnapshots.requirementIDs, Set((1...8).map { String(format: "SF-1301-%03d", $0) }))
     }
 
+    // OD-050a (ADR-0169), SF-1301: automatic snapshots are off until the project
+    // turns them on, at most one per 30 minutes and only for a changed document,
+    // pruned oldest first to 5, never counted with or pruned with named
+    // snapshots, resolved by restore and Compare, and carried through the package.
+    func testAutomaticSnapshotsRecordWhenDuePruneOldestFirstAndRoundTrip() async throws {
+        let base = package()
+        let document = base.document
+        func stamp(_ minutes: Int) -> ProjectTimestamp {
+            ProjectTimestamp(date: Date(timeIntervalSince1970: 1_800_000_000 + TimeInterval(minutes * 60)))
+        }
+        func revised(_ revision: UInt64) -> CanonicalDocument {
+            var updated = document
+            updated.revision = revision
+            updated.pages[0].name = "Home \(revision)"
+            return updated
+        }
+
+        let off = ProjectAutoSnapshots.recordingIfDue(document: document, in: base, at: stamp(0))
+        XCTAssertEqual(off.skipped, .disabled)
+        XCTAssertEqual(off.package, base)
+        XCTAssertFalse(ProjectAutoSnapshots.isEnabled(in: base, documentID: documentID))
+
+        let enabled = try ProjectAutoSnapshots.settingEnabled(true, documentID: documentID, in: base)
+        XCTAssertTrue(ProjectAutoSnapshots.isEnabled(in: enabled, documentID: documentID))
+        XCTAssertEqual(enabled.optionalMembers.map(\.path), [ProjectAutoSnapshotIndex.indexMemberPath])
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: enabled, documentID: documentID), [])
+        XCTAssertEqual(try ProjectAutoSnapshots.settingEnabled(true, documentID: documentID, in: enabled), enabled)
+
+        let first = ProjectAutoSnapshots.recordingIfDue(document: document, in: enabled, at: stamp(0))
+        let firstEntry = try XCTUnwrap(first.entry)
+        XCTAssertNil(first.skipped)
+        XCTAssertEqual(first.pruned, [])
+        XCTAssertEqual(first.package.document, base.document, "Recording never edits the document")
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: first.package, documentID: documentID), [firstEntry])
+        XCTAssertEqual(try ProjectSnapshots.list(in: first.package, documentID: documentID), [], "Never a named snapshot")
+        XCTAssertEqual(firstEntry.name, ProjectAutoSnapshots.storedName(at: stamp(0)))
+        XCTAssertTrue(ProjectAutoSnapshots.displayName(firstEntry).hasPrefix("Saved "))
+        XCTAssertEqual(firstEntry.documentRevision, 7)
+
+        XCTAssertEqual(ProjectAutoSnapshots.recordingIfDue(document: revised(8), in: first.package, at: stamp(29)).skipped, .notDue)
+        XCTAssertEqual(ProjectAutoSnapshots.recordingIfDue(document: document, in: first.package, at: stamp(30)).skipped, .unchanged)
+
+        var current = first.package
+        var recorded = [firstEntry.id]
+        for step in 1...6 {
+            let result = ProjectAutoSnapshots.recordingIfDue(document: revised(UInt64(7 + step)), in: current, at: stamp(30 * step))
+            let entry = try XCTUnwrap(result.entry, "step \(step)")
+            // Seven recorded, five kept: steps 5 and 6 each prune the oldest.
+            XCTAssertEqual(result.pruned, step >= 5 ? [recorded[step - 5]] : [], "step \(step)")
+            recorded.append(entry.id)
+            current = result.package
+        }
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: current, documentID: documentID).map(\.id), Array(recorded.suffix(5)))
+        XCTAssertEqual(current.optionalMembers.filter { $0.path.hasPrefix(ProjectAutoSnapshotIndex.memberPrefix) }.count, 6)
+
+        let withNamed = try ProjectSnapshots.creating(named: "Launch", from: document, in: current, at: stamp(400)).package
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: withNamed, documentID: documentID).count, 5)
+        let namedCleared = ProjectSnapshots.removingAll(in: withNamed)
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: namedCleared, documentID: documentID).count, 5,
+                       "Named Delete All never removes automatic snapshots")
+        XCTAssertEqual(try ProjectSnapshots.list(in: namedCleared, documentID: documentID), [])
+
+        let newest = try XCTUnwrap(try ProjectAutoSnapshots.list(in: current, documentID: documentID).last)
+        XCTAssertEqual(try ProjectSnapshots.document(for: newest.id, documentID: documentID, in: current), revised(13))
+        let source = try ProjectComparisonSource.resolve(newest.id, head: document, package: current)
+        XCTAssertEqual(source.name, ProjectAutoSnapshots.displayName(newest))
+        XCTAssertEqual(source.document, revised(13))
+
+        let store = ProjectPackageStore()
+        let encoded = try await store.encode(current)
+        let decoded = try await store.decode(encoded)
+        XCTAssertEqual(decoded.optionalMembers, current.optionalMembers)
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: decoded, documentID: documentID).map(\.id), Array(recorded.suffix(5)))
+
+        let turnedOff = try ProjectAutoSnapshots.settingEnabled(false, documentID: documentID, in: current)
+        XCTAssertFalse(ProjectAutoSnapshots.isEnabled(in: turnedOff, documentID: documentID))
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: turnedOff, documentID: documentID).count, 5, "Off keeps the kept ones")
+        XCTAssertEqual(ProjectAutoSnapshots.recordingIfDue(document: revised(40), in: turnedOff, at: stamp(1_000)).skipped, .disabled)
+        let cleared = ProjectAutoSnapshots.removingAll(documentID: documentID, in: current)
+        XCTAssertTrue(ProjectAutoSnapshots.isEnabled(in: cleared, documentID: documentID), "Delete All Automatic keeps the setting")
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: cleared, documentID: documentID), [])
+        XCTAssertEqual(cleared.optionalMembers.map(\.path), [ProjectAutoSnapshotIndex.indexMemberPath])
+        let offAndEmpty = try ProjectAutoSnapshots.settingEnabled(false, documentID: documentID, in: cleared)
+        XCTAssertEqual(offAndEmpty.optionalMembers, [], "Off with nothing kept removes the member")
+
+        let deleted = try ProjectAutoSnapshots.deleting(newest.id, documentID: documentID, in: current)
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: deleted, documentID: documentID).count, 4)
+        XCTAssertThrowsError(try ProjectAutoSnapshots.deleting(newest.id, documentID: documentID, in: deleted)) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .notFound)
+        }
+    }
+
+    // OD-050a (ADR-0169): a snapshot that cannot fit is skipped without pruning
+    // (Save is never failed); storage is strict; an identifier in both lists
+    // makes the automatic list unusable; Keep as Named obeys the named rules.
+    func testAutomaticSnapshotsSkipWhenTooLargeAreStrictAndKeepAsNamedObeysNamedRules() throws {
+        let base = try ProjectAutoSnapshots.settingEnabled(true, documentID: documentID, in: package())
+        let document = base.document
+        let stamp = ProjectTimestamp("2026-12-01T15:00:00.000Z")
+
+        let fillerBytes = Int(Double(ProjectPackageStore.maximumPackageBytes) * ProjectSnapshots.packageBudgetFraction)
+        let filler = ProjectPackageMember(path: "extensions/filler.bin", data: Data(count: fillerBytes))
+        let crowded = ProjectPackage(projectID: base.projectID, createdAt: base.createdAt, modifiedAt: base.modifiedAt,
+                                     document: document, optionalMembers: (base.optionalMembers + [filler]).sorted { $0.path < $1.path })
+        let skipped = ProjectAutoSnapshots.recordingIfDue(document: document, in: crowded, at: stamp)
+        XCTAssertEqual(skipped.skipped, .tooLarge)
+        XCTAssertEqual(skipped.package, crowded, "A skipped recording leaves the package to write unchanged")
+        XCTAssertEqual(skipped.pruned, [])
+
+        let recorded = ProjectAutoSnapshots.recordingIfDue(document: document, in: base, at: stamp)
+        let entry = try XCTUnwrap(recorded.entry)
+        let indexMember = try XCTUnwrap(recorded.package.optionalMembers.first { $0.path == ProjectAutoSnapshotIndex.indexMemberPath })
+        let documentPath = ProjectAutoSnapshotIndex.memberPath(for: entry.id)
+        let documentData = try XCTUnwrap(recorded.package.optionalMembers.first { $0.path == documentPath }?.data)
+        func replacingAutomaticMember(_ path: String, with data: Data?) -> ProjectPackage {
+            var members = recorded.package.optionalMembers.filter { $0.path != path }
+            if let data { members.append(ProjectPackageMember(path: path, role: .optional, data: data)) }
+            return ProjectPackage(projectID: base.projectID, createdAt: base.createdAt, modifiedAt: base.modifiedAt,
+                                  document: document, optionalMembers: members.sorted { $0.path < $1.path })
+        }
+        func editingAutomaticIndex(_ edit: (inout [String: Any]) -> Void) throws -> ProjectPackage {
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: indexMember.data) as? [String: Any])
+            edit(&json)
+            let data = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+            return replacingAutomaticMember(indexMember.path, with: data)
+        }
+        let unknownKey = try editingAutomaticIndex { $0["extra"] = true }
+        let missingSetting = try editingAutomaticIndex { $0.removeValue(forKey: "enabled") }
+        let futureVersion = try editingAutomaticIndex { $0["version"] = 2 }
+        let damaged: [(String, ProjectPackage, ProjectSnapshotError)] = [
+            ("changed bytes", replacingAutomaticMember(documentPath, with: documentData + Data(" ".utf8)), .corrupt),
+            ("missing document", replacingAutomaticMember(documentPath, with: nil), .corrupt),
+            ("unlisted member", replacingAutomaticMember("autosnapshots/stray.json", with: documentData), .corrupt),
+            ("unknown key", unknownKey, .corrupt),
+            ("missing setting", missingSetting, .corrupt),
+            ("future version", futureVersion, .unsupportedVersion(2)),
+        ]
+        for (label, value, expected) in damaged {
+            XCTAssertThrowsError(try ProjectAutoSnapshots.list(in: value, documentID: documentID), label) {
+                XCTAssertEqual($0 as? ProjectSnapshotError, expected, label)
+            }
+            XCTAssertEqual(ProjectAutoSnapshots.recordingIfDue(document: document, in: value, at: stamp).skipped, .unreadable, label)
+            XCTAssertFalse(ProjectAutoSnapshots.isEnabled(in: value, documentID: documentID), label)
+            XCTAssertEqual(ProjectAutoSnapshots.removingAll(documentID: documentID, in: value).optionalMembers, [],
+                           "Delete All Automatic repairs: \(label)")
+        }
+        XCTAssertThrowsError(try ProjectAutoSnapshots.list(in: recorded.package, documentID: DocumentID())) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .documentMismatch)
+        }
+        let collision = try ProjectSnapshots.creating(named: "Launch", from: document, in: recorded.package, id: entry.id, at: stamp)
+        XCTAssertThrowsError(try ProjectAutoSnapshots.list(in: collision.package, documentID: documentID)) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .corrupt, "One identifier in both lists is damaged storage")
+        }
+
+        let kept = try ProjectAutoSnapshots.keepingAsNamed(entry.id, named: "  Before launch  ", documentID: documentID,
+                                                           in: recorded.package)
+        XCTAssertEqual(kept.entry.id, entry.id)
+        XCTAssertEqual(kept.entry.name, "Before launch")
+        XCTAssertEqual(kept.entry.sha256, entry.sha256)
+        XCTAssertEqual(kept.entry.createdAt, entry.createdAt)
+        XCTAssertEqual(try ProjectSnapshots.list(in: kept.package, documentID: documentID), [kept.entry])
+        XCTAssertEqual(try ProjectAutoSnapshots.list(in: kept.package, documentID: documentID), [])
+        XCTAssertTrue(ProjectAutoSnapshots.isEnabled(in: kept.package, documentID: documentID))
+        XCTAssertFalse(kept.package.optionalMembers.contains { $0.path == documentPath })
+        XCTAssertEqual(try ProjectSnapshots.document(for: entry.id, documentID: documentID, in: kept.package), document)
+
+        var full = recorded.package
+        for number in 1...ProjectSnapshotIndex.maximumCount {
+            full = try ProjectSnapshots.creating(named: "Version \(number)", from: document, in: full, at: stamp).package
+        }
+        XCTAssertThrowsError(try ProjectAutoSnapshots.keepingAsNamed(entry.id, named: "Eleventh", documentID: documentID, in: full)) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .limitReached)
+        }
+        let withLaunch = try ProjectSnapshots.creating(named: "Launch", from: document, in: recorded.package, at: stamp).package
+        XCTAssertThrowsError(try ProjectAutoSnapshots.keepingAsNamed(entry.id, named: "launch", documentID: documentID, in: withLaunch)) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .duplicateName)
+        }
+        XCTAssertThrowsError(try ProjectAutoSnapshots.keepingAsNamed(ProjectSnapshotID(), named: "Other", documentID: documentID,
+                                                                     in: recorded.package)) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .notFound)
+        }
+    }
+
+    // OD-050c (owner 2026-12-01 3:47 PM; D4 A, D5 A, D6 A): a library file
+    // version 2 carries the images and project fonts its components use, with
+    // their bytes; v1 is still written without them; "Editing only" fonts are
+    // refused by name; the same font face from another file is refused on
+    // import; identical items are reused; tampered files are refused.
+    @MainActor
+    func testComponentLibraryVersion2CarriesImagesAndFontsWithLicenseAndFaceRules() async throws {
+        let stamp = ProjectTimestamp("2026-12-01T20:00:00.000Z")
+        let imageBytes = Data("library image bytes".utf8), fontBytes = Data("library font bytes".utf8)
+        let image = ImageAsset(resourceID: ResourceID(), displayName: "Logo", originalFilename: "logo.png", format: .png,
+                               pixelWidth: 8, pixelHeight: 8, byteCount: imageBytes.count,
+                               contentHash: ProjectResourceStore.digest(imageBytes))
+        let font = FontAsset(resourceID: ResourceID(), family: "Brand Sans", format: .woff2, originalFilename: "brand.woff2",
+                             byteCount: fontBytes.count, contentHash: ProjectResourceStore.digest(fontBytes),
+                             rights: .webEmbeddingAllowed)
+        func geometry(_ size: Double) -> [NodeProperty] {
+            [("layout.x", 0.0), ("layout.y", 0.0), ("layout.width", size), ("layout.height", size)].map {
+                NodeProperty(key: .init(rawValue: $0.0), value: .number($0.1))
+            }
+        }
+        func string(_ key: String, _ value: String) -> NodeProperty { NodeProperty(key: .init(rawValue: key), value: .string(value)) }
+        let definitionID = PageID(), rootID = NodeID(), logoID = NodeID(), titleID = NodeID()
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Card", parent: .page(definitionID), childIDs: [logoID, titleID],
+                                properties: geometry(320))
+        let logo = DocumentNode(id: logoID, kind: .image, name: "Logo", parent: .node(rootID),
+                                properties: geometry(40) + [
+                                    string(CanonicalImageStyle.namespace + "assetID", image.id.description),
+                                    string(CanonicalImageStyle.namespace + "fit", ImageFitMode.fit.rawValue),
+                                    string(CanonicalImageStyle.namespace + "alt", "Brand logo"),
+                                    .init(key: .init(rawValue: CanonicalImageStyle.namespace + "focal.x"), value: .number(0.5)),
+                                    .init(key: .init(rawValue: CanonicalImageStyle.namespace + "focal.y"), value: .number(0.5)),
+                                    .init(key: .init(rawValue: CanonicalImageStyle.namespace + "decorative"), value: .boolean(false)),
+                                ])
+        let title = DocumentNode(id: titleID, kind: .text, name: "Title", parent: .node(rootID),
+                                 properties: geometry(100) + [string("content.text", "Hello"),
+                                                              string(CanonicalTypography.namespace + "family", "Brand Sans")])
+        var source = CanonicalDocument()
+        source.imageAssets = [image]
+        source.fontAssets = [font]
+        source.pages.append(DocumentPage(id: definitionID, name: "Card", route: .init(rawValue: ""), role: .componentDefinition,
+                                         provenance: .authored, rootNodeIDs: [rootID], nodes: [root, logo, title]))
+        try source.validate()
+        let imageDescriptor = ProjectResourceDescriptor(id: image.resourceID, filename: "logo.png", mediaType: "image/png",
+                                                        byteCount: imageBytes.count, sha256: image.contentHash)
+        let fontDescriptor = ProjectResourceDescriptor(id: font.resourceID, filename: "brand.woff2", mediaType: "font/woff2",
+                                                       byteCount: fontBytes.count, sha256: font.contentHash)
+        let package = try ProjectPackage(createdAt: stamp, document: source)
+            .withResource(imageDescriptor, data: imageBytes)
+            .withResource(fontDescriptor, data: fontBytes)
+        func export(_ document: CanonicalDocument, resources: Bool = true) throws -> (package: ProjectPackage, data: Data, file: ComponentLibraryFile) {
+            try ComponentLibraries.exporting(named: "Kit", version: .initial, from: document, in: package, at: stamp,
+                                             includingResources: resources)
+        }
+
+        // Without resources (the previous behaviour) they are refused by name.
+        XCTAssertThrowsError(try export(source, resources: false)) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .usesImages("Card"))
+        }
+        let v2 = try export(source)
+        XCTAssertEqual(v2.file.version, ComponentLibraryFile.versionWithResources)
+        XCTAssertEqual(Set(v2.file.resources.map(\.id)), [image.resourceID, font.resourceID])
+        XCTAssertEqual(v2.package.document, source, "Export never edits the document")
+        let read = try ComponentLibraries.reading(v2.data)
+        XCTAssertEqual(read.content.imageAssets, [image])
+        XCTAssertEqual(read.content.fontAssets, [font])
+        XCTAssertEqual(read.content.resources.map(\.data).sorted { $0.count < $1.count }, [imageBytes, fontBytes].sorted { $0.count < $1.count })
+
+        // D4 A: "Editing only" is refused by name; "Not confirmed" travels with its rights.
+        var editorOnly = source
+        editorOnly.fontAssets[0].rights = .editorOnly
+        XCTAssertThrowsError(try export(editorOnly)) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .fontNotTransferable("Card", "Brand Sans"))
+        }
+        var unconfirmed = source
+        unconfirmed.fontAssets[0].rights = .unconfirmed
+        XCTAssertEqual(try ComponentLibraries.reading(try export(unconfirmed).data).content.fontAssets.first?.rights, .unconfirmed)
+
+        // Strict files: tampered bytes, a version 2 file without resources, limits.
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: v2.data) as? [String: Any])
+        var stored = try XCTUnwrap(json["resources"] as? [[String: Any]])
+        stored[0]["data"] = Data("other bytes".utf8).base64EncodedString()
+        json["resources"] = stored
+        XCTAssertThrowsError(try ComponentLibraries.reading(try JSONSerialization.data(withJSONObject: json))) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .invalidFile)
+        }
+        json["resources"] = nil
+        XCTAssertThrowsError(try ComponentLibraries.reading(try JSONSerialization.data(withJSONObject: json))) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .invalidFile, "Version 2 always stores its files")
+        }
+        XCTAssertEqual(ComponentLibraryFile.maximumBytes, 16 * 1_048_576)
+        XCTAssertEqual(ComponentLibraryResource.maximumBytes, 4 * 1_048_576)
+        XCTAssertEqual(ComponentLibraryResource.maximumCount, 64)
+
+        // Import: assets first, then the components — one undoable command; the files to stage.
+        let consumer = CanonicalDocument()
+        let imported = try ComponentLibraries.importing(read.file, read.content, into: consumer,
+                                                        package: ProjectPackage(createdAt: stamp, document: consumer), at: stamp)
+        XCTAssertEqual(Set(try ComponentLibraries.resourcesToInstall(read.content, into: consumer).map(\.id)),
+                       [image.resourceID, font.resourceID])
+        let session = DocumentSession(document: consumer)
+        try session.execute(imported.command)
+        XCTAssertEqual(session.document.imageAssets, [image])
+        XCTAssertEqual(session.document.fontAssets, [font])
+        XCTAssertEqual(session.document.componentDefinitions.map(\.id), [definitionID])
+        try session.undo()
+        XCTAssertEqual(session.document.imageAssets, [])
+        XCTAssertEqual(session.document.fontAssets, [])
+
+        // D5 A: the same face from another file is refused; from the same file it is shared.
+        var otherFace = consumer
+        otherFace.fontAssets = [FontAsset(resourceID: ResourceID(), family: "brand sans", format: .woff2, originalFilename: "other.woff2",
+                                          byteCount: 3, contentHash: String(repeating: "e", count: 64))]
+        XCTAssertThrowsError(try ComponentLibraries.importing(read.file, read.content, into: otherFace,
+                                                              package: ProjectPackage(createdAt: stamp, document: otherFace), at: stamp)) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .fontFaceConflict("Brand Sans"))
+        }
+        var sameFace = consumer
+        sameFace.fontAssets = [FontAsset(resourceID: ResourceID(), family: "Brand Sans", format: .woff2, originalFilename: "brand.woff2",
+                                         byteCount: fontBytes.count, contentHash: font.contentHash, rights: .webEmbeddingAllowed)]
+        XCTAssertEqual(try ComponentLibraries.resourcesToInstall(read.content, into: sameFace).map(\.id), [image.resourceID])
+        // The same identity with other content is an identity conflict; identical items are reused.
+        var clash = consumer
+        var changed = image
+        changed.contentHash = String(repeating: "f", count: 64)
+        clash.imageAssets = [changed]
+        XCTAssertThrowsError(try ComponentLibraries.importing(read.file, read.content, into: clash,
+                                                              package: ProjectPackage(createdAt: stamp, document: clash), at: stamp)) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .identityConflict)
+        }
+        var identical = consumer
+        identical.imageAssets = [image]
+        XCTAssertEqual(try ComponentLibraries.resourcesToInstall(read.content, into: identical).map(\.id), [font.resourceID])
+        XCTAssertEqual(ComponentLibraryError.fontNotTransferable("Card", "Brand Sans").diagnosticCategory, "font-not-transferable")
+        XCTAssertEqual(ComponentLibraryError.fontFaceConflict("Brand Sans").diagnosticCategory, "font-face-conflict")
+    }
+
     // SF-0906-001, SF-0906-002, SF-0906-003, SF-0906-004, SF-0906-007 (OD-046, ADR-0041)
     @MainActor
     func testComponentLibrariesExportImportReadOnlyUpdateCompareAndDetach() async throws {
@@ -1609,7 +1928,8 @@ final class ProjectPackageTests: XCTestCase {
         let cases: [(String, Data, ComponentLibraryError)] = [
             ("not json", Data("library".utf8), .invalidFile),
             ("other format", Data(#"{"format":"x","version":1}"#.utf8), .invalidFile),
-            ("future", Data(#"{"format":"app.siteforge.component-library","version":2}"#.utf8), .unsupportedVersion(2)),
+            // OD-050c: version 2 (resources) is read now; the next unknown version is refused.
+            ("future", Data(#"{"format":"app.siteforge.component-library","version":3}"#.utf8), .unsupportedVersion(3)),
             ("empty name", try JSONSerialization.data(withJSONObject: tampered), .invalidFile),
             ("too large", Data(count: ComponentLibraryFile.maximumBytes + 1), .fileTooLarge),
         ]
@@ -1640,6 +1960,117 @@ final class ProjectPackageTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(ComponentLibraryVersion("1.9.0")), try XCTUnwrap(ComponentLibraryVersion("1.10.0")))
         XCTAssertEqual(ComponentLibraryVersion.initial.nextMinor.description, "1.1.0")
         XCTAssertEqual(ComponentLibraries.requirementIDs, Set((1...8).map { String(format: "SF-0906-%03d", $0) }))
+    }
+
+    // Review R21-F1 (OD-167): an imported library whose copies had Design
+    // padding stays "Current" after the upgrade to document schema 29: the
+    // digest of the pre-upgrade copies (read from the stored bytes) is
+    // re-recorded from the upgraded copies. Unreadable stored bytes change nothing.
+    func testUpgradeRecordsMigratedLibraryDigestsSoPaddedCopiesStayCurrent() throws {
+        let stamp = ProjectTimestamp("2026-12-01T15:00:00.000Z")
+        let definitionID = PageID(), rootID = NodeID()
+        let spacing = NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(20), origin: .authored)
+        let marker = NodeProperty(id: CanonicalInnerSpacing.contentBoxPropertyID(for: rootID),
+                                  key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true), origin: .authored)
+        func card(_ properties: [NodeProperty]) -> DocumentPage {
+            DocumentPage(id: definitionID, name: "Card", route: .init(rawValue: ""), role: .componentDefinition, provenance: .authored,
+                         rootNodeIDs: [rootID],
+                         nodes: [DocumentNode(id: rootID, kind: .frame, name: "Card", parent: .page(definitionID), properties: properties)])
+        }
+        var upgraded = CanonicalDocument()
+        upgraded.pages.append(card([spacing, marker]))
+        var stored = CanonicalDocument(id: upgraded.id)
+        stored.pages.append(card([NodeProperty(id: spacing.id, key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey),
+                                               value: .number(20), origin: .authored)]))
+        let storedObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(stored))
+        let envelope: [String: Any] = ["schemaVersion": 28, "document": storedObject]
+        let legacyBytes = try JSONSerialization.data(withJSONObject: envelope)
+        let legacy = try XCTUnwrap(ComponentLibraries.storedContentDocument(legacyBytes, id: upgraded.id))
+        XCTAssertTrue(legacy.pages.flatMap(\.nodes).flatMap(\.properties).contains {
+            $0.key.rawValue == CanonicalInnerSpacing.legacyBoxPaddingKey
+        }, "The stored bytes are read without the upgrade")
+        let importedDigest = ComponentLibraryContent(definitions: legacy.pages.filter { $0.id == definitionID }, colorTokens: []).digest()
+        let record = ComponentLibraryImport(libraryID: ComponentLibraryID(), name: "Cards", version: .initial, importedAt: stamp,
+                                            definitionIDs: [definitionID], tokenIDs: [],
+                                            knownVersions: [ComponentLibraryKnownVersion(version: .initial, contentDigest: importedDigest)])
+        let index = try JSONEncoder().encode(ComponentLibraryIndex(documentID: upgraded.id, published: nil, imported: [record]))
+        let package = ProjectPackage(createdAt: stamp, document: upgraded,
+                                     optionalMembers: [ProjectPackageMember(path: ComponentLibraryIndex.memberPath, role: .optional, data: index)])
+        XCTAssertEqual(ComponentLibraries.status(of: record, in: upgraded), .changed, "Without the fix the upgrade shows Changed")
+
+        let recorded = ComponentLibraries.recordingUpgradedDigests(in: package, legacyDocument: legacyBytes)
+        let updated = try XCTUnwrap(try ComponentLibraries.index(in: recorded, documentID: upgraded.id)?.imported.first)
+        XCTAssertEqual(ComponentLibraries.status(of: updated, in: recorded.document), .current(.initial))
+        XCTAssertEqual(recorded.document, upgraded, "Only the library record changes")
+        XCTAssertEqual(ComponentLibraries.recordingUpgradedDigests(in: package, legacyDocument: Data("{}".utf8)), package)
+        XCTAssertEqual(ComponentLibraries.recordingUpgradedDigests(in: recorded, legacyDocument: legacyBytes), recorded,
+                       "Recording twice changes nothing")
+    }
+
+    // SF-0906-004, SF-0906-005 (OD-046, ADR-0041, audit finding 5): unreadable records never unprotect copies.
+    func testUnreadableComponentLibraryRecordsKeepDefinitionsAndTokensProtectedUntilRemoved() throws {
+        let stamp = ProjectTimestamp("2026-12-01T15:00:00.000Z")
+        let definitionID = PageID(), rootID = NodeID()
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Card", parent: .page(definitionID), properties: [])
+        var document = CanonicalDocument()
+        document.colorTokens = [LocalColorToken(name: "Brand",
+                                                color: CanonicalSolidColor(red: 0.1, green: 0.2, blue: 0.9, alpha: 1))]
+        document.pages.append(DocumentPage(id: definitionID, name: "Card", route: .init(rawValue: ""),
+                                           role: .componentDefinition, provenance: .authored,
+                                           rootNodeIDs: [rootID], nodes: [root]))
+        var renamedDefinition = document
+        let definitionIndex = try XCTUnwrap(document.pages.firstIndex { $0.id == definitionID })
+        renamedDefinition.pages[definitionIndex].name = "Mine"
+        var removedDefinition = document
+        removedDefinition.pages.remove(at: definitionIndex)
+        var renamedToken = document
+        renamedToken.colorTokens[0].name = "Mine"
+        var renamedHome = document
+        renamedHome.pages[0].name = "Start"
+        func protectionPackage(_ members: [ProjectPackageMember]) -> ProjectPackage {
+            ProjectPackage(createdAt: stamp, document: document, optionalMembers: members)
+        }
+        func protectionMember(_ data: Data, path: String = ComponentLibraryIndex.memberPath) -> ProjectPackageMember {
+            ProjectPackageMember(path: path, role: .optional, data: data)
+        }
+
+        let unrestricted = ComponentLibraries.protection(in: protectionPackage([]), documentID: document.id)
+        XCTAssertEqual(unrestricted, .copies(pages: [:], tokens: [:]), "A project without library records edits normally")
+        for edited in [renamedDefinition, removedDefinition, renamedToken, renamedHome] {
+            XCTAssertNil(ComponentLibraries.readOnlyViolationMessage(from: document, to: edited, under: unrestricted))
+        }
+
+        let foreignIndex = try JSONEncoder().encode(
+            ComponentLibraryIndex(documentID: DocumentID(), published: nil, imported: []))
+        let futureIndex = Data(#"{"format":"app.siteforge.component-libraries","version":2}"#.utf8)
+        let cases: [(String, [ProjectPackageMember], ComponentLibraryError)] = [
+            ("damaged index", [protectionMember(Data("{}".utf8))], .corrupt),
+            ("stray member", [protectionMember(Data("{}".utf8), path: "libraries/stray.json")], .corrupt),
+            ("future index", [protectionMember(futureIndex)], .unsupportedVersion(2)),
+            ("other document", [protectionMember(foreignIndex)], .documentMismatch),
+        ]
+        for (label, members, expected) in cases {
+            let protection = ComponentLibraries.protection(in: protectionPackage(members), documentID: document.id)
+            XCTAssertEqual(protection, .unverifiable(expected), label)
+            let message = ComponentLibraries.unverifiableRecordsMessage(expected)
+            for edited in [renamedDefinition, removedDefinition, renamedToken] {
+                XCTAssertEqual(ComponentLibraries.readOnlyViolationMessage(from: document, to: edited, under: protection),
+                               message, "\(label): definitions and color tokens stay read-only")
+            }
+            XCTAssertNil(ComponentLibraries.readOnlyViolationMessage(from: document, to: renamedHome, under: protection),
+                         "\(label): edits that cannot change a library copy still commit")
+            let repaired = ComponentLibraries.removingAll(in: protectionPackage(members))
+            XCTAssertEqual(ComponentLibraries.protection(in: repaired, documentID: document.id),
+                           .copies(pages: [:], tokens: [:]), "\(label): Remove All Library Records restores normal editing")
+        }
+        XCTAssertTrue(ComponentLibraries.unverifiableRecordsMessage(.unsupportedVersion(2)).contains("format version 2"))
+        XCTAssertTrue(ComponentLibraries.unverifiableRecordsMessage(.corrupt).hasSuffix("Remove All Library Records."))
+
+        let readable = ComponentLibraryProtection.copies(pages: [definitionID: "Kit"], tokens: [:])
+        XCTAssertEqual(ComponentLibraries.readOnlyViolationMessage(from: document, to: renamedDefinition, under: readable),
+                       ComponentLibraryError.readOnly("Kit").localizedDescription)
+        XCTAssertNil(ComponentLibraries.readOnlyViolationMessage(from: document, to: renamedToken, under: readable),
+                     "Readable records protect only their own copies")
     }
 
     // SF-1306-001, SF-1306-002, SF-1306-003, SF-1306-004, SF-1306-007 (OD-043, ADR-0040)
@@ -2238,6 +2669,15 @@ private func replacingDocumentAndIntegrity(
         manifest["members"] = descriptors
     }
     return updated
+}
+
+/// Creates a valid single-document package fixture for a historical schema
+/// without exposing the production archive writer to XCTest.
+func replacingPackageFixtureDocument(in package: Data, with document: Data) throws -> Data {
+    let schema = try DocumentSerializer.schemaVersion(in: document)
+    let members = try replacingDocumentAndIntegrity(in: decodeArchive(package), with: document)
+    let historical = try editingManifest(in: members) { $0["documentSchemaVersion"] = schema }
+    return encodeArchive(historical)
 }
 
 private func XCTAssertThrowsProjectPackageError<T>(

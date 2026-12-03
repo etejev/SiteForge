@@ -8,6 +8,16 @@ extension CanonicalFlowGradient {
               CanonicalImageFill.resolve(node) == nil, LocalColorTokenBinding.id(for: node, target: .fill) == nil else { return nil }
         return layer
     }
+
+    /// SF-0508-004, SF-1103-001: the one set of Flow bounds. `isValid`, the
+    /// native controls and the generated runtime's `valid()` check all use
+    /// these values (tests compare the runtime text with them).
+    static let radiusRange: ClosedRange<Double> = 24...1_200
+    static let strengthRange: ClosedRange<Double> = 0...1
+    /// The native control edits strength as a percentage of `strengthRange`.
+    static let strengthPercentRange: ClosedRange<Double> = 0...100
+    static let responseRange: ClosedRange<Double> = 0.5...30
+    static let returnSecondsRange: ClosedRange<Double> = 0.1...5
 }
 
 /// Replaces only its closed namespace and preserves existing property IDs.
@@ -1783,6 +1793,36 @@ struct FlowOutputConfiguration: Codable, Equatable, Sendable {
     var json: String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return String(data: (try? encoder.encode(self)) ?? Data(), encoding: .utf8) ?? ""
+    }
+}
+
+extension FlowOutputConfiguration {
+    /// SF-1201-004, SF-1204-003: the static gradient the compiled site paints
+    /// under the Flow canvas (`StaticFillLayerStyleOutputEmitter`), so the live
+    /// preview's resting, reduced-motion and no-hover state matches output:
+    /// CSS angle is the authored angle + 90, stops are in position order with
+    /// list order breaking ties, numbers use the same three-decimal form.
+    /// Only validated numbers are interpolated; there is no author text.
+    var staticBackgroundImage: String {
+        func number(_ value: Double) -> String {
+            let rounded = (value * 1_000).rounded() / 1_000
+            var output = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+            while output.contains(".") && output.last == "0" { output.removeLast() }
+            if output.last == "." { output.append("0") }
+            return output == "-0.0" ? "0.0" : output
+        }
+        let order: [Int] = stops.indices.sorted { left, right in
+            stops[left].position == stops[right].position ? left < right : stops[left].position < stops[right].position
+        }
+        var parts: [String] = []
+        for index in order {
+            let stop = stops[index]
+            let red = number(stop.red * 255), green = number(stop.green * 255), blue = number(stop.blue * 255)
+            let alpha = number(stop.alpha), position = number(stop.position * 100)
+            parts.append("rgba(\(red), \(green), \(blue), \(alpha)) \(position)%")
+        }
+        let cssAngle = number((90 + angle).truncatingRemainder(dividingBy: 360))
+        return "linear-gradient(\(cssAngle)deg, \(parts.joined(separator: ", ")))"
     }
 }
 

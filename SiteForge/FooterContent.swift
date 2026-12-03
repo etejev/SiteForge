@@ -66,12 +66,135 @@ actor QRCodeResourceWorker {
 
 import Foundation
 
-enum FooterGroupPreset: String, CaseIterable, Sendable { case about, contact, empty, qr }
+enum FooterGroupPreset: String, CaseIterable, Sendable { case about, contact, empty, qr, address }
 struct PreparedFooterGroup: Sendable {
     let command: DocumentCommand
     let groupID: NodeID
     let columnsID: NodeID
     let resource: PreparedImageImport?
+}
+
+/// SF-0502-002/005, SF-0802-002/005, SF-1102: typed content for one Footer
+/// group. Each item becomes an ordinary Text, Link or Image node inside one
+/// ordinary Stack; nothing here is a new role, live master or second link model.
+/// Presets are only starting values for this one operation.
+struct FooterGroupContent: Equatable, Sendable {
+    enum Item: Equatable, Sendable {
+        case link(label: String, target: CanonicalLinkTarget)
+        case contact(String)
+        case address(String)
+        /// A locally generated and decoded QR image for this validated URL.
+        case qrCode(payload: String)
+    }
+    static let maximumItems = 24
+    static let maximumTextBytes = 4_096
+    var heading: String
+    var items: [Item]
+
+    var qrPayload: String? {
+        for item in items { if case .qrCode(let payload) = item { return payload } }
+        return nil
+    }
+
+    static func preset(_ preset: FooterGroupPreset, document: CanonicalDocument, qrPayload: String?) -> Self {
+        switch preset {
+        case .about:
+            let pages = document.websitePages.filter { $0.role != .notFound }.prefix(3)
+            let links: [Item] = pages.map { Item.link(label: $0.name, target: .page($0.id)) }
+            return .init(heading: "About Us", items: links)
+        case .contact:
+            return .init(heading: "Contact Us", items: [.contact("Add your contact details"),
+                .link(label: "Example website", target: .external("https://example.com"))])
+        case .empty:
+            return .init(heading: "New section", items: [])
+        case .qr:
+            let payload = qrPayload ?? ""
+            return .init(heading: "Scan to explore", items: [.qrCode(payload: payload),
+                .link(label: "Open example destination", target: .external(payload))])
+        case .address:
+            return .init(heading: "Visit Us", items: [.address("Add your street address"), .contact("Add your opening hours or phone")])
+        }
+    }
+
+    /// A specific recovery message, or nil when every item can become
+    /// ordinary validated content. Checked before any QR encoding or command.
+    func problem(in document: CanonicalDocument) -> String? {
+        func line(_ text: String) -> Bool {
+            !text.trimmingCharacters(in: .whitespaces).isEmpty && text.utf8.count <= Self.maximumTextBytes
+                && text.rangeOfCharacter(from: .controlCharacters) == nil
+        }
+        guard line(heading) else { return "Enter a Footer section heading on one line, up to 4,096 bytes." }
+        guard items.count <= Self.maximumItems else { return "Use at most 24 items in one Footer section." }
+        var codes = 0
+        for item in items {
+            switch item {
+            case .qrCode(let payload):
+                codes += 1
+                // R4-F5 (lane PBC): the encoder's specific recovery text, not a vaguer one.
+                guard QRCodeResourceWorker.validURL(payload) else { return "Enter a complete HTTP or HTTPS URL of at most 1,024 UTF-8 bytes without credentials." }
+            case .link(let label, let target):
+                // R4-F4 (lane PBC): a blank label would give the Link no accessible name.
+                guard line(label) else { return "Enter a link label on one line, up to 4,096 bytes." }
+                switch target {
+                case .page(let pageID), .section(let pageID, _):
+                    guard document.websitePages.contains(where: { $0.id == pageID }), !target.isMissing(in: document)
+                    else { return "Choose an existing page or section for this Footer link." }
+                case .external(let url):
+                    guard CanonicalLinkTarget.validateExternal(url) else { return "Enter a complete HTTP or HTTPS link without credentials." }
+                case .none:
+                    break
+                }
+            case .contact(let text), .address(let text):
+                guard line(text) else { return "Enter each contact or address line on one line, up to 4,096 bytes." }
+            }
+        }
+        guard codes <= 1 else { return "Use one QR code per Footer section so its adjacent link can follow regeneration." }
+        return nil
+    }
+}
+
+/// SF-0502-002/005: the Add Footer Section sheet's choices. UI state only,
+/// never stored: `content(in:)` turns them into the one typed operation's
+/// `FooterGroupContent`. A preset without changes gives exactly the preset.
+/// OD-159: contact and address lines stay plain Text.
+struct FooterGroupDraft: Equatable, Sendable {
+    var preset: FooterGroupPreset = .about
+    /// Custom heading and lines instead of a preset's starting values.
+    var isCustom = false
+    var heading = ""
+    /// One address line per line of text, then one contact line per line.
+    var addressLines = ""
+    var contactLines = ""
+    /// Adds a QR code and its destination link to a non-QR preset or custom content.
+    var includesQR = false
+    var qrPayload = "https://example.com"
+    static let qrLinkLabel = "Open QR destination"
+
+    var usesQR: Bool { (!isCustom && preset == .qr) || includesQR }
+
+    func content(in document: CanonicalDocument) -> FooterGroupContent {
+        let addsQR = includesQR && (isCustom || preset != .qr)
+        var content: FooterGroupContent
+        if isCustom {
+            let lines = Self.lines(addressLines).map { FooterGroupContent.Item.address($0) }
+                + Self.lines(contactLines).map { FooterGroupContent.Item.contact($0) }
+            content = FooterGroupContent(heading: heading.trimmingCharacters(in: .whitespaces), items: lines)
+        } else {
+            content = .preset(preset, document: document, qrPayload: preset == .qr ? qrPayload : nil)
+        }
+        if addsQR {
+            content.items.append(.qrCode(payload: qrPayload))
+            content.items.append(.link(label: Self.qrLinkLabel, target: .external(qrPayload)))
+        }
+        return content
+    }
+
+    /// Non-empty lines, trimmed of surrounding spaces, in order.
+    static func lines(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
 }
 
 /// SF-0304-002/005, SF-0502-002/003/005: convenience compiles ordinary
@@ -80,6 +203,16 @@ enum FooterContentCommandRegistry {
     static func prepare(preset: FooterGroupPreset, footerID: NodeID, selectedGridID: NodeID?,
                         createColumnsConfirmed: Bool, document: CanonicalDocument, pageID: PageID,
                         qr: PreparedImageImport? = nil, qrPayload: String? = nil) throws -> PreparedFooterGroup {
+        try prepareGroup(content: .preset(preset, document: document, qrPayload: qrPayload), footerID: footerID,
+            selectedGridID: selectedGridID, createColumnsConfirmed: createColumnsConfirmed,
+            document: document, pageID: pageID, qr: qr)
+    }
+
+    /// The one reusable Footer group operation. `qr` must be the prepared
+    /// resource for `groupContent.qrPayload` when the content has a QR item.
+    static func prepareGroup(content groupContent: FooterGroupContent, footerID: NodeID, selectedGridID: NodeID?,
+                             createColumnsConfirmed: Bool, document: CanonicalDocument, pageID: PageID,
+                             qr: PreparedImageImport? = nil) throws -> PreparedFooterGroup {
         guard let page = document.pages.first(where: { $0.id == pageID }),
               let footer = page.nodes.first(where: { $0.id == footerID }), CanonicalPageFlow.role(footer) == .footer,
               !footer.selectionBooleanProperty("locked"), !footer.selectionBooleanProperty("hidden"),
@@ -105,6 +238,7 @@ enum FooterContentCommandRegistry {
             }
         }
         try requireEditable(content.id)
+        if let problem = groupContent.problem(in: document) { throw DesignInspectorError.unavailable(problem) }
         var commands: [DocumentCommand] = []
         func set(_ node: DocumentNode, _ key: String, _ value: PropertyValue) {
             let old = node.insertionProperty(key)
@@ -162,12 +296,12 @@ enum FooterContentCommandRegistry {
             set(content, CanonicalSizingConstraints.prefix + "heightMode", .string("hug"))
         }
         if byID[grid.id] != nil { try requireEditable(grid.id) }
-        let name: String = switch preset {case .about: "About Us";case .contact: "Contact Us";case .empty: "New section";case .qr: "Scan to explore"}
+        let name = groupContent.heading
         let group = container(name: name, parent: grid.id)
         commands.append(.insertNode(.init(pageID: pageID, node: group, index: grid.childIDs.count)))
         var children: [DocumentNode] = []
-        func text(_ value: String, heading: Bool = false) -> DocumentNode {
-            .init(kind: .text, name: heading ? name : "Contact detail", parent: .node(group.id),
+        func text(_ value: String, heading: Bool = false, nodeName: String = "Contact detail") -> DocumentNode {
+            .init(kind: .text, name: heading ? name : nodeName, parent: .node(group.id),
                 properties: geometry(height: heading ? 28 : 24) + [property("content.text", .string(value)),
                     property(CanonicalSizingConstraints.prefix + "heightMode", .string("hug")),
                     property(CanonicalTypography.namespace + "size", .number(heading ? 20 : 16)),
@@ -182,30 +316,32 @@ enum FooterContentCommandRegistry {
         }
         children.append(text(name, heading: true))
         var resource: PreparedImageImport?
-        switch preset {
-        case .about:
-            for destination in document.websitePages.filter({ $0.role != .notFound }).prefix(3) {
-                children.append(link(label: destination.name, target: .page(destination.id)))
+        for item in groupContent.items {
+            switch item {
+            case .link(let label, let target):
+                children.append(link(label: label, target: target))
+            case .contact(let value):
+                children.append(text(value))
+            case .address(let value):
+                children.append(text(value, nodeName: "Address"))
+            case .qrCode(let qrPayload):
+                guard QRCodeResourceWorker.validURL(qrPayload) else { throw DesignInspectorError.unavailable("Enter a complete HTTP or HTTPS URL of at most 1,024 UTF-8 bytes without credentials.") }
+                guard let qr else { throw DesignInspectorError.unavailable("The QR code image was not prepared. The Footer is unchanged.") }
+                let existing = document.imageAssets.first { $0.contentHash == qr.asset.contentHash }
+                let asset = existing ?? qr.asset
+                if existing == nil { commands.append(.insertImageAsset(.init(asset: asset, index: document.imageAssets.count)));resource = qr }
+                let pixels = Double(min(320, asset.pixelWidth))
+                var image = DocumentNode(kind: .image, name: "QR Code", parent: .node(group.id), properties: geometry(width: pixels, height: pixels))
+                image.properties += [property(CanonicalSizingConstraints.prefix + "maxWidth", .number(pixels)),
+                    property(CanonicalImageStyle.namespace + "assetID", .string(asset.id.description)),
+                    property(CanonicalImageStyle.namespace + "fit", .string("fit")),
+                    property(CanonicalImageStyle.namespace + "focal.x", .number(0.5)), property(CanonicalImageStyle.namespace + "focal.y", .number(0.5)),
+                    property(CanonicalImageStyle.namespace + "decorative", .boolean(false)),
+                    property(CanonicalImageStyle.namespace + "alt", .string("QR code for " + qrPayload)),
+                    property(CanonicalQRCode.namespace + "payload", .string(qrPayload)),
+                    property(CanonicalQRCode.namespace + "hash", .string(asset.contentHash))]
+                children.append(image)
             }
-        case .contact:
-            children += [text("Add your contact details"), link(label: "Example website", target: .external("https://example.com"))]
-        case .empty: break
-        case .qr:
-            guard let qr, let qrPayload, QRCodeResourceWorker.validURL(qrPayload) else { throw DesignInspectorError.unavailable("Enter a valid QR destination URL.") }
-            let existing = document.imageAssets.first { $0.contentHash == qr.asset.contentHash }
-            let asset = existing ?? qr.asset
-            if existing == nil { commands.append(.insertImageAsset(.init(asset: asset, index: document.imageAssets.count)));resource = qr }
-            let pixels = Double(min(320, asset.pixelWidth))
-            var image = DocumentNode(kind: .image, name: "QR Code", parent: .node(group.id), properties: geometry(width: pixels, height: pixels))
-            image.properties += [property(CanonicalSizingConstraints.prefix + "maxWidth", .number(pixels)),
-                property(CanonicalImageStyle.namespace + "assetID", .string(asset.id.description)),
-                property(CanonicalImageStyle.namespace + "fit", .string("fit")),
-                property(CanonicalImageStyle.namespace + "focal.x", .number(0.5)), property(CanonicalImageStyle.namespace + "focal.y", .number(0.5)),
-                property(CanonicalImageStyle.namespace + "decorative", .boolean(false)),
-                property(CanonicalImageStyle.namespace + "alt", .string("QR code for " + qrPayload)),
-                property(CanonicalQRCode.namespace + "payload", .string(qrPayload)),
-                property(CanonicalQRCode.namespace + "hash", .string(asset.contentHash))]
-            children += [image, link(label: "Open example destination", target: .external(qrPayload))]
         }
         for (index, child) in children.enumerated() { commands.append(.insertNode(.init(pageID: pageID, node: child, index: index))) }
         let command = DocumentCommand.batch(commands)
@@ -220,11 +356,24 @@ actor FooterContentWorker {
     func prepare(preset: FooterGroupPreset, footerID: NodeID, selectedGridID: NodeID?,
                  createColumnsConfirmed: Bool, document: CanonicalDocument, pageID: PageID,
                  payload: String) async throws -> PreparedFooterGroup {
-        let qr = preset == .qr ? try await encoder.prepare(payload: payload) : nil
+        try await prepareGroup(content: .preset(preset, document: document, qrPayload: preset == .qr ? payload : nil),
+            footerID: footerID, selectedGridID: selectedGridID, createColumnsConfirmed: createColumnsConfirmed,
+            document: document, pageID: pageID)
+    }
+
+    /// Validates typed content first, encodes and decodes an optional QR
+    /// locally, then proves the batch on a draft. Cancellation and failure
+    /// leave the caller's document untouched; nothing is committed here.
+    func prepareGroup(content: FooterGroupContent, footerID: NodeID, selectedGridID: NodeID?,
+                      createColumnsConfirmed: Bool, document: CanonicalDocument, pageID: PageID) async throws -> PreparedFooterGroup {
         try Task.checkCancellation()
-        let result = try FooterContentCommandRegistry.prepare(preset: preset, footerID: footerID,
+        if let problem = content.problem(in: document) { throw DesignInspectorError.unavailable(problem) }
+        var qr: PreparedImageImport?
+        if let payload = content.qrPayload { qr = try await encoder.prepare(payload: payload) }
+        try Task.checkCancellation()
+        let result = try FooterContentCommandRegistry.prepareGroup(content: content, footerID: footerID,
             selectedGridID: selectedGridID, createColumnsConfirmed: createColumnsConfirmed,
-            document: document, pageID: pageID, qr: qr, qrPayload: payload)
+            document: document, pageID: pageID, qr: qr)
         var draft = document
         _ = try CommandRegistry().apply(result.command, to: &draft)
         try draft.validate()
@@ -238,8 +387,7 @@ struct FooterContentControls: View {
     @ObservedObject var state: WorkspaceShellState
     let footer: DocumentNode
     @State private var presenting = false
-    @State private var preset = FooterGroupPreset.about
-    @State private var payload = "https://example.com"
+    @State private var draft = FooterGroupDraft()
     private var page: DocumentPage? { state.documentSession.document.pages.first { $0.id == state.effectiveSelectedPageID } }
     private var content: DocumentNode? {
         guard let id = CanonicalPageChrome.reference(CanonicalPageChrome.contentKey, on: footer) else { return nil }
@@ -247,21 +395,29 @@ struct FooterContentControls: View {
     }
     private var grids: [DocumentNode] { page?.nodes.filter { content?.childIDs.contains($0.id) == true && $0.kind == .grid } ?? [] }
     @State private var selectedGrid: NodeID?
+    /// The typed operation's own check, shown before Add so nothing is prepared for invalid content.
+    private var contentProblem: String? {
+        let document = state.documentSession.document
+        return draft.content(in: document).problem(in: document)
+    }
+    /// Review R8-F12: a page that shows the shared site footer keeps the footer's
+    /// contents in the site header/footer graph, so Add stays disabled here; say why.
+    private var sharedFooterReason: String? {
+        guard content == nil, let page, CanonicalSiteChrome.usesSite(.footer, page: page) else { return nil }
+        let count = CanonicalSiteChrome.usage(state.documentSession.document)[.footer]?.count ?? 0
+        return "This is the site footer, used on \(count) \(count == 1 ? "page" : "pages"). Choose Edit Site Footer to add a section to it."
+    }
     var body: some View {
         Button("Add Footer Section…") { presenting = true }
             .disabled(state.isAddingFooterContent || content == nil)
+            .help(sharedFooterReason ?? "")
             .accessibilityIdentifier("inspector.footer.addGroup")
             .sheet(isPresented: $presenting) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Add Footer Section").font(.title2)
                     Text("Headings, links, text and images remain ordinary editable elements. Use Layout to change their spacing and responsive sizes.")
                         .fixedSize(horizontal: false, vertical: true)
-                    Picker("Starting content", selection: $preset) {
-                        Text("About Us and page links").tag(FooterGroupPreset.about)
-                        Text("Contact Us and details").tag(FooterGroupPreset.contact)
-                        Text("QR code and destination link").tag(FooterGroupPreset.qr)
-                        Text("Empty section with heading").tag(FooterGroupPreset.empty)
-                    }.accessibilityIdentifier("footer.group.preset")
+                    FooterGroupDraftFields(draft: $draft)
                     if grids.count > 1 {
                         Picker("Footer columns", selection: $selectedGrid) {
                             Text("Choose columns").tag(Optional<NodeID>.none)
@@ -272,11 +428,10 @@ struct FooterContentControls: View {
                         Text("Adding this section creates responsive columns and moves the existing title/navigation into a heading row. All content is preserved in one undoable change.")
                             .font(.callout).fixedSize(horizontal: false, vertical: true)
                     }
-                    if preset == .qr {
-                        TextField("QR destination URL", text: $payload).textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("footer.group.qrURL")
-                        Text("Use a complete HTTP or HTTPS URL. example.com is a demonstration destination. QR generation and decoding happen locally.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let contentProblem {
+                        Label(contentProblem, systemImage: "exclamationmark.circle")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("footer.group.problem")
                     }
                     if !state.lastFooterContentAnnouncement.isEmpty {
                         Text(state.lastFooterContentAnnouncement).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -286,16 +441,68 @@ struct FooterContentControls: View {
                         Button("Cancel") { state.cancelFooterContent(); presenting = false }.keyboardShortcut(.cancelAction)
                         Spacer()
                         Button(state.isAddingFooterContent ? "Preparing…" : grids.isEmpty ? "Create Columns and Add" : "Add Section") {
-                            state.addFooterContent(preset: preset, footerID: footer.id,
-                                selectedGridID: selectedGrid, createColumnsConfirmed: grids.isEmpty, payload: payload)
+                            state.addFooterGroup(draft, footerID: footer.id,
+                                selectedGridID: selectedGrid, createColumnsConfirmed: grids.isEmpty)
                         }.keyboardShortcut(.defaultAction)
-                            .disabled(state.isAddingFooterContent || (preset == .qr && !QRCodeResourceWorker.validURL(payload)) || (grids.count > 1 && selectedGrid == nil))
+                            .disabled(state.isAddingFooterContent || contentProblem != nil || (grids.count > 1 && selectedGrid == nil))
                             .accessibilityIdentifier("footer.group.add")
                     }
                 }.padding(24).frame(width: 470)
                 .onChange(of: state.footerContentCompletion) { _, _ in presenting = false }
                 .onDisappear { state.cancelFooterContent() }
             }
+    }
+}
+
+/// The sheet's content choices: a preset or custom lines, and an optional QR.
+private struct FooterGroupDraftFields: View {
+    @Binding var draft: FooterGroupDraft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Write my own heading and lines", isOn: $draft.isCustom)
+                .accessibilityIdentifier("footer.group.custom")
+            if draft.isCustom { customFields } else { presetPicker }
+            if draft.isCustom || draft.preset != .qr {
+                Toggle("Add a QR code and its destination link", isOn: $draft.includesQR)
+                    .accessibilityIdentifier("footer.group.includeQR")
+            }
+            if draft.usesQR { qrFields }
+        }
+    }
+
+    private var presetPicker: some View {
+        Picker("Starting content", selection: $draft.preset) {
+            Text("About Us and page links").tag(FooterGroupPreset.about)
+            Text("Contact Us and details").tag(FooterGroupPreset.contact)
+            Text("Visit Us with address").tag(FooterGroupPreset.address)
+            Text("QR code and destination link").tag(FooterGroupPreset.qr)
+            Text("Empty section with heading").tag(FooterGroupPreset.empty)
+        }.accessibilityIdentifier("footer.group.preset")
+    }
+
+    private var customFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Section heading", text: $draft.heading).textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("footer.group.heading")
+            TextField("Address, one line per row", text: $draft.addressLines, axis: .vertical)
+                .lineLimit(1...4).textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("footer.group.addressLines")
+            TextField("Contact details, one per row", text: $draft.contactLines, axis: .vertical)
+                .lineLimit(1...4).textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("footer.group.contactLines")
+            Text("Each row becomes an ordinary text element. Contact details stay plain text.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var qrFields: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("QR destination URL", text: $draft.qrPayload).textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("footer.group.qrURL")
+            Text("Use a complete HTTP or HTTPS URL. example.com is a demonstration destination. QR generation and decoding happen locally.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

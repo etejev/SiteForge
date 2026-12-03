@@ -138,6 +138,162 @@ final class ProjectResourceTests: XCTestCase {
         XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(session.document)), session.document)
     }
 
+    // SF-0807-001/003/007 (OD-035, prompt 05): one reference index lists every
+    // use, collection items included with their collection, item and field
+    // identity; it agrees with the used set Remove Unused and export rely on,
+    // and the shell's Uses, Reveal Usage, replacement and delete all read it.
+    @MainActor
+    func testReferenceIndexListsCollectionItemUsesWithStableIdentityAcrossUsesRevealAndReplacement() throws {
+        func asset(_ position: Int) -> ImageAsset {
+            .init(resourceID: ResourceID(), displayName: "Asset \(position)", originalFilename: "asset-\(position).png", format: .png,
+                  pixelWidth: 4, pixelHeight: 4, byteCount: 1, contentHash: ProjectResourceStore.digest(Data("asset-\(position)".utf8)))
+        }
+        let assets = (0..<12).map(asset)
+        var document = ProjectCreation.blank()
+        document.imageAssets = assets
+        let root = document.pages[0].rootNodeIDs[0]
+        let rootIndex = try XCTUnwrap(document.pages[0].nodes.firstIndex { $0.id == root })
+        // Even positions have an Image on the page; every third position is a collection item's cover.
+        for position in stride(from: 0, to: assets.count, by: 2) {
+            let properties: [(String, PropertyValue)] = [
+                ("layout.x", .number(0)), ("layout.y", .number(0)), ("layout.width", .number(40)), ("layout.height", .number(40)),
+                (CanonicalImageStyle.namespace + "assetID", .string(assets[position].id.description)),
+                (CanonicalImageStyle.namespace + "fit", .string(ImageFitMode.fill.rawValue)),
+                (CanonicalImageStyle.namespace + "focal.x", .number(0.5)), (CanonicalImageStyle.namespace + "focal.y", .number(0.5)),
+                (CanonicalImageStyle.namespace + "alt", .string("Picture")), (CanonicalImageStyle.namespace + "decorative", .boolean(false)),
+            ]
+            let image = DocumentNode(kind: .image, name: "Image \(position)", parent: .node(root),
+                                     properties: properties.map { NodeProperty(key: .init(rawValue: $0.0), value: $0.1) })
+            document.pages[0].nodes[rootIndex].childIDs.append(image.id)
+            document.pages[0].nodes.append(image)
+        }
+        let cover = CollectionField(key: "cover", label: "Cover", type: .image)
+        var items: [CollectionItem] = []
+        for position in stride(from: 0, to: assets.count, by: 3) {
+            let status: CollectionItemStatus = position % 2 == 0 ? .published : .draft
+            items.append(CollectionItem(slug: "item-\(position)", status: status,
+                                        values: [.init(fieldID: cover.id, value: .image(assets[position].id))]))
+        }
+        document.collections = [ContentCollection(name: "Posts", slug: "posts", fields: [cover], items: items)]
+        try document.validate()
+        let collection = document.collections[0]
+
+        let index = ImageAssetReferenceIndex(document: document)
+        for (position, candidate) in assets.enumerated() {
+            let uses = index.references(to: candidate.id)
+            var expected: [ImageAssetReference.Kind] = []
+            if position % 2 == 0 { expected.append(.image) }
+            if position % 3 == 0 { expected.append(.collectionItem) }
+            XCTAssertEqual(uses.map(\.kind), expected, candidate.displayName)
+            XCTAssertEqual(uses, ImageAssetReference.references(to: candidate.id, in: document), "The one-asset scan reads the same index")
+            guard position % 3 == 0, let use = uses.last else { continue }
+            XCTAssertEqual(use.collectionID, collection.id)
+            XCTAssertEqual(use.itemID, collection.items.first { $0.slug == "item-\(position)" }?.id)
+            XCTAssertEqual(use.fieldID, cover.id)
+            XCTAssertNil(use.pageID); XCTAssertNil(use.nodeID)
+        }
+        XCTAssertEqual(ImageAssetDependencies.usedAssetIDs(in: document),
+                       Set(assets.map(\.id).filter { !index.references(to: $0).isEmpty }), "Uses and Remove Unused agree")
+        XCTAssertEqual(ImageAssetReference.summary(index.references(to: assets[0].id)), "Images: 1 · Collection items: 1")
+        XCTAssertTrue(index.references(to: AssetID()).isEmpty)
+
+        // The shell: a collection-only asset reports its use, Reveal Usage opens
+        // Collections on that item, delete is refused before any confirmation,
+        // and Use Another Asset Instead moves it in one undoable step.
+        let collectionOnly = assets[3], unused = assets[1]
+        let session = DocumentSession(document: document), fixture = try makeFixture()
+        let lifecycle = DocumentLifecycleController(session: session, recoveryDirectory: fixture.url.appendingPathComponent("recovery"))
+        let state = WorkspaceShellState(documentSession: session, lifecycle: lifecycle)
+        XCTAssertEqual(state.imageAssetUsageCount(collectionOnly.id), 1, "A collection-only asset reports its use")
+        XCTAssertEqual(state.imageAssetUsageSummary(collectionOnly.id), "Collection items: 1")
+        let reference = try XCTUnwrap(state.imageAssetReferences(collectionOnly.id).first)
+        let item = try XCTUnwrap(collection.items.first { $0.id == reference.itemID })
+        XCTAssertEqual(state.imageAssetReferenceTitle(reference), "Collection items: Posts › \(item.slug)")
+        state.revealImageUsage(collectionOnly.id)
+        XCTAssertTrue(state.isCollectionsEditorPresented, state.lastAssetAnnouncement)
+        XCTAssertEqual(state.collectionsEditorRevealTarget?.collectionID, collection.id)
+        XCTAssertEqual(state.collectionsEditorRevealTarget?.itemID, item.id)
+        XCTAssertEqual(state.lastAssetAnnouncement, "Opened the collection item that uses this image in Collections.")
+        XCTAssertEqual(session.document, document, "Reveal changes nothing")
+        state.isCollectionsEditorPresented = false
+        state.presentCollectionsEditor()
+        XCTAssertNil(state.collectionsEditorRevealTarget, "Collections… opens without a revealed item")
+        state.isCollectionsEditorPresented = false
+        let missing = ImageAssetReference(kind: .collectionItem, pageID: nil, nodeID: nil,
+                                          collectionID: collection.id, itemID: CollectionItemID(), fieldID: cover.id)
+        state.revealImageAssetReference(missing)
+        XCTAssertFalse(state.isCollectionsEditorPresented)
+        XCTAssertEqual(state.lastAssetAnnouncement, "This use no longer exists.")
+        state.requestDeleteImageAsset(collectionOnly.id)
+        XCTAssertTrue(state.lastAssetAnnouncement.hasPrefix("Collection items use this image."), state.lastAssetAnnouncement)
+        XCTAssertEqual(session.document, document, "A refused delete changes nothing")
+
+        XCTAssertTrue(state.useOtherImageAsset(instead: collectionOnly.id, target: unused.id), state.lastAssetAnnouncement)
+        XCTAssertTrue(state.imageAssetReferences(collectionOnly.id).isEmpty, "The index follows the new revision")
+        XCTAssertEqual(state.imageAssetReferences(unused.id).compactMap(\.itemID), [item.id])
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, 1)
+        try session.undo()
+        XCTAssertEqual(session.document.collections, document.collections)
+        XCTAssertEqual(state.imageAssetReferences(collectionOnly.id), index.references(to: collectionOnly.id))
+        XCTAssertTrue(state.imageAssetReferences(unused.id).isEmpty)
+        try session.redo()
+        XCTAssertEqual(state.imageAssetReferences(unused.id).count, 1)
+    }
+
+    // SF-0807-007 / SF-1201-007 (prompt 05): the reference index and the used
+    // set are one pass each over the project, so many assets used by many
+    // objects and collection items stay within generous safety bounds (they
+    // catch accidental assets × objects work, not machine speed).
+    func testReferenceIndexStaysWithinBoundsForManyAssetsObjectsAndCollectionItems() throws {
+        let clock = ContinuousClock()
+        for (count, bound) in [(100, Duration.seconds(10)), (10_000, .seconds(120))] {
+            let assetCount = count / 10
+            var document = ProjectCreation.blank()
+            document.imageAssets = (0..<assetCount).map { position in
+                ImageAsset(resourceID: ResourceID(), displayName: "Asset \(position)", originalFilename: "asset-\(position).png",
+                           format: .png, pixelWidth: 4, pixelHeight: 4, byteCount: 1,
+                           contentHash: ProjectResourceStore.digest(Data("scale-asset-\(position)".utf8)))
+            }
+            let root = document.pages[0].rootNodeIDs[0]
+            let rootIndex = try XCTUnwrap(document.pages[0].nodes.firstIndex { $0.id == root })
+            var images: [DocumentNode] = []
+            for position in 0..<(count / 2) {
+                let assetID = document.imageAssets[position % assetCount].id
+                let properties: [(String, PropertyValue)] = [
+                    ("layout.x", .number(Double(position % 100) * 20)), ("layout.y", .number(Double(position / 100) * 20)),
+                    ("layout.width", .number(18)), ("layout.height", .number(18)),
+                    (CanonicalImageStyle.namespace + "assetID", .string(assetID.description)),
+                    (CanonicalImageStyle.namespace + "fit", .string(ImageFitMode.fill.rawValue)),
+                    (CanonicalImageStyle.namespace + "focal.x", .number(0.5)), (CanonicalImageStyle.namespace + "focal.y", .number(0.5)),
+                    (CanonicalImageStyle.namespace + "alt", .string("Picture")), (CanonicalImageStyle.namespace + "decorative", .boolean(false)),
+                ]
+                images.append(DocumentNode(kind: .image, name: "Image \(position)", parent: .node(root),
+                                           properties: properties.map { NodeProperty(key: .init(rawValue: $0.0), value: $0.1) }))
+            }
+            document.pages[0].nodes[rootIndex].childIDs += images.map(\.id)
+            document.pages[0].nodes += images
+            let cover = CollectionField(key: "cover", label: "Cover", type: .image)
+            var items: [CollectionItem] = []
+            for position in 0..<(count / 2) {
+                let assetID = document.imageAssets[position % assetCount].id
+                items.append(CollectionItem(slug: "item-\(position)", status: .published,
+                                            values: [.init(fieldID: cover.id, value: .image(assetID))]))
+            }
+            document.collections = [ContentCollection(name: "Posts", slug: "posts", fields: [cover], items: items)]
+            try document.validate()
+            var total = 0
+            var used = Set<AssetID>()
+            let elapsed = clock.measure {
+                let index = ImageAssetReferenceIndex(document: document)
+                total = document.imageAssets.reduce(0) { $0 + index.references(to: $1.id).count }
+                used = ImageAssetDependencies.usedAssetIDs(in: document)
+            }
+            XCTAssertEqual(total, count, "Every Image and every item cover is listed once")
+            XCTAssertEqual(used.count, assetCount)
+            XCTAssertLessThan(elapsed, bound, "\(count) objects, \(assetCount) assets: safety bound only")
+        }
+    }
+
     // SF-0802-003/004/008: inspect the real generated pixels and decode them.
     func testGeneratedQRCodeQuietZoneSharpPixelsAndActualPayload() async throws {
         let result = try await QRCodeResourceWorker().prepare(payload: "https://example.com")
@@ -557,6 +713,34 @@ final class ProjectResourceTests: XCTestCase {
         let opened = await reader.requestOpen(package); XCTAssertEqual(opened, .completed)
         XCTAssertEqual(reader.session.document, saved)
         XCTAssertEqual(try reader.projectResourceData(for: asset.resourceID), bytes)
+    }
+
+    // SF-1601-007, SF-0802-007 (U2, lane PBM): canvas image bytes are cached per package
+    // generation and asset list. A pan reuses them without re-reading; a
+    // resource installed later advances the generation and reaches the canvas.
+    @MainActor func testCanvasImageBytesFollowPackageGenerationAcrossPans() async throws {
+        let (session, asset, bytes, ids) = try twoImageUseFixture(), fixture = try makeFixture()
+        let lifecycle = DocumentLifecycleController(session: session, recoveryDirectory: fixture.url.appendingPathComponent("image-cache-recovery"),
+            autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        let state = WorkspaceShellState(documentSession: session, lifecycle: lifecycle)
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        try await ready(state)
+        func canvasBytes() -> Data? { state.canvasRenderPlan?.authoredObjects.first { $0.id == ids[0] }?.imageData }
+        XCTAssertNil(canvasBytes(), "A missing blob stays an explicit absence")
+        let generation = lifecycle.projectGeneration
+        state.panViewport(by: .init(dx: 12, dy: 0)); try await ready(state)
+        XCTAssertEqual(lifecycle.projectGeneration, generation, "Panning must not replace the package")
+        XCTAssertNil(canvasBytes())
+        let descriptor = ProjectResourceDescriptor(id: asset.resourceID, filename: asset.originalFilename, mediaType: "image/png",
+            byteCount: bytes.count, sha256: asset.contentHash)
+        _ = try lifecycle.installingProjectResource(descriptor, data: bytes) {
+            try session.execute(.renamePage(.init(pageID: session.document.pages[0].id, name: "Resource restored")))
+        }
+        XCTAssertGreaterThan(lifecycle.projectGeneration, generation)
+        try await ready(state)
+        XCTAssertEqual(canvasBytes(), bytes)
+        state.panViewport(by: .init(dx: -12, dy: 0)); try await ready(state)
+        XCTAssertEqual(canvasBytes(), bytes)
     }
 
     // SF-0807-002/003/004/006: a filtered navigator cannot hide reusable
@@ -1258,6 +1442,35 @@ final class ProjectResourceTests: XCTestCase {
             XCTFail("corrupt raster bytes must not become an asset")
         } catch {
             XCTAssertEqual(error as? ImageImportError, .corrupt)
+        }
+    }
+
+    // OD-158: an imported GIF keeps its original bytes, and website output plans
+    // exactly those bytes as assets/<sha256>.gif behind the same integrity checks.
+    func testGIFImportKeepsOriginalBytesAndPlansWebsiteOutput() async throws {
+        let fixture = try makeFixture()
+        let url = fixture.url.appendingPathComponent("Spinner.gif")
+        let original = try XCTUnwrap(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
+        try original.write(to: url)
+
+        let prepared = try await ImageImportWorker().prepare(url: url)
+        let hash = ProjectResourceStore.digest(original)
+        XCTAssertEqual(prepared.data, original)
+        XCTAssertEqual(prepared.asset.format, .gif)
+        XCTAssertEqual(prepared.descriptor.mediaType, "image/gif")
+        XCTAssertEqual(prepared.asset.pixelWidth, 1)
+        XCTAssertEqual(prepared.asset.pixelHeight, 1)
+        XCTAssertEqual(prepared.asset.contentHash, hash)
+        try prepared.asset.validate()
+
+        let entries = try StaticAssetExportPlanner.plan(index: .init(resources: [prepared.descriptor]),
+                                                        blobs: [prepared.descriptor.sha256: prepared.data])
+        XCTAssertEqual(entries.map(\.outputPath), ["assets/" + hash + ".gif"])
+        XCTAssertEqual(entries.map(\.sha256), [hash])
+        // Bytes that no longer match the recorded hash are refused like any other image.
+        XCTAssertThrowsError(try StaticAssetExportPlanner.plan(index: .init(resources: [prepared.descriptor]),
+                                                               blobs: [prepared.descriptor.sha256: Data("GIF89a".utf8)])) {
+            XCTAssertEqual($0 as? StaticAssetExportError, .corrupt)
         }
     }
 
@@ -2545,6 +2758,70 @@ final class ProjectResourceTests: XCTestCase {
         XCTAssertTrue(FontImportError.unreadableWOFF2.errorDescription?.contains("TrueType (.ttf)") == true)
     }
 
+    // SF-0801-004 / SF-0803-004 / SF-0805-004 (lane Q08): an oversized file is
+    // refused before it is read and a missing original is named, for images,
+    // SVG, fonts and media; nothing is prepared in either case.
+    func testImportRefusesOversizedAndUnavailableOriginalsWithSpecificRecovery() async throws {
+        let fixture = try makeFixture()
+        func sparseFile(_ name: String, head: [UInt8]) throws -> URL {
+            let url = fixture.url.appendingPathComponent(name)
+            try Data(head).write(to: url)
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.truncate(atOffset: UInt64(ProjectResourceIndex.maximumResourceBytes + 1))
+            try handle.close()
+            return url
+        }
+        let png = try sparseFile("huge.png", head: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let svg = try sparseFile("huge.svg", head: Array("<svg>".utf8))
+        let ttf = try sparseFile("huge.ttf", head: [0x00, 0x01, 0x00, 0x00])
+        let mp4 = try sparseFile("huge.mp4", head: [0x00, 0x00, 0x00, 0x18] + Array("ftypisom".utf8))
+        for url in [png, svg] {
+            do { _ = try await ImageImportWorker().prepare(url: url); XCTFail("Oversized images are refused") }
+            catch { XCTAssertEqual(error as? ImageImportError, .tooLarge) }
+        }
+        do { _ = try await FontImportWorker().prepare(url: ttf); XCTFail("Oversized fonts are refused") }
+        catch { XCTAssertEqual(error as? FontImportError, .tooLarge) }
+        do { _ = try await MediaImportWorker().prepare(url: mp4); XCTFail("Oversized media is refused") }
+        catch { XCTAssertEqual(error as? MediaImportError, .tooLarge) }
+
+        let gone = fixture.url.appendingPathComponent("moved-away", isDirectory: true)
+        do { _ = try await ImageImportWorker().prepare(url: gone.appendingPathComponent("photo.png")); XCTFail("A missing image is named") }
+        catch { XCTAssertEqual(error as? ImageImportError, .unavailable) }
+        do { _ = try await FontImportWorker().prepare(url: gone.appendingPathComponent("brand.ttf")); XCTFail("A missing font is named") }
+        catch { XCTAssertEqual(error as? FontImportError, .unavailable) }
+        do { _ = try await MediaImportWorker().prepare(url: gone.appendingPathComponent("intro.mp4")); XCTFail("A missing media file is named") }
+        catch { XCTAssertEqual(error as? MediaImportError, .unavailable) }
+        XCTAssertEqual(ImageImportError.unavailable.diagnosticCategory, "file-unavailable")
+        XCTAssertEqual(FontImportError.unavailable.diagnosticCategory, "file-unavailable")
+        XCTAssertEqual(MediaImportError.unavailable.diagnosticCategory, "file-unavailable")
+        let messages = [ImageImportError.unavailable.errorDescription, FontImportError.unavailable.errorDescription,
+                        MediaImportError.unavailable.errorDescription]
+        for message in messages {
+            XCTAssertTrue(message?.hasSuffix("Choose the file again.") == true)
+            XCTAssertFalse(message?.contains(fixture.url.path) == true)
+        }
+    }
+
+    // SF-0804-004 (lane Q08): CSS `image-set()` loads bare string URLs, so it
+    // is removed like an external `url()` from style sheets, style
+    // declarations and presentation attributes; safe neighbors are kept.
+    func testSVGSanitizerRemovesImageSetExternalReferences() throws {
+        let source = #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><style>.a { background-image: image-set("https://evil.example/a.png" 1x) }</style><style>.b { fill: #00f }</style><rect width="4" height="4" style="fill: blue; background-image: -webkit-image-set('https://evil.example/b.png' 1x)" mask="image-set(&quot;https://evil.example/c.png&quot; 1x)"/></svg>"#
+        let sanitized = try SVGAssetSanitizer.sanitize(Data(source.utf8))
+        let text = String(decoding: sanitized.data, as: UTF8.self)
+        XCTAssertFalse(text.contains("evil.example"))
+        XCTAssertFalse(text.contains("image-set"))
+        XCTAssertTrue(text.contains(".b { fill: #00f }"))
+        XCTAssertTrue(text.contains("style=\"fill: blue\""))
+        XCTAssertEqual(sanitized.report.removedElementCount, 1, "the style sheet with image-set")
+        XCTAssertEqual(sanitized.report.removedAttributeCount, 1, "the mask attribute")
+        XCTAssertEqual(try SVGAssetSanitizer.sanitize(sanitized.data).data, sanitized.data)
+        XCTAssertTrue(SVGAssetSanitizer.isCanonicalSanitized(sanitized.data))
+        XCTAssertNil(SVGAssetSanitizer.safeStyleAttribute(#"background: image-set("https://evil.example/d.png" 1x)"#))
+        XCTAssertFalse(SVGAssetSanitizer.hasOnlyFragmentURLs(SVGAssetSanitizer.compacted("cursor: -webkit-image-set('x.png' 1x)")))
+        XCTAssertTrue(SVGAssetSanitizer.hasOnlyFragmentURLs(SVGAssetSanitizer.compacted("fill: url( #local )")))
+    }
+
     // SF-0804-003 (lane V08): the Image Inspector names the rule that gives an
     // SVG Image its accessible name, without repeating any of its text.
     func testSVGAccessibleNameExplanationNamesTheWinningRule() {
@@ -2629,6 +2906,51 @@ final class ProjectResourceTests: XCTestCase {
             XCTAssertFalse(findings.contains { $0.code == "media-video-no-captions" })
             XCTAssertLessThan(elapsed, bound, "\(count) objects: safety bound only")
         }
+    }
+
+    // OD-158 (review R2): a GIF Image used as a video's poster is written with
+    // its original bytes and named by the <video poster>, like PNG and JPEG.
+    @MainActor
+    func testGIFVideoPosterIsExportedAndReferenced() throws {
+        var fixture = try mediaFixture()
+        let gif = try XCTUnwrap(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
+        let hash = ProjectResourceStore.digest(gif)
+        let resourceID = fixture.poster.resourceID
+        fixture.document.imageAssets[0].format = .gif
+        fixture.document.imageAssets[0].originalFilename = "poster.gif"
+        fixture.document.imageAssets[0].pixelWidth = 1
+        fixture.document.imageAssets[0].pixelHeight = 1
+        fixture.document.imageAssets[0].byteCount = gif.count
+        fixture.document.imageAssets[0].contentHash = hash
+        var descriptors = fixture.descriptors
+        var data = fixture.data
+        descriptors[resourceID] = ProjectResourceDescriptor(id: resourceID, filename: "poster.gif",
+            mediaType: ImageAssetFormat.gif.mediaType, byteCount: gif.count, sha256: hash)
+        data[resourceID] = gif
+        let session = DocumentSession(document: fixture.document)
+        try session.execute(MediaPlaybackEditing.prepare(
+            .init(assetID: fixture.video.id, captionsAssetID: fixture.captions.id, muted: true, autoplay: true),
+            nodeID: fixture.imageID, pageID: fixture.document.pages[0].id, document: session.document))
+        let compiled = StaticBuildCompiler.compile(document: session.document, profileSelection: .init(profile: .development),
+                                                   resourceDescriptors: descriptors, resourceData: data)
+        let markup = try XCTUnwrap(compiled.plan?.files.first { $0.path == "index.html" }?.contents,
+                                   "\(compiled.findings.map(\.code))")
+        XCTAssertTrue(markup.contains(" poster=\"assets/\(hash).gif\""), markup)
+        XCTAssertEqual(compiled.plan?.binaryFiles.first { $0.path == "assets/\(hash).gif" }?.contents, gif, "The original bytes")
+        XCTAssertFalse(compiled.findings.contains { $0.code.hasPrefix("asset-") }, "\(compiled.findings.map(\.code))")
+    }
+
+    // SF-0801-004 (review R3): a failed PNG, JPEG, GIF, TIFF or HEIC import has
+    // its own content-free record: operation, requirement, duration, category.
+    func testRasterImageImportFailureRecordNamesItsRequirement() {
+        let record = MediaAssetDiagnosticRecord(operation: .imageImport, assetID: nil, startedAt: 10, now: 25,
+                                                failureCategory: ImageImportError.unavailable.diagnosticCategory)
+        XCTAssertEqual(record.operation.rawValue, "image-import")
+        XCTAssertEqual(record.requirementID, "SF-0801-004")
+        XCTAssertEqual(record.durationNanoseconds, 15)
+        XCTAssertFalse(record.succeeded)
+        XCTAssertEqual(record.failureCategory, "file-unavailable")
+        XCTAssertNil(record.sanitizedAssetID)
     }
 
     private struct MediaTestFixture {

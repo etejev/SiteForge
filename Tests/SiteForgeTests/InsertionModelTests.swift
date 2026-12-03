@@ -881,7 +881,7 @@ final class InsertionModelTests: XCTestCase {
         let stack = try insertConnectedChild(.stack, parent: bodies[0], size: .init(width: 600, height: 240), session: session)
         let grid = try insertConnectedChild(.grid, parent: bodies[0], size: .init(width: 600, height: 240), session: session)
         let frame = try insertConnectedChild(.frame, parent: bodies[0], size: .init(width: 400, height: 160), session: session)
-        try setConnectedFixtureProperty(DesignBoxStyleCommandRegistry.namespace + "padding.uniform", value: .number(8), nodeID: frame, session: session)
+        try setConnectedFixtureContentBox(8, nodeID: frame, session: session)
         var stackChildren: [NodeID] = [], gridChildren: [NodeID] = []
         for _ in 0..<2 { stackChildren.append(try insertConnectedChild(.text, parent: stack, size: .init(width: 120, height: 24), session: session)) }
         for _ in 0..<3 { gridChildren.append(try insertConnectedChild(.text, parent: grid, size: .init(width: 120, height: 24), session: session)) }
@@ -1006,7 +1006,7 @@ final class InsertionModelTests: XCTestCase {
     func testConnectedFluidManagedRoleWidthAndBoxPaddingPrecedenceRemainTruthful() throws {
         let fixture = try connectedFluidFixture(), session = DocumentSession(document: fixture.document)
         try setConnectedFixtureProperty(CanonicalFluidValueCodec.key(.width), value: .string(CanonicalFluidValueCodec.encode(.init(minimum: 100, preferred: 200, maximum: 300), target: .width)), nodeID: fixture.header, session: session)
-        try setConnectedFixtureProperty(DesignBoxStyleCommandRegistry.namespace + "padding.uniform", value: .number(6), nodeID: fixture.header, session: session)
+        try setConnectedFixtureContentBox(6, nodeID: fixture.header, session: session)
         let header = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == fixture.header })
         for width in [320.0, 430, 768, 900, 1440] {
             let bp = ResponsiveBreakpoint.resolving(width: width)
@@ -1092,7 +1092,8 @@ final class InsertionModelTests: XCTestCase {
     func testConnectedFluidFreeRootsLegacyNavigationAspectAndFillStayExplicitlyBlocked() throws {
         let fixture = try connectedFluidFixture()
         let free = DocumentSession(document: fixture.document)
-        let padding = try XCTUnwrap(free.document.pages[0].nodes.first { $0.id == fixture.frame }?.insertionProperty(DesignBoxStyleCommandRegistry.namespace + "padding.uniform"))
+        // OD-167: removing the content-box marker makes the Frame free again (its Inner spacing value stays).
+        let padding = try XCTUnwrap(free.document.pages[0].nodes.first { $0.id == fixture.frame }?.insertionProperty(CanonicalInnerSpacing.contentBoxKey))
         try free.execute(.removeProperty(.init(pageID: free.document.pages[0].id, nodeID: fixture.frame, propertyID: padding.id)))
         XCTAssertTrue(connectedFluidCompilation(free.document).findings.contains { $0.code == "page-flow-fluid-free-containing-layout" && $0.affectedNodeID == fixture.frame })
         var independent = fixture.document
@@ -2892,7 +2893,346 @@ final class InsertionModelTests: XCTestCase {
         }
     }
 
-    private func connectedPageSession(includeAbout: Bool = false) throws -> (DocumentSession, NodeID, [NodeID], NodeID) {
+    // SF-0502-002/005, SF-0802-002/005/008, SF-1102 (prompt 09): one typed
+    // operation creates ordinary heading/link/contact/address/QR nodes and the
+    // QR resource, with exact Undo/Redo, persistence and asset reuse.
+    func testFooterTypedGroupContentCreatesOrdinaryNodesAndResourceWithExactUndo() async throws {
+        let (session, _, _, footer) = try connectedPageSession(includeAbout: true)
+        let pageID = session.document.pages[0].id, worker = FooterContentWorker()
+        let about = try XCTUnwrap(session.document.pages.first { $0.name == "About" })
+        let payload = "https://example.com/visit"
+        let content = FooterGroupContent(heading: "Visit Example Studio", items: [
+            .link(label: "About the studio", target: .page(about.id)),
+            .contact("hello@studio.example"),
+            .address("100 Example Avenue, Example City"),
+            .qrCode(payload: payload),
+            .link(label: "Open directions", target: .external(payload))])
+        XCTAssertNil(content.problem(in: session.document))
+        XCTAssertEqual(content.qrPayload, payload)
+        let baseline = session.document
+        let prepared = try await worker.prepareGroup(content: content, footerID: footer, selectedGridID: nil,
+            createColumnsConfirmed: true, document: session.document, pageID: pageID)
+        XCTAssertEqual(session.document, baseline, "Preparing never changes the document")
+        let resource = try XCTUnwrap(prepared.resource)
+        try ProjectQRCodeVerifier.verify(resource.data, payload: payload)
+        try session.execute(prepared.command)
+        let inserted = session.document
+        let page = try XCTUnwrap(inserted.pages.first { $0.id == pageID })
+        let group = try XCTUnwrap(page.nodes.first { $0.id == prepared.groupID })
+        XCTAssertEqual(group.kind, .stack)
+        XCTAssertEqual(group.name, "Visit Example Studio")
+        XCTAssertEqual(group.parent, .node(prepared.columnsID))
+        let children = footerTypedGroupChildren(page, group: prepared.groupID)
+        let kinds: [NodeKind] = [.text, .link, .text, .text, .image, .link]
+        XCTAssertEqual(children.map(\.kind), kinds)
+        XCTAssertEqual(children.map(\.name), ["Visit Example Studio", "About the studio", "Contact detail", "Address", "QR Code", "Open directions"])
+        XCTAssertEqual(children.count, 6)
+        guard children.count == 6 else { return }
+        XCTAssertEqual(children[2].insertionStringProperty("content.text"), "hello@studio.example")
+        XCTAssertEqual(children[3].insertionStringProperty("content.text"), "100 Example Avenue, Example City")
+        XCTAssertEqual(try CanonicalLinkTarget.resolve(children[1]), .page(about.id))
+        XCTAssertEqual(try CanonicalLinkTarget.resolve(children[5]), .external(payload))
+        XCTAssertEqual(try CanonicalQRCode.resolve(children[4])?.payload, payload)
+        XCTAssertEqual(CanonicalImageStyle.resolve(children[4])?.altText, "QR code for " + payload)
+        XCTAssertTrue(inserted.imageAssets.contains { $0.id == resource.asset.id && $0.contentHash == resource.asset.contentHash })
+        try session.undo()
+        XCTAssertEqual(session.document.pages, baseline.pages)
+        XCTAssertEqual(session.document.imageAssets, baseline.imageAssets)
+        try session.redo()
+        XCTAssertEqual(session.document.pages, inserted.pages)
+        XCTAssertEqual(session.document.imageAssets, inserted.imageAssets)
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(session.document)), session.document)
+        // A second group with the same payload references a document asset by
+        // content hash; it never duplicates or orphans the QR resource.
+        let again = try await worker.prepareGroup(content: .init(heading: "Scan again", items: [.qrCode(payload: payload)]),
+            footerID: footer, selectedGridID: prepared.columnsID, createColumnsConfirmed: false,
+            document: session.document, pageID: pageID)
+        let assetsBefore = session.document.imageAssets.count
+        try session.execute(again.command)
+        XCTAssertEqual(session.document.imageAssets.count, assetsBefore + (again.resource == nil ? 0 : 1))
+        let againPage = try XCTUnwrap(session.document.pages.first { $0.id == pageID })
+        let code = try XCTUnwrap(footerTypedGroupChildren(againPage, group: again.groupID).first { $0.kind == .image })
+        let hash = try XCTUnwrap(try CanonicalQRCode.resolve(code)?.hash)
+        XCTAssertTrue(session.document.imageAssets.contains { $0.contentHash == hash })
+        try session.undo()
+        XCTAssertEqual(session.document.pages, inserted.pages)
+        XCTAssertEqual(session.document.imageAssets, inserted.imageAssets)
+    }
+
+    // SF-0502-005, SF-0802-005, SF-1102: invalid typed content and
+    // cancellation fail before any command, leaving the document unchanged.
+    func testFooterTypedGroupContentRejectsInvalidContentAndCancellationWithoutMutation() async throws {
+        let (session, _, _, footer) = try connectedPageSession()
+        let pageID = session.document.pages[0].id, worker = FooterContentWorker()
+        let baseline = session.document
+        let payload = "https://example.com/visit"
+        let tooMany = [FooterGroupContent.Item](repeating: .contact("Line"), count: FooterGroupContent.maximumItems + 1)
+        let invalid: [FooterGroupContent] = [
+            .init(heading: "   ", items: []),
+            .init(heading: "Line\nbreak", items: []),
+            .init(heading: "Links", items: [.link(label: "Unsafe", target: .external("javascript:alert(1)"))]),
+            .init(heading: "Links", items: [.link(label: "Missing", target: .page(PageID()))]),
+            // R4-F4 (lane PBC): a removed section target and a blank label are refused.
+            .init(heading: "Links", items: [.link(label: "Missing section", target: .section(pageID: pageID, nodeID: NodeID()))]),
+            .init(heading: "Links", items: [.link(label: " ", target: .external(payload))]),
+            .init(heading: "Links", items: [.link(label: "Two\nlines", target: .external(payload))]),
+            .init(heading: "Contact", items: [.address("")]),
+            .init(heading: "Contact", items: [.contact("Tab\there")]),
+            .init(heading: "Codes", items: [.qrCode(payload: payload), .qrCode(payload: payload + "/2")]),
+            .init(heading: "Codes", items: [.qrCode(payload: "https://u:p@example.com")]),
+            .init(heading: "Many", items: tooMany)]
+        for value in invalid {
+            XCTAssertNotNil(value.problem(in: baseline), value.heading)
+            XCTAssertThrowsError(try FooterContentCommandRegistry.prepareGroup(content: value, footerID: footer,
+                selectedGridID: nil, createColumnsConfirmed: true, document: baseline, pageID: pageID), value.heading)
+            do {
+                _ = try await worker.prepareGroup(content: value, footerID: footer, selectedGridID: nil,
+                    createColumnsConfirmed: true, document: baseline, pageID: pageID)
+                XCTFail("Invalid Footer content was accepted: \(value.heading)")
+            } catch let error as DesignInspectorError {
+                guard case .unavailable(let reason) = error else { return XCTFail("\(error)") }
+                XCTAssertFalse(reason.isEmpty)
+            }
+            XCTAssertEqual(session.document, baseline)
+        }
+        // A QR item needs its locally prepared resource; the registry never
+        // inserts an image without verified bytes.
+        let valid = FooterGroupContent(heading: "Scan", items: [.qrCode(payload: payload)])
+        XCTAssertThrowsError(try FooterContentCommandRegistry.prepareGroup(content: valid, footerID: footer,
+            selectedGridID: nil, createColumnsConfirmed: true, document: baseline, pageID: pageID, qr: nil))
+        // Columns still need explicit confirmation for typed content.
+        XCTAssertThrowsError(try FooterContentCommandRegistry.prepareGroup(content: .init(heading: "Notes", items: [.contact("Line")]),
+            footerID: footer, selectedGridID: nil, createColumnsConfirmed: false, document: baseline, pageID: pageID))
+        let cancelled = Task { try await worker.prepareGroup(content: valid, footerID: footer, selectedGridID: nil,
+            createColumnsConfirmed: true, document: baseline, pageID: pageID) }
+        cancelled.cancel()
+        let outcome = await cancelled.result
+        XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertEqual(session.document, baseline)
+    }
+
+    // SF-0502-002/005 (prompt 09): presets are starting values for the typed
+    // operation; Contact keeps the starting text the showcase recipe edits.
+    func testFooterPresetsUseTypedGroupContentAndKeepTheirStartingContent() async throws {
+        let (session, _, _, footer) = try connectedPageSession(includeAbout: true)
+        let pageID = session.document.pages[0].id, worker = FooterContentWorker()
+        let first = try await worker.prepare(preset: .about, footerID: footer, selectedGridID: nil,
+            createColumnsConfirmed: true, document: session.document, pageID: pageID, payload: "")
+        try session.execute(first.command)
+        let expected: [(FooterGroupPreset, [String], [String])] = [
+            (.contact, ["Contact Us", "Contact detail", "Example website"], ["Contact Us", "Add your contact details"]),
+            (.address, ["Visit Us", "Address", "Contact detail"], ["Visit Us", "Add your street address", "Add your opening hours or phone"]),
+            (.empty, ["New section"], ["New section"])]
+        for (preset, names, texts) in expected {
+            let typed = FooterGroupContent.preset(preset, document: session.document, qrPayload: nil)
+            XCTAssertNil(typed.problem(in: session.document), preset.rawValue)
+            let prepared = try await worker.prepare(preset: preset, footerID: footer, selectedGridID: first.columnsID,
+                createColumnsConfirmed: false, document: session.document, pageID: pageID, payload: "")
+            XCTAssertNil(prepared.resource, preset.rawValue)
+            let prior = session.document.pages
+            try session.execute(prepared.command)
+            let page = try XCTUnwrap(session.document.pages.first { $0.id == pageID })
+            let children = footerTypedGroupChildren(page, group: prepared.groupID)
+            XCTAssertEqual(children.map(\.name), names, preset.rawValue)
+            XCTAssertEqual(children.compactMap { $0.insertionStringProperty("content.text") }, texts, preset.rawValue)
+            XCTAssertEqual(page.nodes.first { $0.id == prepared.groupID }?.name, typed.heading, preset.rawValue)
+            let inserted = session.document.pages
+            try session.undo(); XCTAssertEqual(session.document.pages, prior, preset.rawValue)
+            try session.redo(); XCTAssertEqual(session.document.pages, inserted, preset.rawValue)
+        }
+        let about = FooterGroupContent.preset(.about, document: session.document, qrPayload: nil)
+        XCTAssertEqual(about.heading, "About Us")
+        XCTAssertEqual(about.items.count, min(3, session.document.websitePages.filter { $0.role != .notFound }.count))
+        let scan = FooterGroupContent.preset(.qr, document: session.document, qrPayload: "https://example.com/scan")
+        XCTAssertEqual(scan.qrPayload, "https://example.com/scan")
+        XCTAssertEqual(scan.items.last, FooterGroupContent.Item.link(label: "Open example destination", target: .external("https://example.com/scan")))
+        XCTAssertNotNil(FooterGroupContent.preset(.qr, document: session.document, qrPayload: nil).problem(in: session.document))
+    }
+
+    // SF-0508-001/004, SF-1103-001 (prompt 09): model validation, native
+    // controls and the generated runtime check share one set of Flow bounds.
+    func testFlowBoundsAreSharedByModelControlsAndRuntime() {
+        func valid(_ change: (inout CanonicalFlowGradient) -> Void) -> Bool {
+            var flow = CanonicalFlowGradient.defaults
+            change(&flow)
+            return flow.isValid
+        }
+        func runtimeNumber(_ value: Double) -> String {
+            let text = value == value.rounded() ? String(Int(value)) : String(value)
+            return text.hasPrefix("0.") ? String(text.dropFirst()) : text
+        }
+        let bounds: [(WritableKeyPath<CanonicalFlowGradient, Double>, ClosedRange<Double>, String)] = [
+            (\.radius, CanonicalFlowGradient.radiusRange, "radius"),
+            (\.strength, CanonicalFlowGradient.strengthRange, "strength"),
+            (\.response, CanonicalFlowGradient.responseRange, "response"),
+            (\.returnSeconds, CanonicalFlowGradient.returnSecondsRange, "returnSeconds")]
+        XCTAssertTrue(CanonicalFlowGradient.defaults.isValid)
+        for (path, range, name) in bounds {
+            XCTAssertTrue(valid { $0[keyPath: path] = range.lowerBound }, name)
+            XCTAssertTrue(valid { $0[keyPath: path] = range.upperBound }, name)
+            XCTAssertFalse(valid { $0[keyPath: path] = range.lowerBound - 0.01 }, name)
+            XCTAssertFalse(valid { $0[keyPath: path] = range.upperBound + 0.01 }, name)
+            XCTAssertFalse(valid { $0[keyPath: path] = .nan }, name)
+            let check = "config.\(name)<\(runtimeNumber(range.lowerBound))||config.\(name)>\(runtimeNumber(range.upperBound))"
+            XCTAssertTrue(DecorativeEffectRuntime.javascript.contains(check), check)
+        }
+        XCTAssertEqual(CanonicalFlowGradient.strengthPercentRange.lowerBound, CanonicalFlowGradient.strengthRange.lowerBound * 100)
+        XCTAssertEqual(CanonicalFlowGradient.strengthPercentRange.upperBound, CanonicalFlowGradient.strengthRange.upperBound * 100)
+    }
+
+    // SF-0508-003/008, SF-1201-004, SF-1204-003 (prompt 09): the live Flow
+    // preview's resting gradient is the compiled static CSS, even when the
+    // authored stop list is not in position order.
+    func testFlowPreviewStaticGradientMatchesCompiledFallbackForUnsortedStops() throws {
+        let (session, _, bodies, _) = try connectedPageSession()
+        var document = session.document
+        let index = try XCTUnwrap(document.pages[0].nodes.firstIndex { $0.id == bodies[0] })
+        let red = CanonicalSolidColor(red: 1, green: 0, blue: 0, alpha: 1)
+        let blue = CanonicalSolidColor(red: 0, green: 0, blue: 1, alpha: 0.25)
+        let green = CanonicalSolidColor(red: 0, green: 0.5, blue: 0, alpha: 0.5)
+        let stops: [CanonicalGradientStop] = [.init(id: .init(), position: 0, color: red),
+            .init(id: .init(), position: 1, color: blue), .init(id: .init(), position: 0.4, color: green)]
+        let layer = CanonicalFillLayer.linearGradient(angleDegrees: 300, stops: stops)
+        document.pages[0].nodes[index].properties.removeAll { $0.key.rawValue.hasPrefix("style.fill.layers.") }
+        document.pages[0].nodes[index].properties += CanonicalFillLayerCodec.propertyValues(for: [layer]).map { .init(key: .init(rawValue: $0.key), value: $0.value) }
+        document.pages[0].nodes[index].properties += CanonicalFlowGradient.defaults.properties.map { .init(key: .init(rawValue: $0.key), value: $0.value) }
+        let config = try XCTUnwrap(DecorativeEffectOutput.configuration(document.pages[0].nodes[index]))
+        XCTAssertEqual(config.stops.map(\.position), [0, 1, 0.4], "Runtime data keeps the authored stop order")
+        XCTAssertEqual(config.staticBackgroundImage,
+            "linear-gradient(30.0deg, rgba(255.0, 0.0, 0.0, 1.0) 0.0%, rgba(0.0, 127.5, 0.0, 0.5) 40.0%, rgba(0.0, 0.0, 255.0, 0.25) 100.0%)")
+        let plan = try MultiPageStaticBuildPlanner.plan(document: document)
+        let css = try XCTUnwrap(plan.files.first { $0.path == "styles.css" }?.contents)
+        XCTAssertTrue(css.contains("background-image: " + config.staticBackgroundImage + ";"), css)
+        let html = try XCTUnwrap(plan.files.first { $0.path == "index.html" }?.contents)
+        XCTAssertTrue(html.contains("data-siteforge-flow="))
+    }
+
+    // SF-0502-002/005: the Add Footer Section sheet's draft gives exactly the
+    // preset when unchanged, custom address/contact lines, and an optional QR
+    // with its destination link, all through the one typed, undoable operation.
+    func testFooterGroupDraftBuildsPresetCustomAndOptionalQRContentForOneUndoableOperation() async throws {
+        let (session, _, _, footer) = try connectedPageSession(includeAbout: true)
+        let pageID = session.document.pages[0].id, worker = FooterContentWorker()
+        let document = session.document
+        let menu = "https://example.com/menu"
+        for preset in FooterGroupPreset.allCases {
+            let draft = FooterGroupDraft(preset: preset, qrPayload: menu)
+            XCTAssertEqual(draft.content(in: document),
+                           FooterGroupContent.preset(preset, document: document, qrPayload: preset == .qr ? menu : nil), preset.rawValue)
+            XCTAssertEqual(draft.usesQR, preset == .qr, preset.rawValue)
+        }
+        let qrPreset = FooterGroupDraft(preset: .qr, includesQR: true, qrPayload: menu)
+        XCTAssertEqual(qrPreset.content(in: document), FooterGroupContent.preset(.qr, document: document, qrPayload: menu),
+                       "The QR preset never gets a second code")
+
+        var custom = FooterGroupDraft()
+        custom.isCustom = true
+        custom.heading = "  Visit the Studio "
+        custom.addressLines = "100 Example Avenue\n\n  Example City  \r\n"
+        custom.contactLines = "hello@studio.example\n+1 555 0100"
+        let customContent = custom.content(in: document)
+        XCTAssertEqual(customContent, FooterGroupContent(heading: "Visit the Studio", items: [
+            .address("100 Example Avenue"), .address("Example City"),
+            .contact("hello@studio.example"), .contact("+1 555 0100")]))
+        XCTAssertFalse(custom.usesQR)
+        XCTAssertNil(customContent.problem(in: document))
+        var untitled = custom
+        untitled.heading = "   "
+        XCTAssertEqual(untitled.content(in: document).problem(in: document),
+                       "Enter a Footer section heading on one line, up to 4,096 bytes.")
+
+        let payload = "https://example.com/visit"
+        let withQR = FooterGroupDraft(preset: .address, includesQR: true, qrPayload: payload)
+        XCTAssertTrue(withQR.usesQR)
+        let qrContent = withQR.content(in: document)
+        XCTAssertEqual(Array(qrContent.items.suffix(2)),
+                       [.qrCode(payload: payload), .link(label: FooterGroupDraft.qrLinkLabel, target: .external(payload))])
+        XCTAssertEqual(qrContent.qrPayload, payload)
+        var badQR = withQR
+        badQR.qrPayload = "ftp://example.com"
+        // R4-F5 (lane PBC): the encoder's specific recovery text.
+        XCTAssertEqual(badQR.content(in: document).problem(in: document),
+                       "Enter a complete HTTP or HTTPS URL of at most 1,024 UTF-8 bytes without credentials.")
+
+        let baseline = session.document
+        let prepared = try await worker.prepareGroup(content: qrContent, footerID: footer, selectedGridID: nil,
+            createColumnsConfirmed: true, document: session.document, pageID: pageID)
+        XCTAssertEqual(session.document, baseline, "Preparing never changes the document")
+        try session.execute(prepared.command)
+        let inserted = session.document
+        let page = try XCTUnwrap(inserted.pages.first { $0.id == pageID })
+        let children = footerTypedGroupChildren(page, group: prepared.groupID)
+        XCTAssertEqual(children.map(\.name), ["Visit Us", "Address", "Contact detail", "QR Code", FooterGroupDraft.qrLinkLabel])
+        guard children.count == 5 else { return }
+        XCTAssertEqual(try CanonicalQRCode.resolve(children[3])?.payload, payload)
+        XCTAssertEqual(try CanonicalLinkTarget.resolve(children[4]), .external(payload))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, baseline.pages)
+        XCTAssertEqual(session.document.imageAssets, baseline.imageAssets)
+        try session.redo()
+        XCTAssertEqual(session.document.pages, inserted.pages)
+        XCTAssertEqual(session.document.imageAssets, inserted.imageAssets)
+
+        let second = try await worker.prepareGroup(content: customContent, footerID: footer, selectedGridID: prepared.columnsID,
+            createColumnsConfirmed: false, document: session.document, pageID: pageID)
+        try session.execute(second.command)
+        let secondPage = try XCTUnwrap(session.document.pages.first { $0.id == pageID })
+        XCTAssertEqual(footerTypedGroupChildren(secondPage, group: second.groupID).map(\.name),
+                       ["Visit the Studio", "Address", "Address", "Contact detail", "Contact detail"])
+        XCTAssertEqual(footerTypedGroupChildren(secondPage, group: second.groupID).map(\.kind), [.text, .text, .text, .text, .text],
+                       "OD-159: contact and address lines stay plain Text")
+        try session.undo()
+        XCTAssertEqual(session.document.pages, inserted.pages)
+    }
+
+    // SF-0906-004/005 (LANE-Q04 follow-up): damaged component library records
+    // are announced once when the project opens, stay visible in the
+    // Components area, and clear after Remove All Library Records.
+    func testDamagedComponentLibraryRecordsAreAnnouncedWhenAProjectOpensUntilRemoved() async throws {
+        let fixture = try ApplicationOwnedTestFixture.create("component-library-damage-notice")
+        defer { try? fixture.cleanup() }
+        let url = fixture.url.appendingPathComponent("DamagedLibraryNotice.siteforge")
+        let damaged = ProjectPackage(document: ProjectCreation.blank(), optionalMembers: [
+            ProjectPackageMember(path: ComponentLibraryIndex.memberPath, role: .optional, data: Data("{}".utf8))])
+        _ = try await ProjectPackageStore().write(damaged, to: url)
+        let session = DocumentSession()
+        let lifecycle = DocumentLifecycleController(session: session,
+            recoveryDirectory: fixture.url.appendingPathComponent("recovery"), autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        var announcements: [String] = []
+        let state = WorkspaceShellState(documentSession: session, lifecycle: lifecycle,
+            announcementPoster: AccessibilityAnnouncementPoster { announcements.append($0) })
+        XCTAssertNil(state.componentLibraryDamageMessage, "A new project has no library records")
+
+        let opened = await lifecycle.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        let expected = ComponentLibraries.unverifiableRecordsMessage(.corrupt)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while state.componentLibraryDamageMessage == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(state.componentLibraryDamageMessage, expected)
+        XCTAssertEqual(announcements.filter { $0 == expected }.count, 1, "Announced once when the project opens")
+        XCTAssertEqual(state.refreshComponentLibraryDamage(announce: true), expected)
+        XCTAssertEqual(announcements.filter { $0 == expected }.count, 1, "Unchanged damage is not announced again")
+
+        try lifecycle.removeAllComponentLibraryRecords()
+        state.isComponentLibrariesPresented = true
+        state.isComponentLibrariesPresented = false
+        XCTAssertNil(state.componentLibraryDamageMessage, "Closing the sheet after Remove All Library Records clears the notice")
+    }
+
+    private func footerTypedGroupChildren(_ page: DocumentPage, group: NodeID) -> [DocumentNode] {
+        guard let node = page.nodes.first(where: { $0.id == group }) else { return [] }
+        return node.childIDs.compactMap { id in page.nodes.first { $0.id == id } }
+    }
+
+    /// Owner 2026-12-01 12:52 (lane PBC): NEW Header/Footer inserts use 24-point
+    /// inner spacing. By default these connected-page fixtures keep modelling
+    /// documents saved before that default (stored spacing 48, height floor 120),
+    /// so every layout expectation written against them is unchanged. Pass
+    /// `chromeSpacing: nil` for the new insert default.
+    private func connectedPageSession(includeAbout: Bool = false,
+                                      chromeSpacing: Double? = 48) throws -> (DocumentSession, NodeID, [NodeID], NodeID) {
         var fixture = makeFixture()
         if includeAbout {
             var document = fixture.document
@@ -2908,9 +3248,29 @@ final class InsertionModelTests: XCTestCase {
                 index: session.document.pages[0].nodes[0].childIDs.count,
                 geometry: .init(origin: .init(x: 300, y: 400), size: template?.size ?? .init(width: 960, height: 320)), provenance: .menu)
             let prepared = try InsertionCommandRegistry().prepare(operation, in: session.document, context: current.context, template: template)
-            try session.execute(prepared.documentCommand)
+            var documentCommand = prepared.documentCommand
+            if let chromeSpacing, template == .header || template == .footer {
+                documentCommand = connectedChromeSpacing(documentCommand, nodeID: id, padding: chromeSpacing)
+            }
+            try session.execute(documentCommand)
         }
         return (session, header, bodies, footer)
+    }
+
+    private func connectedChromeSpacing(_ command: DocumentCommand, nodeID: NodeID, padding: Double) -> DocumentCommand {
+        switch command {
+        case .insertNode(let insertion) where insertion.node.id == nodeID:
+            var node = insertion.node
+            if let index = node.properties.firstIndex(where: { $0.key.rawValue == "layout.padding" }) {
+                node.properties[index].value = .number(padding)
+            }
+            return .insertNode(.init(pageID: insertion.pageID, node: node, index: insertion.index,
+                                     storageIndex: insertion.storageIndex))
+        case .batch(let commands):
+            return .batch(commands.map { connectedChromeSpacing($0, nodeID: nodeID, padding: padding) })
+        default:
+            return command
+        }
     }
 
     // SF-0806-006, SF-1203-003/006, SF-1211-004: retain a small actual
@@ -3067,13 +3427,39 @@ final class InsertionModelTests: XCTestCase {
         for (original, copied) in zip(before.pages[0].nodes, copy.nodes) {
             XCTAssertEqual(copied.name, original.name)
             XCTAssertEqual(copied.childIDs, original.childIDs.map { copiedIDs[$0]! })
-            XCTAssertEqual(copied.properties.map(\.key), original.properties.map(\.key))
+            let sourceFills = CanonicalFillLayerCodec.layers(for: original) ?? []
+            let copiedFills = CanonicalFillLayerCodec.layers(for: copied) ?? []
+            XCTAssertEqual(copiedFills.count, sourceFills.count)
+            var fillIdentities: [String: String] = [:]
+            for (source, destination) in zip(sourceFills, copiedFills) {
+                XCTAssertNotEqual(destination.id, source.id)
+                fillIdentities[source.id.description] = destination.id.description
+                XCTAssertEqual(destination.stops.count, source.stops.count)
+                for (sourceStop, destinationStop) in zip(source.stops, destination.stops) {
+                    XCTAssertNotEqual(destinationStop.id, sourceStop.id)
+                    fillIdentities[sourceStop.id.description] = destinationStop.id.description
+                }
+            }
+            func reidentify(_ value: String) -> String {
+                fillIdentities.reduce(value) { result, identity in
+                    result.replacingOccurrences(of: identity.key, with: identity.value)
+                }
+            }
+            XCTAssertEqual(copied.properties.count, original.properties.count)
             for (old, new) in zip(original.properties, copied.properties) {
+                let isFill = old.key.rawValue.hasPrefix(CanonicalFillLayerCodec.namespaceRoot + ".")
+                XCTAssertEqual(new.key.rawValue, isFill ? reidentify(old.key.rawValue) : old.key.rawValue)
                 XCTAssertNotEqual(new.id, old.id)
                 XCTAssertEqual(new.origin, old.origin)
                 if !CanonicalPageChrome.referenceKeys.contains(old.key.rawValue),
                    ![CanonicalLinkTarget.namespace + "pageID", CanonicalLinkTarget.namespace + "nodeID"].contains(old.key.rawValue) {
-                    XCTAssertEqual(new.value, old.value, "Copy must preserve authored geometry, responsive modes, styles and content")
+                    let expected: PropertyValue
+                    if isFill, case .string(let text) = old.value {
+                        expected = .string(reidentify(text))
+                    } else {
+                        expected = old.value
+                    }
+                    XCTAssertEqual(new.value, expected, "Copy must preserve authored geometry, responsive modes, styles and content")
                 }
             }
         }
@@ -3264,6 +3650,257 @@ final class InsertionModelTests: XCTestCase {
         let forged = String(decoding: try DocumentSerializer.encode(session.document), as: UTF8.self)
             .replacingOccurrences(of: "\"schemaVersion\":\(DocumentSerializer.currentSchemaVersion)", with: "\"schemaVersion\":15")
         XCTAssertThrowsError(try DocumentSerializer.decode(Data(forged.utf8)))
+    }
+
+    // Lanes U3/PBC (SF-0404, SF-0606-004): a Header/Footer with navigation
+    // shrinks down to its floor (inner spacing top and bottom plus a 24-point
+    // navigation row); below it the edit names the rule and changes nothing.
+    // The default fixture models a document saved with 48-point spacing.
+    func testHeaderFooterHeightFloorIsNamedAndFooterShrinksWithExactHistory() throws {
+        let (session, header, _, footer) = try connectedPageSession()
+        let page = session.document.pages[0]
+        let headerNode = try XCTUnwrap(page.nodes.first { $0.id == header })
+        let footerNode = try XCTUnwrap(page.nodes.first { $0.id == footer })
+        XCTAssertEqual(CanonicalPageFlow.navigationRowMinimumHeight, 24)
+        XCTAssertEqual(CanonicalPageFlow.minimumNavigationOwnerHeight(headerNode, breakpoint: .desktop), 120)
+        XCTAssertEqual(CanonicalPageFlow.minimumHeight(for: headerNode, in: page, editing: .desktop), 120)
+        XCTAssertEqual(CanonicalPageFlow.minimumHeight(for: footerNode, in: page, editing: .mobile), 120)
+        XCTAssertNil(CanonicalPageFlow.navigationOwnerHeightShortfall(headerNode, in: page))
+        let original = session.document
+        XCTAssertThrowsError(try pageStructureCommand(.height(header, 100, .desktop), document: original, selected: header)) { error in
+            XCTAssertEqual(error as? DesignInspectorError,
+                .unavailable(CanonicalPageFlow.minimumHeightExplanation(headerNode, minimum: 120) + " Nothing changed."))
+        }
+        XCTAssertThrowsError(try pageStructureCommand(.height(footer, 119, .desktop), document: original, selected: footer))
+        // Owner 12:52: more Inner spacing than the height allows gets the same
+        // named preflight instead of an invalid-document failure.
+        XCTAssertThrowsError(try pageStructureCommand(.padding(header, 60, .desktop), document: original, selected: header)) { error in
+            XCTAssertEqual(error as? DesignInspectorError,
+                .unavailable(CanonicalPageFlow.innerSpacingExplanation(headerNode,
+                    shortfall: (breakpoint: .desktop, height: 120, minimum: 144)) + " Nothing changed."))
+        }
+        XCTAssertEqual(session.document, original)
+        try session.execute(pageStructureCommand(.height(footer, 150, .desktop), document: session.document, selected: footer))
+        let shrunk = session.document.pages
+        XCTAssertEqual(shrunk[0].resolvedStructuralGeometry(viewportWidth: 1440)[footer]?.size.height, 150)
+        try session.undo(); XCTAssertEqual(session.document.pages, original.pages)
+        try session.redo(); XCTAssertEqual(session.document.pages, shrunk)
+        // Less inner spacing lowers the floor, so the Header can then shrink.
+        try session.execute(pageStructureCommand(.padding(header, 24, .desktop), document: session.document, selected: header))
+        let spaced = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == header })
+        XCTAssertEqual(CanonicalPageFlow.minimumHeight(for: spaced, in: session.document.pages[0], editing: .desktop), 72)
+        try session.execute(pageStructureCommand(.height(header, 72, .desktop), document: session.document, selected: header))
+        XCTAssertEqual(session.document.pages[0].resolvedStructuralGeometry(viewportWidth: 1440)[header]?.size.height, 72)
+    }
+
+    // Lanes U3/PBC/PBM: the height drag and the Inspector Height field stop at
+    // the floor and explain it; a clamped drag is one exact-undo transaction.
+    func testConnectedHeightDragStopsAtHeaderFooterFloorAndExplainsIt() async throws {
+        let (session, header, _, footer) = try connectedPageSession()
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 900, height: 600), pixelRatio: 2)
+        await awaitOutputRepairScene(state)
+        state.selectedTool = .select
+        func beginHeightDrag(_ id: NodeID) throws {
+            let frame = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == id }?.frame)
+            XCTAssertTrue(state.beginPointerTransform(at: .init(x: frame.minX + frame.size.width / 2, y: frame.maxY)))
+        }
+        let original = session.document
+        let history = session.historySnapshot()
+        let headerNode = try XCTUnwrap(original.pages[0].nodes.first { $0.id == header })
+        let explanation = CanonicalPageFlow.minimumHeightExplanation(headerNode, minimum: 120)
+        state.selectLayer(header)
+        await awaitOutputRepairScene(state)
+        XCTAssertFalse(state.commitPageStructureHeight(header, value: 100, scope: state.layoutInspectorDraftScope,
+            identity: try XCTUnwrap(state.componentTextDraftIdentity)))
+        XCTAssertEqual(state.componentAnnouncement, explanation + " Nothing changed.")
+        XCTAssertEqual(session.document, original)
+        // A Header already on its floor: dragging up previews no shorter
+        // height, changes nothing and says why.
+        try beginHeightDrag(header)
+        state.updatePointerTransform(delta: .init(dx: 0, dy: -40), constrainAxis: false)
+        XCTAssertEqual(state.pageFlowMarker?.size.height, 120)
+        state.commitPointerTransform()
+        XCTAssertEqual(session.document, original)
+        XCTAssertEqual(session.historySnapshot(), history)
+        XCTAssertEqual(state.componentAnnouncement, explanation)
+        // The Footer shrinks to the same floor in one transaction.
+        state.selectLayer(footer)
+        await awaitOutputRepairScene(state)
+        try beginHeightDrag(footer)
+        state.updatePointerTransform(delta: .init(dx: 0, dy: -150), constrainAxis: false)
+        XCTAssertEqual(state.pageFlowMarker?.size.height, 120)
+        state.commitPointerTransform()
+        let footerNode = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == footer })
+        XCTAssertEqual(footerNode.insertionProperty("layout.height")?.value, .number(120))
+        XCTAssertEqual(state.componentAnnouncement, CanonicalPageFlow.minimumHeightExplanation(footerNode, minimum: 120))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, original.pages)
+    }
+
+    // Owner 2026-12-01 12:52 (lanes U3/PBC): a NEW Header gets 24-point inner
+    // spacing, so its floor is 72; the drag shrinks it, stops at 72 and says
+    // why, and the Inspector refuses a lower value without changing anything.
+    func testNewHeaderInsertShrinksToItsSeventyTwoPointFloorByDragAndInspector() async throws {
+        let (session, header, _, footer) = try connectedPageSession(chromeSpacing: nil)
+        let page = session.document.pages[0]
+        for id in [header, footer] {
+            let node = try XCTUnwrap(page.nodes.first { $0.id == id })
+            XCTAssertEqual(node.insertionNumberProperty("layout.padding"), AuthoringElementTemplate.pageChromeInnerSpacing)
+            for breakpoint in ResponsiveBreakpoint.allCases {
+                XCTAssertEqual(CanonicalPageFlow.minimumHeight(for: node, in: page, editing: breakpoint), 72, breakpoint.title)
+            }
+        }
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 900, height: 600), pixelRatio: 2)
+        await awaitOutputRepairScene(state)
+        state.selectedTool = .select
+        state.selectLayer(header)
+        await awaitOutputRepairScene(state)
+        let original = session.document
+        let frame = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == header }?.frame)
+        XCTAssertEqual(frame.size.height, 120)
+        XCTAssertTrue(state.beginPointerTransform(at: .init(x: frame.minX + frame.size.width / 2, y: frame.maxY)))
+        state.updatePointerTransform(delta: .init(dx: 0, dy: -30), constrainAxis: false)
+        XCTAssertEqual(state.pageFlowMarker?.size.height, 90)
+        state.commitPointerTransform()
+        let shrunk = session.document.pages
+        XCTAssertEqual(shrunk[0].nodes.first { $0.id == header }?.insertionProperty("layout.height")?.value, .number(90))
+        try session.undo(); XCTAssertEqual(session.document.pages, original.pages)
+        try session.redo(); XCTAssertEqual(session.document.pages, shrunk)
+        await awaitOutputRepairScene(state)
+        let shorter = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == header }?.frame)
+        XCTAssertTrue(state.beginPointerTransform(at: .init(x: shorter.minX + shorter.size.width / 2, y: shorter.maxY)))
+        state.updatePointerTransform(delta: .init(dx: 0, dy: -60), constrainAxis: false)
+        XCTAssertEqual(state.pageFlowMarker?.size.height, 72)
+        state.commitPointerTransform()
+        let floored = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == header })
+        XCTAssertEqual(floored.insertionProperty("layout.height")?.value, .number(72))
+        let explanation = CanonicalPageFlow.minimumHeightExplanation(floored, minimum: 72)
+        XCTAssertEqual(state.componentAnnouncement, explanation)
+        await awaitOutputRepairScene(state)
+        let beforeRefusal = session.document
+        XCTAssertFalse(state.commitPageStructureHeight(header, value: 71, scope: state.layoutInspectorDraftScope,
+            identity: try XCTUnwrap(state.componentTextDraftIdentity)))
+        XCTAssertEqual(state.componentAnnouncement, explanation + " Nothing changed.")
+        XCTAssertEqual(session.document, beforeRefusal)
+    }
+
+    // Lanes U3/PBM: on a Section shorter than the handle hit radius, the
+    // bottom handle still resizes; it no longer starts a reorder.
+    func testShortConnectedSectionBottomHandleResizesInsteadOfReordering() async throws {
+        let (session, _, bodies, _) = try connectedPageSession()
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 900, height: 600), pixelRatio: 2)
+        await awaitOutputRepairScene(state)
+        try session.execute(pageStructureCommand(.height(bodies[0], 1, .desktop), document: session.document, selected: bodies[0]))
+        await awaitOutputRepairScene(state)
+        state.selectedTool = .select
+        state.selectLayer(bodies[0])
+        await awaitOutputRepairScene(state)
+        let frame = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == bodies[0] }?.frame)
+        XCTAssertLessThanOrEqual(frame.size.height, TransformPolicy.handleHitRadius / state.viewportState.zoom.value)
+        XCTAssertTrue(state.beginPointerTransform(at: .init(x: frame.minX + frame.size.width / 2, y: frame.maxY)))
+        state.updatePointerTransform(delta: .init(dx: 0, dy: 20), constrainAxis: false)
+        XCTAssertEqual(state.insertionPreviewOverlay?.kind, "flow-height-preview")
+        state.commitPointerTransform()
+        XCTAssertEqual(session.document.pages[0].nodes.first { $0.id == bodies[0] }?.insertionProperty("layout.height")?.value, .number(21))
+    }
+
+    // Lane PBM / U4 (SF-0402-002, SF-0403-002): a selected body Section starts its
+    // page-flow drag only from its own frame. A press anywhere else goes on to
+    // selection, so the Header/Footer's empty area or another Section selects it.
+    func testSelectedBodySectionPressOutsideItsFrameLeavesSelectionToTheClick() async throws {
+        let (session, header, bodies, footer) = try connectedPageSession()
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 900, height: 600), pixelRatio: 2)
+        await awaitOutputRepairScene(state)
+        state.selectedTool = .select
+        func emptyPoint(_ id: NodeID) throws -> WorldPoint {
+            let frame = try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == id }?.frame)
+            return .init(x: frame.minX + frame.size.width / 4, y: frame.minY + 2)
+        }
+        let original = session.document
+        let history = session.historySnapshot()
+        for target in [header, footer, bodies[1]] {
+            state.selectLayer(bodies[0])
+            XCTAssertEqual(state.selectionState.orderedIDs, [bodies[0]])
+            let point = try emptyPoint(target)
+            XCTAssertFalse(state.beginPointerTransform(at: point))
+            XCTAssertNil(state.pageFlowMarker)
+            state.selectCanvasPoint(point, modifier: .replace)
+            XCTAssertEqual(state.selectionState.orderedIDs, [target])
+        }
+        // Pressing inside the selected Section still starts its page-flow drag.
+        state.selectLayer(bodies[0])
+        XCTAssertTrue(state.beginPointerTransform(at: try emptyPoint(bodies[0])))
+        state.cancelTransform()
+        XCTAssertEqual(session.document, original)
+        XCTAssertEqual(session.historySnapshot(), history)
+    }
+
+    // Lane PBM / U4 (SF-0402-002/003, owner 2026-12-01 11:58): after drilling into
+    // the Header's row (Layers or text editing), a click on the Header's empty area
+    // selects the Header and the Footer's selects the Footer. A click on the empty
+    // part of the automatic Navigation stack passes through that structural row to
+    // the Header. A row child still selects normally, and a Shift-click or a drag
+    // marquee keeps the drilled-in scope.
+    func testDrilledInHeaderRowClickOnEnclosingEmptyAreaSelectsEnclosingObject() async throws {
+        let (session, header, _, footer) = try connectedPageSession()
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 900, height: 600), pixelRatio: 2)
+        await awaitOutputRepairScene(state)
+        state.selectedTool = .select
+        let nodes = try narrowChromeNodes(session.document.pages[0], header)
+        func frame(_ id: NodeID) throws -> WorldRect {
+            try XCTUnwrap(state.canvasRenderPlan?.authoredObjects.first { $0.id == id }?.frame)
+        }
+        let original = session.document
+        let history = session.historySnapshot()
+        let headerFrame = try frame(header), title = try frame(nodes.title.id), footerFrame = try frame(footer)
+        let headerPadding = WorldPoint(x: headerFrame.minX + headerFrame.size.width / 4, y: headerFrame.minY + 2)
+
+        state.selectLayer(nodes.title.id)
+        XCTAssertEqual(state.selectionState.activeContainerID, nodes.content.id)
+        state.selectCanvasPoint(.init(x: title.minX + 2, y: title.minY + 2), modifier: .replace)
+        XCTAssertEqual(state.selectionState.orderedIDs, [nodes.title.id])
+
+        state.selectCanvasPoint(headerPadding, modifier: .add)
+        XCTAssertEqual(state.selectionState.orderedIDs, [nodes.title.id])
+        XCTAssertEqual(state.selectionState.activeContainerID, nodes.content.id)
+
+        XCTAssertTrue(state.beginCanvasSelectionGesture(headerPadding, modifier: .replace))
+        state.updateCanvasSelectionMarquee(to: .init(x: headerFrame.maxX - 2, y: headerFrame.maxY - 2))
+        state.commitCanvasSelectionMarquee()
+        XCTAssertEqual(state.selectionState.activeContainerID, nodes.content.id)
+        XCTAssertFalse(state.selectionState.orderedIDs.contains(header))
+
+        state.selectCanvasPoint(headerPadding, modifier: .replace)
+        XCTAssertEqual(state.selectionState.orderedIDs, [header])
+        XCTAssertNil(state.selectionState.activeContainerID)
+
+        state.selectLayer(nodes.title.id)
+        let linkFrames = session.document.pages[0].nodes.filter { $0.parent == .node(nodes.navigation.id) }
+            .compactMap { link in state.canvasRenderPlan?.authoredObjects.first { $0.id == link.id }?.frame }
+        let navigationFrame = try frame(nodes.navigation.id)
+        let navigationGap = try XCTUnwrap([
+            WorldPoint(x: navigationFrame.minX + 1, y: navigationFrame.minY + 1),
+            WorldPoint(x: navigationFrame.maxX - 1, y: navigationFrame.maxY - 1),
+            WorldPoint(x: navigationFrame.maxX - 1, y: navigationFrame.minY + 1),
+            WorldPoint(x: navigationFrame.minX + 1, y: navigationFrame.maxY - 1),
+        ].first { point in
+            !linkFrames.contains { $0.minX <= point.x && point.x <= $0.maxX && $0.minY <= point.y && point.y <= $0.maxY }
+        }, "Fixture: the Navigation stack has an empty corner")
+        state.selectCanvasPoint(navigationGap, modifier: .replace)
+        XCTAssertEqual(state.selectionState.orderedIDs, [header])
+        XCTAssertNil(state.selectionState.activeContainerID)
+
+        state.selectLayer(nodes.title.id)
+        state.selectCanvasPoint(.init(x: footerFrame.minX + footerFrame.size.width / 4, y: footerFrame.minY + 2), modifier: .replace)
+        XCTAssertEqual(state.selectionState.orderedIDs, [footer])
+        XCTAssertNil(state.selectionState.activeContainerID)
+        XCTAssertEqual(session.document, original)
+        XCTAssertEqual(session.historySnapshot(), history)
     }
 
     func testConnectedHeightGestureAndDraftKeepResponsiveScopeAndExactHistory() async throws {
@@ -3481,6 +4118,13 @@ final class InsertionModelTests: XCTestCase {
             property: .init(id: old?.id ?? PropertyID(), key: .init(rawValue: key), value: value, origin: .authored))))
     }
 
+    /// OD-167 (schema 29): the former Design content padding is the one
+    /// Inner spacing value (`layout.padding`) plus the content-box marker.
+    private func setConnectedFixtureContentBox(_ padding: Double, nodeID: NodeID, session: DocumentSession) throws {
+        try setConnectedFixtureProperty(CanonicalInnerSpacing.paddingKey, value: .number(padding), nodeID: nodeID, session: session)
+        try setConnectedFixtureProperty(CanonicalInnerSpacing.contentBoxKey, value: .boolean(true), nodeID: nodeID, session: session)
+    }
+
     private func removeConnectedFixtureSubtree(_ root: NodeID, pageID: PageID, document: CanonicalDocument) throws -> [DocumentCommand] {
         let page = try XCTUnwrap(document.pages.first { $0.id == pageID })
         let byID = Dictionary(uniqueKeysWithValues: page.nodes.map { ($0.id, $0) })
@@ -3585,7 +4229,7 @@ final class InsertionModelTests: XCTestCase {
     func testConnectedRootPaddingHeightRemovalAndReorderHaveExactHistory() throws {
         let (session, header, bodies, footer) = try connectedPageSession()
         let root = session.document.pages[0].rootNodeIDs[0]
-        try setConnectedFixtureProperty(DesignBoxStyleCommandRegistry.namespace + "padding.uniform", value: .number(24), nodeID: root, session: session)
+        try setConnectedFixtureContentBox(24, nodeID: root, session: session)
         let before = session.document.pages
         for breakpoint in ResponsiveBreakpoint.allCases {
             let width = CanonicalPageFlow.pageWidth(breakpoint, nil)
@@ -4034,6 +4678,61 @@ final class InsertionModelTests: XCTestCase {
             XCTAssertNil(session.document.pages[0].nodes.first { $0.id == id })
             try session.redo()
             XCTAssertEqual(session.document.pages[0].nodes.first { $0.id == id }?.id, id)
+        }
+    }
+
+    // SF-0405-001/003, SF-0508-001/003; owner 2026-12-01 11:58 and 12:52 (lanes
+    // U5/PBC): a NEW Header/Footer starts as a visible neutral band through one
+    // deterministic v1 solid layer, with 24-point inner spacing (floor 72).
+    // Navigation and plain Sections keep `surface`/`.legacySurface` and 48.
+    func testHeaderAndFooterTemplatesInsertVisibleNeutralBandWithoutChangingLegacySurfaces() throws {
+        func luminance(_ color: CanonicalSolidColor) -> Double {
+            func channel(_ value: Double) -> Double { value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4) }
+            return 0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+        }
+        // Default text and navigation links are black (links use color:inherit).
+        XCTAssertGreaterThanOrEqual((luminance(AuthoringElementTemplate.pageChromeFill) + 0.05) / 0.05, 4.5)
+        XCTAssertEqual(AuthoringElementTemplate.pageChromeInnerSpacing, 24)
+        XCTAssertEqual(AuthoringElementTemplate.pageChromeFill,
+                       CanonicalSolidColor(red: 226.0 / 255, green: 231.0 / 255, blue: 239.0 / 255, alpha: 1),
+                       "New Header/Footer fill is #E2E7EF (owner 2026-12-01 11:58 AM)")
+        for template in [AuthoringElementTemplate.header, .footer] {
+            let fixture = makeFixture()
+            let id = NodeID()
+            let operation = command(.section, fixture: fixture, nodeID: id,
+                geometry: .init(origin: .init(x: 0, y: 0), size: template.size), provenance: .menu)
+            let prepared = try InsertionCommandRegistry().prepare(operation,
+                in: fixture.document, context: fixture.context, template: template)
+            XCTAssertNil(prepared.node.insertionProperty("style.fill"), "No second (legacy) fill authority")
+            XCTAssertEqual(DesignInspectorCommandRegistry.resolvedLayers(for: prepared.node).compactMap(\.solidColor),
+                [AuthoringElementTemplate.pageChromeFill])
+            XCTAssertEqual(prepared.node.insertionProperty(CanonicalFillLayerCodec.orderKey)?.origin, .defaulted)
+            XCTAssertEqual(prepared.node.insertionNumberProperty("layout.padding"), 24)
+            let again = try InsertionCommandRegistry().prepare(operation,
+                in: fixture.document, context: fixture.context, template: template)
+            XCTAssertEqual(DesignInspectorCommandRegistry.resolvedLayers(for: again.node),
+                DesignInspectorCommandRegistry.resolvedLayers(for: prepared.node), "Layer identity derives from the NodeID")
+            let session = DocumentSession(document: fixture.document)
+            try session.execute(prepared.documentCommand)
+            XCTAssertNoThrow(try session.document.validate())
+            let inserted = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == id })
+            XCTAssertEqual(CanonicalPageFlow.minimumHeight(for: inserted, in: session.document.pages[0], editing: .desktop), 72)
+            // Static output resolves fills through this same resolver.
+            XCTAssertEqual(LocalColorTokenResolver.resolvedLayers(for: inserted, in: session.document).compactMap(\.solidColor),
+                [AuthoringElementTemplate.pageChromeFill])
+            try session.undo()
+            XCTAssertNil(session.document.pages[0].nodes.first { $0.id == id })
+            try session.redo()
+            XCTAssertEqual(session.document.pages[0].nodes.first { $0.id == id }, inserted)
+        }
+        for template in [AuthoringElementTemplate?.none, .navigation] {
+            let fixture = makeFixture()
+            let prepared = try InsertionCommandRegistry().prepare(command(.section, fixture: fixture, nodeID: NodeID(),
+                geometry: .init(origin: .init(x: 20, y: 30), size: .init(width: 960, height: 80))),
+                in: fixture.document, context: fixture.context, template: template)
+            XCTAssertEqual(prepared.node.insertionStringProperty("style.fill"), "surface")
+            XCTAssertEqual(DesignInspectorCommandRegistry.resolvedLayers(for: prepared.node).last?.solidColor, .legacySurface)
+            XCTAssertEqual(prepared.node.insertionNumberProperty("layout.padding"), 48)
         }
     }
 

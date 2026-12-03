@@ -328,7 +328,7 @@ final class SiteForgeLaunchTests: XCTestCase {
     // dismissal, not an appearance error or an empty history transaction.
     func testSiteSettingsUnchangedApplyClosesWithoutHistoryJourney() throws {
         let application = launchWorkspace()
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         XCTAssertTrue(application.buttons["siteSettings.apply"].waitForExistence(timeout: 5))
         application.buttons["siteSettings.apply"].click()
         XCTAssertTrue(application.buttons["siteSettings.apply"].waitForNonExistence(timeout: 5))
@@ -337,7 +337,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         application.menuBars.menuBarItems["Edit"].click()
         XCTAssertFalse(application.menuItems["Undo"].isEnabled)
         application.typeKey(.escape, modifierFlags: [])
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         selectWebsiteSettingsDestination("Website", in: application)
         XCTAssertEqual(application.textFields["siteSettings.siteName"].value as? String, "")
         attachWindowScreenshot(application, named: "Workflow unchanged Site Settings remains truthful")
@@ -352,7 +352,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let application = launchWorkspace()
         assertNormalWindowPolicy(in: application)
         for (prefix, tabs) in [("navigator.tab.", ["pages", "layers", "elements", "assets", "components"]),
-                               ("inspector.tab.", ["design", "layout", "content", "interactions", "accessibility"])] {
+                               ("inspector.tab.", ["properties", "interactions", "accessibility"])] {
             var previous: CGRect?
             for tab in tabs {
                 let button = application.buttons[prefix + tab]
@@ -369,7 +369,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         }
         componentMenu("Insert", "Insert Frame at Center", in: application)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
-        application.buttons["inspector.tab.layout"].click()
+        application.buttons["inspector.tab.properties"].click()
         let x = application.textFields["inspector.layout.x"]
         XCTAssertTrue(x.waitForExistence(timeout: 3))
         XCTAssertTrue(revealStructuralLayoutControl(x, in: application).isHittable)
@@ -394,10 +394,11 @@ final class SiteForgeLaunchTests: XCTestCase {
         measure("numeric Return")
         componentMenu("Edit", "Undo", in: application); measure("Undo")
         componentMenu("Edit", "Redo", in: application); measure("Redo")
-        application.buttons["inspector.tab.design"].click()
-        application.buttons["inspector.tab.layout"].click()
+        // Phase C1: a pane round trip (Design and Layout are one Properties pane).
+        application.buttons["inspector.tab.interactions"].click()
+        application.buttons["inspector.tab.properties"].click()
         XCTAssertTrue(revealStructuralLayoutControl(application.textFields["inspector.layout.x"], in: application).isHittable)
-        measure("Design to Layout")
+        measure("Interactions to Properties")
         for preset in ["Tablet", "Mobile", "Desktop"] {
             application.popUpButtons["canvas.viewport.preset"].click()
             application.menuItems[preset].click()
@@ -1011,7 +1012,7 @@ final class SiteForgeLaunchTests: XCTestCase {
     func testSiteSettingsMetadataApplyCancelAndUndoJourney() throws {
         let application = launchWorkspace()
         assertNormalWindowPolicy(in: application)
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         selectWebsiteSettingsDestination("Website", in: application)
         let name = application.textFields["siteSettings.siteName"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
@@ -1023,23 +1024,23 @@ final class SiteForgeLaunchTests: XCTestCase {
         attachWindowScreenshot(application, named: "SF-SITE SETTINGS project metadata draft")
         application.buttons["siteSettings.apply"].click()
         XCTAssertTrue(application.buttons["siteSettings.apply"].waitForNonExistence(timeout: 5))
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         XCTAssertEqual(application.textFields["siteSettings.pageTitle"].value as? String, "Aurora — Coastal Journal")
         selectWebsiteSettingsDestination("Website", in: application)
         XCTAssertEqual(application.textFields["siteSettings.siteName"].value as? String, "Aurora")
         replaceText(in: revealSiteSettingsControl("siteSettings.siteName", in: application), with: "Cancelled draft", application: application)
         application.typeKey(.escape, modifierFlags: [])
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         selectWebsiteSettingsDestination("Website", in: application)
         XCTAssertEqual(application.textFields["siteSettings.siteName"].value as? String, "Aurora")
         application.typeKey(.escape, modifierFlags: [])
         componentMenu("Edit", "Undo", in: application)
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         selectWebsiteSettingsDestination("Website", in: application)
         XCTAssertEqual(application.textFields["siteSettings.siteName"].value as? String, "")
         application.typeKey(.escape, modifierFlags: [])
         componentMenu("Edit", "Redo", in: application)
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         selectWebsiteSettingsDestination("Website", in: application)
         XCTAssertEqual(application.textFields["siteSettings.siteName"].value as? String, "Aurora")
         attachWindowScreenshot(application, named: "SF-SITE SETTINGS restored canonical metadata")
@@ -1565,7 +1566,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let viewport = application.descendants(matching: .any)["canvas.viewport.surface"]
         for (prefix, region, destinations) in [
             ("navigator.tab.", "shell.navigator", ["pages", "layers", "elements", "assets", "components"]),
-            ("inspector.tab.", "shell.inspector", ["design", "layout", "content", "interactions", "accessibility"])
+            ("inspector.tab.", "shell.inspector", ["properties", "interactions", "accessibility"])
         ] {
             for destination in destinations {
                 let control = application.buttons[prefix + destination]
@@ -2203,7 +2204,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         // A selection click may preserve the user-selected Inspector tab. The
         // geometry assertion belongs to the actual Layout destination, rather
         // than relying on an incidental previous tab selection.
-        let layoutTab = application.buttons["inspector.tab.layout"]
+        let layoutTab = application.buttons["inspector.tab.properties"]
         XCTAssertTrue(waitForHittable(layoutTab, in: application))
         layoutTab.click()
         let preFocusGeometry = application.descendants(matching: .any)["inspector.transform.geometry"]
@@ -2232,7 +2233,9 @@ final class SiteForgeLaunchTests: XCTestCase {
 
         let beforeEscape = try XCTUnwrap(keyboardGeometry.value as? String)
         application.typeKey(.escape, modifierFlags: [])
-        XCTAssertTrue(application.descendants(matching: .any)["inspector.empty"].exists)
+        // Phase C1 (owner 2026-12-01 2:11 PM): Escape shows the Page scope in every pane.
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].waitForExistence(timeout: 3))
+        XCTAssertFalse(application.descendants(matching: .any)["inspector.empty"].exists)
         XCTAssertTrue(waitForKeyboardFocus(canvas, in: application))
         selectInspectorTab("Design", identifier: "design", in: application)
         XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].exists)
@@ -2245,6 +2248,85 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(application.buttons["toolbar.undo"].isEnabled)
     }
 
+    // Phase C1 (owner 2026-12-01 2:11 PM EST; SF-0701): three Inspector panes,
+    // the fixed Properties section order, remembered collapse, the scope header
+    // and breadcrumb, and the Page scope in every pane. Launched with the
+    // shipping section defaults (Shadow & Effects etc. start collapsed).
+    @MainActor
+    func testInspectorPanesOrderedSectionsCollapseRevealAndPageScopeJourney() throws {
+        let application = launchWorkspace(extraArguments: ["-SiteForgeInspectorProductionSections", "YES"])
+        for (identifier, title) in [("properties", "Properties"), ("interactions", "Interactions"),
+                                    ("accessibility", "Accessibility")] {
+            selectInspectorTab(title, identifier: identifier, in: application)
+            XCTAssertTrue(application.buttons["inspector.tab.\(identifier)"].isSelected, identifier)
+            XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].waitForExistence(timeout: 5), identifier)
+            XCTAssertFalse(application.descendants(matching: .any)["inspector.empty"].exists, identifier)
+        }
+        for removed in ["inspector.tab.design", "inspector.tab.layout", "inspector.tab.content"] {
+            XCTAssertFalse(application.buttons[removed].exists, removed)
+        }
+        XCTAssertEqual(application.buttons["inspector.section.page"].value as? String, "Expanded")
+        XCTAssertEqual(application.buttons["inspector.section.canvas"].value as? String, "Collapsed")
+        XCTAssertFalse(application.buttons["inspector.guide.addHorizontal"].exists)
+        XCTAssertEqual(application.buttons["inspector.scope.crumb.0"].label, "Website")
+        XCTAssertEqual(application.descendants(matching: .any)["inspector.layout.breakpoint"].firstMatch.label, "Desktop")
+        attachWindowScreenshot(application, named: "SF-C1 Page scope")
+
+        selectInspectorTab("Properties", identifier: "properties", in: application)
+        componentMenu("Insert", "Insert Frame at Center", in: application)
+        XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.scope.header"].firstMatch.waitForExistence(timeout: 5))
+        let order = ["inspector.section.type", "inspector.section.positionSize", "inspector.section.layout",
+                     "inspector.section.typography", "inspector.section.fill", "inspector.section.borderCorners",
+                     "inspector.section.shadowEffects", "inspector.section.stylesStates", "inspector.section.responsive",
+                     "inspector.section.translations"]
+        let present = order.map { application.buttons[$0] }.filter(\.exists)
+        XCTAssertTrue(application.buttons["inspector.section.positionSize"].exists)
+        XCTAssertTrue(application.buttons["inspector.section.fill"].exists)
+        XCTAssertTrue(application.buttons["inspector.section.responsive"].exists)
+        for (upper, lower) in zip(present, present.dropFirst()) {
+            XCTAssertLessThan(upper.frame.minY, lower.frame.minY, "\(upper.identifier) before \(lower.identifier)")
+        }
+        XCTAssertFalse(application.descendants(matching: .any)["inspector.essentials"].exists)
+        XCTAssertEqual(application.descendants(matching: .any).matching(identifier: "inspector.layout.x").count, 1,
+                       "Position & Size is the only X/Y/W/H owner")
+
+        // Collapsed by default; a header click expands and collapses it.
+        let shadow = revealStructuralLayoutControl(application.buttons["inspector.section.shadowEffects"], in: application)
+        XCTAssertEqual(shadow.value as? String, "Collapsed")
+        XCTAssertFalse(application.textFields["inspector.design.shadowValues"].exists)
+        shadow.click()
+        XCTAssertTrue(waitForValue(application.buttons["inspector.section.shadowEffects"], containing: "Expanded"))
+        XCTAssertTrue(application.textFields["inspector.design.shadowValues"].waitForExistence(timeout: 3))
+        revealStructuralLayoutControl(application.buttons["inspector.section.shadowEffects"], in: application).click()
+        XCTAssertTrue(waitForValue(application.buttons["inspector.section.shadowEffects"], containing: "Collapsed"))
+        XCTAssertFalse(application.textFields["inspector.design.shadowValues"].exists)
+
+        // The collapse preference is per window and survives selection changes.
+        revealStructuralLayoutControl(application.buttons["inspector.section.fill"], in: application).click()
+        XCTAssertTrue(waitForValue(application.buttons["inspector.section.fill"], containing: "Collapsed"))
+        let pageCrumb = application.buttons["inspector.scope.crumb.1"]
+        XCTAssertTrue(pageCrumb.waitForExistence(timeout: 3))
+        revealStructuralLayoutControl(pageCrumb, in: application).click()
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].waitForExistence(timeout: 5))
+        canvasObject(named: "Frame", in: application).click()
+        XCTAssertTrue(application.buttons["inspector.section.fill"].waitForExistence(timeout: 5))
+        XCTAssertEqual(application.buttons["inspector.section.fill"].value as? String, "Collapsed")
+        revealStructuralLayoutControl(application.buttons["inspector.section.fill"], in: application).click()
+        XCTAssertTrue(waitForValue(application.buttons["inspector.section.fill"], containing: "Expanded"))
+        attachWindowScreenshot(application, named: "SF-C1 Properties sections")
+
+        selectInspectorTab("Interactions", identifier: "interactions", in: application)
+        XCTAssertTrue(application.buttons["inspector.section.interactions"].waitForExistence(timeout: 3)
+            || application.descendants(matching: .any)["inspector.interactions.none"].exists)
+        XCTAssertFalse(application.buttons["inspector.section.fill"].exists)
+        selectInspectorTab("Accessibility", identifier: "accessibility", in: application)
+        XCTAssertTrue(application.buttons["inspector.section.elementRole"].waitForExistence(timeout: 3))
+        XCTAssertTrue(application.buttons["inspector.section.nameDescription"].exists)
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.semantic.reset"].firstMatch.exists)
+        attachWindowScreenshot(application, named: "SF-C1 Accessibility pane")
+    }
+
     // SF-0505-001...006/008 — native base sizing edits share the geometry
     // transaction and never replace the selected Frame with an editor proxy.
     func testContextualEssentialsEditLinkedButtonWithoutInspectorTabSwitchesJourney() throws {
@@ -2253,29 +2335,35 @@ final class SiteForgeLaunchTests: XCTestCase {
         application.buttons["navigator.elements.button"].click()
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
         let identity = canvasObject(named: "Button", in: application).identifier
+        // Phase C1 (owner 2026-12-01 2:11 PM): the label and size are in one
+        // Properties pane (Button & Link, Position & Size); the duplicate
+        // Essentials group is gone and the link target lives in Interactions.
         selectInspectorTab("Design", identifier: "design", in: application)
-        XCTAssertTrue(application.descendants(matching: .any)["inspector.essentials"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.section.type"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(application.descendants(matching: .any)["inspector.essentials"].exists)
         replaceStructuralLayoutField(application.textFields["inspector.content.control.label"], with: "Read the journal", in: application)
-        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.essentials.label.status"], containing: "label committed"))
+        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.control.status"], containing: "label committed"))
         replaceStructuralLayoutField(application.textFields["inspector.layout.width"], with: "260", in: application)
         replaceStructuralLayoutField(application.textFields["inspector.layout.height"], with: "52", in: application)
         attachWindowScreenshot(application, named: "SF-WORKFLOW Essentials label and size on Design")
+        selectInspectorTab("Interactions", identifier: "interactions", in: application)
         let type = revealStructuralLayoutControl(application.popUpButtons["inspector.interactions.link.type"], in: application)
         type.click(); application.menuItems["External HTTP(S)"].click()
         replaceStructuralLayoutField(application.textFields["inspector.interactions.link.url"], with: "https://example.com/journal", in: application)
-        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.essentials.target.status"], containing: "target committed"))
+        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.control.status"], containing: "target committed"))
         attachWindowScreenshot(application, named: "SF-WORKFLOW Essentials native destination on Design")
         replaceStructuralLayoutField(application.textFields["inspector.interactions.link.url"], with: "javascript:invalid", in: application)
-        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.essentials.target.status"], containing: "HTTP or HTTPS"))
+        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.control.status"], containing: "HTTP or HTTPS"))
         application.textFields["inspector.interactions.link.url"].typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(waitForValue(application.textFields["inspector.interactions.link.url"], containing: "https://example.com/journal"))
         application.buttons["toolbar.undo"].click()
         XCTAssertTrue(waitForValue(application.popUpButtons["inspector.interactions.link.type"], containing: "No target"))
         application.buttons["toolbar.redo"].click()
         XCTAssertTrue(waitForValue(application.textFields["inspector.interactions.link.url"], containing: "https://example.com/journal"))
-        XCTAssertTrue(application.buttons["inspector.tab.design"].isSelected)
+        XCTAssertTrue(application.buttons["inspector.tab.interactions"].isSelected)
         XCTAssertEqual(canvasObject(named: "Button", in: application).identifier, identity,
             "The Layers/object name is independent of the authored control label")
+        selectInspectorTab("Design", identifier: "design", in: application)
         XCTAssertTrue(waitForValue(application.textFields["inspector.content.control.label"], containing: "Read the journal"))
         attachWindowScreenshot(application, named: "SF-WORKFLOW Essentials exact redo and selection")
     }
@@ -3257,7 +3345,8 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(radiusToggle.isHittable); radiusToggle.click()
         let radius = reveal("inspector.design.cornerRadius")
         replaceStructuralLayoutField(radius, with: "18", in: application)
-        let padding = reveal("inspector.design.contentPadding")
+        // OD-167 (lane E2U): the one Inner spacing field is Layout's.
+        let padding = reveal("inspector.layout.container.padding")
         XCTAssertTrue(padding.isEnabled)
         replaceStructuralLayoutField(padding, with: "24", in: application)
         let clipContent = reveal("inspector.design.clipContent")
@@ -3423,7 +3512,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         for identifier in [
             "inspector.design.borderToggle",
             "inspector.design.cornerRadiusToggle",
-            "inspector.design.contentPaddingToggle",
+            "inspector.layout.container.padding",
             "inspector.design.clipContent",
             "inspector.design.shadowToggle",
         ] {
@@ -3524,9 +3613,10 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
         XCTAssertTrue(application.descendants(matching: .any)[objectID].exists)
         selectStructuralLayer("Text", in: application)
-        selectInspectorTab("Design", identifier: "design", in: application)
+        selectInspectorTab("Accessibility", identifier: "accessibility", in: application)
         let semantics = revealComponentPointerTarget("inspector.semantic.element", in: application)
         semantics.click(); application.menuItems["<h2>"].click()
+        selectInspectorTab("Design", identifier: "design", in: application)
         XCTAssertTrue(waitForValue(application.staticTexts["inspector.design.typography.role"], containing: "Heading 2"))
         replaceStructuralLayoutField(application.textFields["inspector.design.typography.family"], with: "Missing SiteForge Pair Fixture", in: application)
         let weight = revealComponentPointerTarget("inspector.design.typography.weight", in: application)
@@ -3581,7 +3671,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         @MainActor func strips() throws {
             for (prefix, labels) in [
                 ("navigator.tab", [("pages", "Pages"), ("layers", "Layers"), ("elements", "Elements"), ("assets", "Assets"), ("components", "Components")]),
-                ("inspector.tab", [("design", "Design"), ("layout", "Layout"), ("content", "Content"), ("interactions", "Interactions"), ("accessibility", "Accessibility")]),
+                ("inspector.tab", [("properties", "Properties"), ("interactions", "Interactions"), ("accessibility", "Accessibility")]),
             ] {
                 let bar = application.descendants(matching: .any)[prefix + ".bar"].firstMatch
                 XCTAssertTrue(bar.waitForExistence(timeout: 3))
@@ -3792,8 +3882,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let openingGeometry = XCTAttachment(string: "snapshot-object=\(bounds)\nlive-object=\(initialLiveBounds)\ncanvas=\(openingCanvasFrame)\nviewport=\(openingCanvasValue)\nwindow=\(application.windows.firstMatch.frame)")
         openingGeometry.name = "SF-USABILITY opening snapshot versus live geometry"
         openingGeometry.lifetime = .keepAlways; add(openingGeometry)
-        for (title, identifier) in [("Design", "design"), ("Layout", "layout"),
-                                    ("Content", "content"), ("Interactions", "interactions"),
+        for (title, identifier) in [("Properties", "properties"), ("Interactions", "interactions"),
                                     ("Accessibility", "accessibility")] {
             selectInspectorTab(title, identifier: identifier, in: application)
             // Do not open Inspector Tools: common commands must be directly
@@ -3819,7 +3908,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         application.menuItems["formatting.copy.appearance"].click()
         attachWindowScreenshot(application, named: "SF-USABILITY direct formatting in selected-object header")
         XCTAssertTrue(waitForLiveValue(in: application, identifier: "inspector.formatting.status", containing: "Copied base Appearance"))
-        componentMenu("File", "Site & Page Settings…", in: application)
+        componentMenu("File", "Website Settings…", in: application)
         XCTAssertTrue(application.buttons["siteSettings.apply"].waitForExistence(timeout: 3))
         application.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(application.buttons["siteSettings.apply"].waitForNonExistence(timeout: 3))
@@ -4023,7 +4112,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         // real adopted element rather than retaining its pre-insertion proxy.
         let canvas = application.descendants(matching: .any)["canvas.interaction"].firstMatch
         XCTAssertTrue(waitForValue(canvas, containing: "rendered objects 1"))
-        selectInspectorTab("Design", identifier: "design", in: application)
+        selectInspectorTab("Accessibility", identifier: "accessibility", in: application)
         let element = revealStructuralLayoutControl(application.popUpButtons["inspector.semantic.element"], in: application)
         XCTAssertTrue((element.value as? String ?? "").contains("<div>"))
         element.click(); application.menuItems["<article>"].click()
@@ -5113,15 +5202,13 @@ final class SiteForgeLaunchTests: XCTestCase {
         let canvas = application.descendants(matching: .any)["canvas.interaction"].firstMatch
         XCTAssertTrue(waitForValue(canvas, containing: "rendered objects 1", timeout: 8))
         selectInspectorTab("Design", identifier: "design", in: application)
-        let imageFields = application.descendants(matching: .any)["inspector.image.fields"]
-        XCTAssertTrue(imageFields.waitForExistence(timeout: 5))
+        let imageFields = application.descendants(matching: .any)["inspector.design.fields.image"]
+        XCTAssertTrue(imageFields.waitForExistence(timeout: 5), application.debugDescription)
         attachWindowScreenshot(application, named: "SF-AUTHORING-019 Image Fit")
 
-        let fit = application.descendants(matching: .any)["inspector.image.fit"]
+        let fit = imageFields.descendants(matching: .any)["inspector.image.fit"]
         XCTAssertTrue(fit.exists)
-        let fillMode = fit.radioButtons["Fill"]
-        XCTAssertTrue(fillMode.waitForExistence(timeout: 3))
-        fillMode.click()
+        clickStructuralLayoutRadioButton("Fill", groupIdentifier: "inspector.image.fit", in: application)
         let focalX = application.textFields["inspector.image.focalX"]
         let focalY = application.textFields["inspector.image.focalY"]
         replaceText(in: focalX, with: "25", application: application)
@@ -5257,7 +5344,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let definitionImage = application.buttons.matching(NSPredicate(
             format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Image")).firstMatch
         XCTAssertTrue(definitionImage.waitForExistence(timeout: 3)); definitionImage.click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.media.definition.name", with: "Hero Image", in: application)
         revealComponentPointerTarget("component.media.definition.apply", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.media.status"], containing: "committed"))
@@ -5283,6 +5370,10 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForValue(canvas, containing: "rendered objects 1"))
         application.buttons["toolbar.tool.select"].click()
 
+        // Phase C1 (owner 2026-12-01 2:11 PM, S2 D8=A): Guides & Snapping moved
+        // from the object Layout tab to the Page scope's Canvas section.
+        application.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].waitForExistence(timeout: 5))
         selectInspectorTab("Layout", identifier: "layout", in: application)
         let addHorizontal = application.buttons["inspector.guide.addHorizontal"]
         XCTAssertTrue(addHorizontal.waitForExistence(timeout: 5))
@@ -5314,7 +5405,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             String(format: "%.1f points", originalPoints + 1)
         )
 
-        let inspectorScroll = application.scrollViews["inspector.selection.scroll"]
+        let inspectorScroll = application.scrollViews["inspector.page.scroll"]
         XCTAssertTrue(inspectorScroll.exists)
         func revealInspectorControl(_ identifier: String, deltaY: CGFloat) -> XCUIElement {
             for _ in 0..<8 {
@@ -5870,7 +5961,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
         XCTAssertTrue(application.descendants(matching: .any)["status.selectionPath"].label
             .localizedCaseInsensitiveContains("Heading"))
-        selectInspectorTab("Design", identifier: "design", in: application)
+        selectInspectorTab("Accessibility", identifier: "accessibility", in: application)
         let element = revealStructuralLayoutControl(
             application.popUpButtons["inspector.semantic.element"], in: application
         )
@@ -6461,10 +6552,18 @@ final class SiteForgeLaunchTests: XCTestCase {
                 identifier
             ))
             .firstMatch
+        let isChromeSource = identifier == "inspector.page.chrome.header.mode"
+            || identifier == "inspector.page.chrome.footer.mode"
+        // AppKit exposes focus on the selected radio button, without
+        // assigning the group's identifier to the individual segments.
+        let focusedSegment = application.radioGroups[identifier].radioButtons
+            .matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
         let result = XCTWaiter.wait(
             for: [XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "exists == true"),
-                object: focusedMatch
+                predicate: NSPredicate { _, _ in
+                    focusedMatch.exists || (isChromeSource && focusedSegment.exists)
+                },
+                object: application
             )],
             timeout: timeout
         ) == .completed
@@ -7081,7 +7180,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(application.descendants(matching: .any)["navigator.pages.list"].exists)
         XCTAssertEqual(pageRows(in: application).count, 2)
         XCTAssertTrue(application.descendants(matching: .any)["canvas.viewport.controls"].exists)
-        for tab in ["design", "layout", "content", "interactions", "accessibility"] {
+        for tab in ["properties", "interactions", "accessibility"] {
             let title = tab.capitalized
             selectInspectorTab(title, identifier: tab, in: application)
             XCTAssertTrue(application.buttons["inspector.tab.\(tab)"].isSelected
@@ -7286,7 +7385,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let textRow = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(textRow.waitForExistence(timeout: 3))
         revealComponentPointerTarget(textRow.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.text.definition.name", with: "Title", in: application)
         replaceComponentTextField("component.text.definition.default", with: "Shared", in: application)
         revealComponentPointerTarget("component.text.definition.apply", in: application).click()
@@ -7309,10 +7408,10 @@ final class SiteForgeLaunchTests: XCTestCase {
         let frames = application.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "canvas.object.", "Frame"))
         let second = try XCTUnwrap(frames.allElementsBoundByIndex.first { $0.identifier != "canvas.object." + firstID })
         let secondID = second.identifier.replacingOccurrences(of: "canvas.object.", with: "")
-        revealComponentPointerTarget("inspector.tab.layout", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceStructuralLayoutField(application.textFields["inspector.layout.x"], with: "80", in: application)
         replaceStructuralLayoutField(application.textFields["inspector.layout.y"], with: "80", in: application)
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField(fieldID, with: "Second", in: application)
         application.textFields[fieldID].typeKey(.return, modifierFlags: [])
         XCTAssertTrue(waitForValue(application.textFields[fieldID], containing: "Second"))
@@ -7354,7 +7453,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + secondID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.textFields[fieldID], containing: "Saved instance"))
         XCTAssertTrue(waitForComponentRenderedText("Saved instance", in: application))
         XCTAssertTrue(waitForComponentRenderedText("Revised", in: application))
@@ -7384,7 +7483,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let linkRow = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Link")).firstMatch
         XCTAssertTrue(linkRow.waitForExistence(timeout: 5))
         revealComponentPointerTarget(linkRow.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.action.definition.name", with: "Destination", in: application)
         revealComponentPointerTarget("component.action.definition.apply", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.action.status"], containing: "committed"))
@@ -7423,7 +7522,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + instanceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.textFields[urlID], containing: "https://example.com/component-action"))
         XCTAssertTrue(waitForValue(application.staticTexts["component.action.provenance." + propertyID], containing: "Set here · this instance"))
         XCTAssertEqual(canvasObject(named: "Frame", in: application).identifier, "canvas.object." + instanceID)
@@ -7439,7 +7538,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         componentMenu("Insert", "Insert Frame at Center", in: application)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
         let firstFrameID = canvasObject(named: "Frame", in: application).identifier.replacingOccurrences(of: "canvas.object.", with: "")
-        revealComponentPointerTarget("inspector.tab.layout", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("inspector.workflow.search", with: "width", in: application)
         application.textFields["inspector.workflow.search"].typeKey(.return, modifierFlags: [])
         XCTAssertTrue(application.buttons["inspector.workflow.section.layout"].exists)
@@ -7503,7 +7602,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         componentMenu("Component", "Edit original component", in: application)
         let textRow = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(textRow.waitForExistence(timeout: 5)); revealComponentPointerTarget(textRow.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.text.definition.name", with: "Editorial Title", in: application)
         revealComponentPointerTarget("component.text.definition.apply", in: application).click()
         revealComponentPointerTarget("components.exit", in: application).click()
@@ -7540,7 +7639,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         componentMenu("Component", "Edit original component", in: application)
         let textRow = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(textRow.waitForExistence(timeout: 5)); revealComponentPointerTarget(textRow.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.text.definition.name", with: "Title", in: application)
         replaceComponentTextField("component.text.definition.default", with: "Shared Title", in: application)
         revealComponentPointerTarget("component.text.definition.apply", in: application).click()
@@ -7573,7 +7672,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + instanceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(application.descendants(matching: .any)[groupedID].waitForExistence(timeout: 5))
         XCTAssertTrue(waitForValue(application.textFields[fieldID], containing: "Shared Title"))
         XCTAssertTrue(waitForComponentRenderedText("Shared Title", in: application))
@@ -7596,7 +7695,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let textRow = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(textRow.waitForExistence(timeout: 5)); let sourceID = textRow.identifier
         revealComponentPointerTarget(sourceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.text.definition.name", with: "Title", in: application)
         replaceComponentTextField("component.text.definition.default", with: "Default title", in: application)
         revealComponentPointerTarget("component.text.definition.apply", in: application).click()
@@ -7635,7 +7734,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + instanceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.descendants(matching: .any)["component.recovery.summary"], containing: "1 custom value needs attention"))
         attachWindowScreenshot(application, named: "SF-AUTHORING-120 reopened retained authored intent")
         revealComponentPointerTarget("component.recovery.resetAll", in: application).click()
@@ -7683,7 +7782,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 7", timeout: 5))
         componentMenu("Insert", "Insert Footer after Page Content", in: application)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 12", timeout: 5))
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("inspector.flow.height", with: "240", in: application)
         application.textFields["inspector.flow.height"].typeKey(.return, modifierFlags: [])
         XCTAssertTrue(waitForValue(application.textFields["inspector.flow.height"], containing: "240"))
@@ -7701,7 +7800,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             .allElementsBoundByIndex.filter(\.isSelected)
         XCTAssertEqual(selected.count, 1)
         let nestedID = try XCTUnwrap(selected.first?.identifier)
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(application.descendants(matching: .any)["inspector.flow.resolved"].waitForExistence(timeout: 5))
         for presetName in ["Desktop", "Tablet", "Mobile", "Desktop"] {
             application.descendants(matching: .any)["canvas.viewport.preset"].click()
@@ -8056,6 +8155,81 @@ final class SiteForgeLaunchTests: XCTestCase {
         attachWindowScreenshot(application, named: "SF-CHROME saved reopened independent target")
     }
 
+    /// ADR-0165 (lane C3b; UNRUN): Make Site Header → edit in Edit Site Header
+    /// → visible on every Site page → Undo stays on the page → Detach → Use
+    /// Site Header with confirmation → save, reopen, modes kept.
+    func testSiteHeaderPromoteEditUndoDetachUseSiteAndReopenJourney() throws {
+        let project = fixtureRoot.appendingPathComponent("site-chrome-native.siteforge")
+        var application = launchIntegrationOpen(project, base64Fixture: legacyFixtureURL(named: "schema-v4-legacy-surface"))
+        XCTAssertTrue(waitForWorkspaceReady(application)); assertNormalWindowPolicy(in: application)
+        componentMenu("Insert", "Insert Header at Page Top", in: application)
+        selectInspectorTab("Content", identifier: "content", in: application)
+        replaceStructuralLayoutField(application.textFields["inspector.navigation.title"], with: "Studio Header", in: application)
+        XCTAssertTrue(waitForComponentRenderedText("Studio Header", in: application))
+        componentMenu("Page", "New Page…", in: application)
+        XCTAssertTrue(application.textFields["page.editor.name"].waitForExistence(timeout: 5))
+        replaceText(in: application.textFields["page.editor.name"], with: "About", application: application)
+        replaceText(in: application.textFields["page.editor.route"], with: "/about", application: application)
+        application.buttons["page.editor.apply"].click()
+        XCTAssertTrue(waitForNonexistence(application.textFields["page.editor.name"]))
+
+        // Make this the site header… from the Page scope; About has no header and is ticked explicitly.
+        pageRow(named: "Legacy Surface", in: application).click()
+        let makeSite = application.buttons["inspector.page.chrome.header.makeSite"]
+        XCTAssertTrue(makeSite.waitForExistence(timeout: 5))
+        makeSite.click()
+        XCTAssertTrue(application.buttons["siteChrome.sheet.makeSite"].waitForExistence(timeout: 5))
+        application.descendants(matching: .any)["siteChrome.sheet.includeWithout"].firstMatch.click()
+        attachWindowScreenshot(application, named: "SF-SITECHROME promote sheet")
+        application.buttons["siteChrome.sheet.makeSite"].click()
+        XCTAssertTrue(waitForNonexistence(application.buttons["siteChrome.sheet.makeSite"]))
+        let ownership = application.descendants(matching: .any)["inspector.page.chrome.header.ownership"]
+        XCTAssertTrue(waitForValue(ownership, containing: "Site"))
+
+        // About shows the shared header; selecting it shows the banner; Edit Site Header isolates it.
+        pageRow(named: "About", in: application).click()
+        XCTAssertTrue(waitForComponentRenderedText("Studio Header", in: application))
+        XCTAssertTrue(waitForValue(ownership, containing: "Site"))
+        application.buttons["inspector.page.chrome.header.select"].click()
+        XCTAssertTrue(application.descendants(matching: .any)["siteChrome.banner"].waitForExistence(timeout: 5))
+        attachWindowScreenshot(application, named: "SF-SITECHROME shared selection banner")
+        application.buttons["siteChrome.banner.edit"].click()
+        XCTAssertTrue(application.descendants(matching: .any)["siteChrome.editing.context"].waitForExistence(timeout: 5))
+        selectInspectorTab("Content", identifier: "content", in: application)
+        replaceStructuralLayoutField(application.textFields["inspector.navigation.title"], with: "Shared Header", in: application)
+        XCTAssertTrue(waitForComponentRenderedText("Shared Header", in: application))
+        application.buttons["siteChrome.editing.done"].click()
+        XCTAssertTrue(waitForNonexistence(application.descendants(matching: .any)["siteChrome.editing.context"]))
+        XCTAssertTrue(waitForComponentRenderedText("Shared Header", in: application))
+        pageRow(named: "Legacy Surface", in: application).click()
+        XCTAssertTrue(waitForComponentRenderedText("Shared Header", in: application))
+
+        // Undo of a site header edit stays on the current page (it shows the site header).
+        componentMenu("Edit", "Undo", in: application)
+        XCTAssertTrue(waitForComponentRenderedText("Studio Header", in: application))
+        attachWindowScreenshot(application, named: "SF-SITECHROME undo stays on page")
+
+        // Detach on About, then Use Site Header with its confirmation.
+        pageRow(named: "About", in: application).click()
+        XCTAssertTrue(waitForValue(ownership, containing: "Site"))
+        application.buttons["inspector.page.chrome.header.detach"].click()
+        XCTAssertTrue(waitForValue(ownership, containing: "This page only"))
+        application.buttons["inspector.page.chrome.header.useSite"].click()
+        XCTAssertTrue(application.buttons["siteChrome.sheet.useSite"].waitForExistence(timeout: 5))
+        attachWindowScreenshot(application, named: "SF-SITECHROME use site confirmation")
+        application.buttons["siteChrome.sheet.useSite"].click()
+        XCTAssertTrue(waitForNonexistence(application.buttons["siteChrome.sheet.useSite"]))
+        XCTAssertTrue(waitForValue(ownership, containing: "Site"))
+
+        saveDocumentIfModified(in: application); terminateAndWait(application)
+        application = launchExistingIntegrationProject(project, recoveryDirectory: fixtureRoot.appendingPathComponent("site-chrome-reopen-recovery", isDirectory: true))
+        XCTAssertTrue(waitForWorkspaceReady(application))
+        pageRow(named: "About", in: application).click()
+        XCTAssertTrue(waitForComponentRenderedText("Studio Header", in: application))
+        XCTAssertTrue(waitForValue(application.descendants(matching: .any)["inspector.page.chrome.header.ownership"], containing: "Site"))
+        attachWindowScreenshot(application, named: "SF-SITECHROME saved reopened modes")
+    }
+
     func testCopyHeaderFooterSheetAtPracticalMinimumKeepsMissingRolesTruthful() throws {
         let application = launchScenario("workspace", extraArguments: [
             "-SiteForgeWindowSize", "minimum", "-SiteForgeUITestWindowAlignment", TestWindowAlignment.right.rawValue])
@@ -8143,7 +8317,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         componentMenu("Insert", "Insert Header at Page Top", in: application)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 5", timeout: 5))
         let headerID = canvasObject(named: "Header", in: application).identifier.replacingOccurrences(of: "canvas.object.", with: "")
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("inspector.navigation.title", with: "Studio Site", in: application)
         application.textFields["inspector.navigation.title"].typeKey(.return, modifierFlags: [])
         XCTAssertTrue(waitForComponentRenderedText("Studio Site", in: application))
@@ -8194,7 +8368,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 6", timeout: 5))
         componentMenu("Insert", "Insert Footer after Page Content", in: application)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 11", timeout: 5))
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(application.textFields["inspector.flow.height"].waitForExistence(timeout: 5))
         replaceComponentTextField("inspector.flow.height", with: "240", in: application)
         application.textFields["inspector.flow.height"].typeKey(.return, modifierFlags: [])
@@ -8213,7 +8387,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(home.waitForExistence(timeout: 5)); home.click()
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + headerID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         application.popUpButtons["inspector.navigation.add.page"].click(); application.menuItems["About"].click()
         revealComponentPointerTarget("inspector.navigation.add", in: application).click()
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 12", timeout: 5))
@@ -8253,7 +8427,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         pageRow(named: "Legacy Surface", in: application).click()
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + headerID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(application.descendants(matching: .any)["inspector.navigation.hamburger"].exists)
         XCTAssertEqual((application.descendants(matching: .any)["inspector.navigation.hamburger"].value as? NSNumber)?.intValue, 1)
         let linkDisclosure = revealComponentPointerTarget("inspector.navigation.links", in: application)
@@ -8283,7 +8457,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let stack = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Stack")).firstMatch
         XCTAssertTrue(stack.waitForExistence(timeout: 5))
         revealComponentPointerTarget(stack.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.slot.definition.name", with: "Content", in: application)
         revealComponentPointerTarget("component.slot.definition.apply", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.slot.status"], containing: "committed"))
@@ -8323,7 +8497,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + instanceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.slot.provenance." + slotID], containing: "Contents from original"))
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 3", timeout: 5))
         attachWindowScreenshot(application, named: "SF-AUTHORING-118 reopened fallback slot")
@@ -8353,7 +8527,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         let stack = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Stack")).firstMatch
         XCTAssertTrue(stack.waitForExistence(timeout: 5))
         revealComponentPointerTarget(stack.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.slot.definition.name", with: "Content", in: application)
         revealComponentPointerTarget("component.slot.definition.apply", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.slot.status"], containing: "committed"))
@@ -8383,7 +8557,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForValue(application.staticTexts["component.slotItem.position"], containing: "Item 2 of 2", timeout: 5))
 
         revealComponentPointerTarget("component.slotItem.selectOwner", in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         revealComponentPointerTarget("component.slot.makeEmpty." + slotID, in: application).click()
         XCTAssertTrue(waitForValue(provenance, containing: "Empty on this copy", timeout: 5))
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 2", timeout: 5))
@@ -8399,7 +8573,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + instanceID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.slot.provenance." + slotID], containing: "Empty on this copy", timeout: 5))
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 2", timeout: 5))
         attachWindowScreenshot(application, named: "OD-018 reopened empty slot")
@@ -8424,7 +8598,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(textRow.waitForExistence(timeout: 3))
         revealComponentPointerTarget(textRow.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.visibility.definition.name", with: "Optional caption", in: application)
         revealComponentPointerTarget("component.visibility.definition.default", in: application).click()
         revealComponentPointerTarget("component.visibility.definition.apply", in: application).click()
@@ -8460,7 +8634,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         revealComponentPointerTarget("navigator.tab.layers", in: application).click()
         revealComponentPointerTarget("navigator.layer." + frameID, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForComponentVisibilityState(toggle.identifier, visible: true, in: application))
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 2", timeout: 5))
         attachWindowScreenshot(application, named: "SF-AUTHORING-062 reopened visible override")
@@ -8582,8 +8756,8 @@ final class SiteForgeLaunchTests: XCTestCase {
         revealComponentPointerTarget("components.create", in: application).click()
         replaceComponentTextField("components.create.name", with: "Editorial Card", in: application)
         application.buttons["components.create.apply"].click()
-        revealComponentPointerTarget("inspector.tab.design", in: application).click()
-        XCTAssertTrue(application.buttons["inspector.tab.design"].isSelected)
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
+        XCTAssertTrue(application.buttons["inspector.tab.properties"].isSelected)
         XCTAssertTrue(application.staticTexts["inspector.component.provenance"].waitForExistence(timeout: 5))
         attachWindowScreenshot(application, named: "SF-LOCAL-BUILDER-002 named component and empty exposed properties")
         componentMenu("Component", "Edit original component", in: application)
@@ -8593,13 +8767,13 @@ final class SiteForgeLaunchTests: XCTestCase {
         let text = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Text")).firstMatch
         XCTAssertTrue(text.waitForExistence(timeout: 3))
         revealComponentPointerTarget(text.identifier, in: application).click()
-        revealComponentPointerTarget("inspector.tab.content", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         replaceComponentTextField("component.text.definition.name", with: "Title", in: application)
         replaceComponentTextField("component.text.definition.default", with: "Shared title", in: application)
         revealComponentPointerTarget("component.text.definition.apply", in: application).click()
         XCTAssertTrue(waitForValue(application.staticTexts["component.text.status"], containing: "committed"))
         revealComponentPointerTarget("components.exit", in: application).click()
-        revealComponentPointerTarget("inspector.tab.design", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         let field = application.textFields.matching(NSPredicate(format: "identifier BEGINSWITH %@", "component.text.value.")).firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         let fieldID = field.identifier
@@ -8618,8 +8792,8 @@ final class SiteForgeLaunchTests: XCTestCase {
         attachWindowScreenshot(application, named: "SF-LOCAL-BUILDER-002 Design override focus-loss and Escape")
         componentMenu("Component", "Edit original component", in: application)
         revealComponentPointerTarget("components.exit", in: application).click()
-        revealComponentPointerTarget("inspector.tab.design", in: application).click()
-        XCTAssertTrue(application.buttons["inspector.tab.design"].isSelected)
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
+        XCTAssertTrue(application.buttons["inspector.tab.properties"].isSelected)
         XCTAssertTrue(waitForValue(application.textFields[fieldID], containing: "Blur committed"))
         saveDocumentIfModified(in: application)
         terminateAndWait(application)
@@ -8627,7 +8801,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForWorkspaceReady(application))
         selectNavigatorTab("Layers", identifier: "layers", in: application)
         revealComponentPointerTarget("navigator.layer." + first.replacingOccurrences(of: "canvas.object.", with: ""), in: application).click()
-        revealComponentPointerTarget("inspector.tab.design", in: application).click()
+        revealComponentPointerTarget("inspector.tab.properties", in: application).click()
         XCTAssertTrue(waitForValue(application.textFields[fieldID], containing: "Blur committed"))
         XCTAssertTrue(waitForComponentRenderedText("Blur committed", in: application))
         attachWindowScreenshot(application, named: "SF-LOCAL-BUILDER-002 reopened instance identity and value")
@@ -8801,9 +8975,9 @@ final class SiteForgeLaunchTests: XCTestCase {
         // Commands' native NSMenuItem bridge exposes title rather than the
         // SwiftUI identifier, and AppKit may normalize its ellipsis. Match the
         // two exact semantic spellings; never accept a different command.
-        let settings = action == "Site & Page Settings…" ? application.menuBars.menuBarItems[menu].menus.firstMatch.menuItems.matching(NSPredicate(
+        let settings = action == "Website Settings…" ? application.menuBars.menuBarItems[menu].menus.firstMatch.menuItems.matching(NSPredicate(
             format: "title == %@ OR title == %@ OR label == %@ OR label == %@",
-            action, "Site & Page Settings...", action, "Site & Page Settings...")) : nil
+            action, "Website Settings...", action, "Website Settings...")) : nil
         let item = settings?.firstMatch ?? application.menuItems[action]
         let enabled = waitForEnabled(item)
         if !enabled, settings != nil {
@@ -8945,8 +9119,14 @@ final class SiteForgeLaunchTests: XCTestCase {
                        overflowIdentifier: "navigator.tab.overflow", in: application)
     }
 
+    /// Phase C1 (owner 2026-12-01 2:11 PM): Design, Layout and Content are
+    /// sections of the Properties pane, so those destinations select it. In
+    /// UI-test launches every section starts expanded (see
+    /// InspectorSectionLaunchPolicy), so their controls stay in the tree.
     private func selectInspectorTab(_ title: String, identifier: String, in application: XCUIApplication) {
-        selectShellTab(title, directIdentifier: "inspector.tab.\(identifier)",
+        let pane = ["design", "layout", "content"].contains(identifier) ? "properties" : identifier
+        let paneTitle = pane == "properties" ? "Properties" : title
+        selectShellTab(paneTitle, directIdentifier: "inspector.tab.\(pane)",
                        overflowIdentifier: "inspector.tab.overflow", in: application)
     }
 
@@ -9008,10 +9188,18 @@ final class SiteForgeLaunchTests: XCTestCase {
         // A canonical command may finish before its native sheet dismisses.
         // Window AXEnabled is not a control-availability signal on macOS;
         // require the foreground application and actual enabled target.
-        guard XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            application.state == .runningForeground
-                && application.descendants(matching: .any).matching(identifier: identifier).firstMatch.isEnabled
-        }, object: application)], timeout: 3) == .completed else {
+        func foregroundTargetIsEnabled() -> Bool {
+            guard application.state == .runningForeground else { return false }
+            let live = application.descendants(matching: .any).matching(identifier: identifier).firstMatch
+            return live.exists && live.isEnabled
+        }
+        let readiness = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            foregroundTargetIsEnabled()
+        }, object: application)
+        // The menu dismissal can complete between the last predicate poll
+        // and the waiter's return. Check the live state before reporting failure.
+        guard XCTWaiter.wait(for: [readiness], timeout: 3) == .completed
+                || foregroundTargetIsEnabled() else {
             XCTFail("The app must be active and the live pointer control enabled: state=\(application.state.rawValue); target=\(identifier); enabled=\(query.isEnabled); hittable=\(query.isHittable); frame=\(query.frame)\n\(application.debugDescription)")
             return query
         }
@@ -9702,13 +9890,14 @@ final class SiteForgeLaunchTests: XCTestCase {
     // SF-0502-006, SF-0503-006, SF-0506-006
     @MainActor
     func testStructuralLayoutControlsRemainReachableAtPracticalMinimum() throws {
-        let application = launchWorkspace(windowAlignment: .right)
+        let application = launchWorkspace(
+            windowAlignment: .right, extraArguments: ["-SiteForgeWindowSize", "minimum"]
+        )
         selectShellTab("Elements", directIdentifier: "navigator.tab.elements", overflowIdentifier: "navigator.tab.overflow", in: application)
         application.buttons["navigator.elements.stack"].click()
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
         selectInspectorTab("Layout", identifier: "layout", in: application)
 
-        let scroll = application.descendants(matching: .any)["inspector.selection.scroll"]
         let identifiers = [
             "inspector.layout.container.padding",
             "inspector.layout.container.gap",
@@ -9719,10 +9908,8 @@ final class SiteForgeLaunchTests: XCTestCase {
         for identifier in identifiers {
             let control = application.descendants(matching: .any)[identifier]
             XCTAssertTrue(control.waitForExistence(timeout: 3), "Missing compact control \(identifier)")
-            for _ in 0..<6 where !control.isHittable {
-                scroll.scroll(byDeltaX: 0, deltaY: -220)
-            }
-            XCTAssertTrue(control.isHittable, "Compact control \(identifier) must be reachable")
+            let visible = revealStructuralLayoutControl(control, in: application)
+            XCTAssertTrue(visible.isEnabled && visible.isHittable, "Compact control \(identifier) must be reachable")
         }
         attachWindowScreenshot(application, named: "SF-AUTHORING-017 practical minimum inspector")
         attachWindowScreenshot(application, named: "SF-AUTHORING-018 practical minimum responsive inspector")
@@ -9732,34 +9919,22 @@ final class SiteForgeLaunchTests: XCTestCase {
     @MainActor
     func testInspectorProvidesTruthfulUnavailableContentAndInteractionsDestinations() throws {
         let application = launchWorkspace(windowAlignment: .right)
-        for identifier in ["design", "layout", "accessibility"] {
-            selectInspectorTab(identifier.capitalized, identifier: identifier, in: application)
-            attachScreenshot(named: "SF-PRODUCT-UI-003 inspector \(identifier)")
+        // Phase C1 (owner 2026-12-01 2:11 PM, S3 D7=A): with nothing selected
+        // every pane truthfully shows the Page scope; no object field, link
+        // target or transform command is offered for an absent selection.
+        for (identifier, title) in [("properties", "Properties"), ("interactions", "Interactions"),
+                                    ("accessibility", "Accessibility")] {
+            let tab = application.buttons["inspector.tab.\(identifier)"]
+            if tab.exists { XCTAssertEqual(tab.label, title); XCTAssertTrue(tab.isEnabled) }
+            selectInspectorTab(title, identifier: identifier, in: application)
+            XCTAssertTrue(application.descendants(matching: .any)["inspector.page"].waitForExistence(timeout: 5), identifier)
+            XCTAssertFalse(application.descendants(matching: .any)["inspector.empty"].exists, identifier)
+            XCTAssertTrue(application.buttons["inspector.pageBackground.open"].exists, identifier)
+            XCTAssertFalse(application.textFields["inspector.content.control.label"].exists, identifier)
+            XCTAssertFalse(application.popUpButtons["inspector.interactions.link.type"].exists, identifier)
+            XCTAssertTrue(application.descendants(matching: .button)["inspector.transform.moveRight"].exists == false, identifier)
+            attachScreenshot(named: "SF-PRODUCT-UI-003 inspector \(identifier) page scope")
         }
-
-        let content = application.buttons["inspector.tab.content"]
-        if content.exists { XCTAssertEqual(content.label, "Content"); XCTAssertTrue(content.isEnabled) }
-        selectInspectorTab("Content", identifier: "content", in: application)
-        // SF-AUTHORING-020 enables Content/Interactions for Button/Link.
-        // An empty selection remains unavailable without falsely claiming
-        // that the entire feature is not implemented.
-        let contentUnavailable = application.descendants(matching: .any)["inspector.empty"]
-        XCTAssertTrue(contentUnavailable.waitForExistence(timeout: 5))
-        XCTAssertTrue(contentUnavailable.label.localizedCaseInsensitiveContains("Nothing Selected"))
-        XCTAssertTrue(contentUnavailable.label.localizedCaseInsensitiveContains("content"))
-        XCTAssertFalse(application.textFields["inspector.content.control.label"].exists)
-        XCTAssertTrue(application.descendants(matching: .button)["inspector.transform.moveRight"].exists == false)
-        attachScreenshot(named: "SF-PRODUCT-UI-003 inspector content unavailable")
-
-        let interactions = application.buttons["inspector.tab.interactions"]
-        if interactions.exists { XCTAssertEqual(interactions.label, "Interactions") }
-        selectInspectorTab("Interactions", identifier: "interactions", in: application)
-        let interactionsUnavailable = application.descendants(matching: .any)["inspector.empty"]
-        XCTAssertTrue(interactionsUnavailable.waitForExistence(timeout: 5))
-        XCTAssertTrue(interactionsUnavailable.label.localizedCaseInsensitiveContains("Nothing Selected"))
-        XCTAssertTrue(interactionsUnavailable.label.localizedCaseInsensitiveContains("interactions"))
-        XCTAssertFalse(application.popUpButtons["inspector.interactions.link.type"].exists)
-        attachScreenshot(named: "SF-PRODUCT-UI-003 inspector interactions unavailable")
     }
 
     // SF-0203-006, SF-0405-004, SF-0405-006, SF-1505-006
@@ -9895,8 +10070,15 @@ final class SiteForgeLaunchTests: XCTestCase {
             XCTAssertNotNil(pattern.firstMatch(in: row.identifier, range: range), row.identifier)
         }
         XCTAssertEqual(pageRow(named: "Home", in: application).value as? String, "Home page; Selected")
-        XCTAssertTrue((pageRow(named: "Not Found", in: application).value as? String)?.hasPrefix("Not Found page;") == true)
         XCTAssertTrue(rows.contains { ($0.value as? String)?.hasPrefix("Standard page;") == true })
+        // The Utility group follows the long lazy list in this fixture.
+        let search = application.textFields["navigator.pages.search"]
+        replaceText(in: search, with: "Not Found", application: application)
+        let notFound = pageRow(named: "Not Found", in: application)
+        XCTAssertTrue(notFound.waitForExistence(timeout: 5))
+        XCTAssertTrue((notFound.value as? String)?.hasPrefix("Not Found page;") == true)
+        let notFoundID = notFound.identifier
+        XCTAssertNotNil(pattern.firstMatch(in: notFoundID, range: NSRange(notFoundID.startIndex..., in: notFoundID)))
     }
 
     // SF-0201-006, SF-0203-006, SF-0203-008
@@ -9935,6 +10117,15 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(preview.exists)
         XCTAssertTrue(preview.isEnabled)
         XCTAssertEqual(preview.label, "Preview")
+        // U1b (owner decision 2026-12-01 12:52): every window-toolbar item is a
+        // native toolbar control on one row, so Website Settings and Preview
+        // share Undo's vertical center instead of drawing taller custom boxes.
+        let undoFrame = application.buttons["toolbar.undo"].frame
+        for identifier in ["navigator.pages.siteSettings", "toolbar.preview"] {
+            let item = application.buttons[identifier]
+            XCTAssertTrue(item.exists, identifier)
+            XCTAssertEqual(item.frame.midY, undoFrame.midY, accuracy: 2, identifier)
+        }
         application.typeKey("p", modifierFlags: [.command, .option])
         XCTAssertTrue(application.descendants(matching: .any)["preview.local"].waitForExistence(timeout: 2))
         XCTAssertTrue(application.descendants(matching: .any)["preview.status"].exists)
@@ -10947,13 +11138,18 @@ final class SiteForgeLaunchTests: XCTestCase {
         let application = launchWorkspace()
         assertNormalWindowPolicy(in: application)
         componentMenu("Insert", "Insert Header at Page Top", in: application)
-        selectInspectorTab("Content", identifier: "content", in: application)
         let longTitle = "Connected Fluid Browser Receipt"
         replaceStructuralLayoutField(application.textFields["inspector.navigation.title"], with: longTitle, in: application)
         componentMenu("Insert", "Insert Section in Flow", in: application)
         componentMenu("Insert", "Insert Text at Center", in: application)
-        selectInspectorTab("Layout", identifier: "layout", in: application)
-        for (field, value) in [("x", "20"), ("y", "20"), ("width", "160"), ("height", "60")] {
+        // Connected flow owns the origin of this text. Keep the fixture in
+        // the supported static layout so it can exercise Safari parity.
+        for axis in ["x", "y"] {
+            let field = application.textFields["inspector.layout." + axis]
+            XCTAssertTrue(field.exists)
+            XCTAssertFalse(field.isEnabled)
+        }
+        for (field, value) in [("width", "160"), ("height", "60")] {
             replaceStructuralLayoutField(application.textFields["inspector.layout." + field], with: value, in: application)
         }
         componentMenu("Selection", "Edit Selected Text", in: application)
@@ -10964,7 +11160,6 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(waitForNonexistence(editor))
         componentMenu("Insert", "Insert Footer after Page Content", in: application)
         selectStructuralLayer("Header", in: application)
-        selectInspectorTab("Content", identifier: "content", in: application)
         let safari = XCUIApplication(bundleIdentifier: "com.apple.Safari")
         for (width, title, visible, name) in [(1440, longTitle, true, "long"),
                 (430, longTitle, true, "long"), (320, longTitle, true, "long"),
@@ -11271,7 +11466,9 @@ final class SiteForgeLaunchTests: XCTestCase {
         let previewPage = application.menuButtons["preview.page"]
         XCTAssertTrue(previewPage.waitForExistence(timeout: 8))
         XCTAssertTrue(waitForValue(previewPage, containing: "Home"))
-        let link = application.buttons["Link"]
+        let previewCanvas = application.scrollViews["preview.canvas"]
+        XCTAssertTrue(previewCanvas.waitForExistence(timeout: 5))
+        let link = previewCanvas.buttons["Link"]
         XCTAssertTrue(link.waitForExistence(timeout: 5)); XCTAssertTrue(link.isEnabled); link.click()
         XCTAssertTrue(waitForValue(previewPage, containing: "Contact"))
         XCTAssertTrue(application.buttons["preview.back"].isEnabled)
@@ -11400,8 +11597,38 @@ final class SiteForgeLaunchTests: XCTestCase {
             ("pages", "Pages"), ("layers", "Layers"), ("elements", "Elements"),
             ("assets", "Assets"), ("components", "Components")])
         let inspectorTabs = exposedTabs("inspector.tab", titles: [
-            ("design", "Design"), ("layout", "Layout"), ("content", "Content"),
-            ("interactions", "Interactions"), ("accessibility", "Accessibility")])
+            ("properties", "Properties"), ("interactions", "Interactions"), ("accessibility", "Accessibility")])
+        // Phase C1 (owner 2026-12-01 2:11 PM): with nothing selected the
+        // Inspector shows the Page scope; its enabled controls follow the
+        // tabs in visual order (UI-test launches expand every section).
+        var pageScopeCandidates: [String] = [
+            "inspector.scope.crumb.0", "inspector.section.page", "inspector.page.rename", "inspector.page.editRoute",
+            "inspector.section.background", "inspector.pageBackground.open", "inspector.section.headerFooter",
+        ]
+        // ADR-0165 (lane C3b): each role row is picker, then its actions, in visual order.
+        for role in ["header", "footer"] {
+            pageScopeCandidates += ["mode", "select", "editSite", "detach", "removeSite", "makeSite", "useSite"]
+                .map { "inspector.page.chrome.\(role).\($0)" }
+        }
+        pageScopeCandidates += [
+            "inspector.page.chrome.copy",
+            "inspector.section.pageFlow",
+        ]
+        pageScopeCandidates += (0..<8).map { "inspector.page.flow.\($0)" }
+        pageScopeCandidates += [
+            "inspector.section.searchSharing", "inspector.page.search.edit", "inspector.section.pageVariables",
+            "inspector.page.variables.edit", "inspector.section.pageInteractions",
+        ]
+        pageScopeCandidates += (0..<8).map { "inspector.pageInteractions.\($0)" }
+        pageScopeCandidates += [
+            "inspector.section.canvas", "inspector.guide.addHorizontal", "inspector.guide.addVertical",
+            "inspector.snapping.suppress",
+        ]
+        let pageScopeStops: [String] = pageScopeCandidates.filter { identifier in
+            let element = application.descendants(matching: .any)[identifier].firstMatch
+            return element.exists && element.isEnabled
+        }
+        XCTAssertTrue(pageScopeStops.contains("inspector.pageBackground.open"), "\(pageScopeStops)")
 
         revealComponentPointerTarget("navigator.tab.pages", in: application).click()
         XCTAssertTrue(waitForKeyboardFocus(pages, in: application))
@@ -11413,13 +11640,43 @@ final class SiteForgeLaunchTests: XCTestCase {
         let notFound = pageRow(named: "Not Found", in: application)
         let homeID = try XCTUnwrap(home.identifier.split(separator: ".").last)
         let notFoundID = try XCTUnwrap(notFound.identifier.split(separator: ".").last)
-        let contents = [
-            "navigator.pages.new", "navigator.pages.search", home.identifier,
-            "navigator.pageActions.duplicate.\(homeID)", "navigator.pages.actions", notFound.identifier,
-            "navigator.pageActions.duplicate.\(notFoundID)", "navigator.pageActions.more.\(notFoundID)",
+        // Lane C2 (S1 D1=a; review R17-F1): the Pages source list draws the Website
+        // section (header + enabled site actions) and the group headers before and
+        // between the page rows, and the active page's inline outline rows
+        // (navigator.outline.node.*) right after its row. Disclosure chevrons are
+        // not Tab stops. Every part keeps its visual order.
+        @MainActor func enabledStops(_ identifiers: [String]) -> [String] {
+            identifiers.filter { identifier in
+                let element = application.descendants(matching: .any)[identifier].firstMatch
+                return element.exists && element.isEnabled
+            }
+        }
+        let websiteStops = enabledStops(["navigator.site", "navigator.site.settings",
+                                         "navigator.site.languages", "navigator.site.collections"])
+        XCTAssertEqual(websiteStops.first, "navigator.site", "\(websiteStops)")
+        let pagesGroupStops = enabledStops(["navigator.pages.group.pages"])
+        XCTAssertEqual(pagesGroupStops, ["navigator.pages.group.pages"])
+        let outlineElements: [XCUIElement] = application.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "navigator.outline.node."))
+            .allElementsBoundByIndex
+            .filter { $0.exists && $0.isEnabled }
+        let homeOutlineStops: [String] = outlineElements
+            .sorted { $0.frame.minY < $1.frame.minY }
+            .map(\.identifier)
+        var contents: [String] = ["navigator.pages.new", "navigator.pages.search"]
+        contents += websiteStops
+        contents += pagesGroupStops
+        contents += [home.identifier, "navigator.pageActions.duplicate.\(homeID)", "navigator.pages.actions"]
+        contents += homeOutlineStops
+        contents += enabledStops(["navigator.pages.group.templates", "navigator.pages.group.utility"])
+        contents += [notFound.identifier,
+                     "navigator.pageActions.duplicate.\(notFoundID)", "navigator.pageActions.more.\(notFoundID)"]
+        contents += [
             "canvas.viewport.preset", "canvas.viewport.width", "canvas.viewport.compare", "canvas.grid.toggle",
             "canvas.zoom.out", "canvas.zoom.in", "canvas.zoom.fitCanvas", "canvas.interaction",
-        ] + inspectorTabs.map(\.identifier) + ["inspector.pageBackground.open"]
+        ]
+        contents += inspectorTabs.map(\.identifier)
+        contents += pageScopeStops
         @MainActor func traverseBody(_ identifiers: [String], modifiers: XCUIElement.KeyModifierFlags) {
             for identifier in identifiers {
                 application.typeKey(.tab, modifierFlags: modifiers)
@@ -11728,6 +11985,19 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertFalse(grid.isSelected)
         attachWindowScreenshot(application, named: "SF-GRID off")
         grid.click(); XCTAssertTrue(grid.isSelected || (grid.value as? NSNumber)?.intValue == 1 || (grid.value as? String)?.contains("On") == true)
+        // U5 (owner decision 2026-12-01 11:58): View > Object Outlines is a native
+        // checkmark command next to Grid. Turning it off and on again changes only
+        // editor decoration: the Frame stays rendered and selected.
+        for pass in ["off", "on"] {
+            application.menuBars.menuBarItems["View"].click()
+            let outlines = application.menuItems["Object Outlines"].firstMatch
+            XCTAssertTrue(outlines.waitForExistence(timeout: 2), pass)
+            XCTAssertTrue(outlines.isEnabled, pass)
+            outlines.click()
+            XCTAssertTrue(waitForValue(canvas, containing: "rendered objects 1"), pass)
+            XCTAssertTrue(waitForLabel(selectionPath, containing: "Frame"), pass)
+            attachWindowScreenshot(application, named: "SF-U5 object outlines \(pass)")
+        }
         application.buttons["canvas.zoom.in"].click()
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.65)).scroll(byDeltaX: 80, deltaY: 0)
         // Virtual canvas AX objects remain bounded to the visible artboard;
@@ -12058,7 +12328,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         application.menuBars.menuBarItems["Edit"].click()
         XCTAssertFalse(application.menuItems["Undo"].isEnabled, "The source project's authoring history must not enter a new sample")
         application.typeKey(.escape, modifierFlags: [])
-        application.buttons["inspector.tab.layout"].click()
+        application.buttons["inspector.tab.properties"].click()
         attachWindowScreenshot(application, named: "Aurora packaged sample editable Home")
     }
 
@@ -12399,6 +12669,85 @@ final class SiteForgeLaunchTests: XCTestCase {
     }
 
     // SF-0201-003, SF-0201-006, SF-1505-006, SF-1605-006
+    // Lane C2 (Phase C, owner 2:11 PM, design S1): the Pages tab is a site source list
+    // (Website section, page groups, the active page's objects inline) and the Layers
+    // rows keep their flat contract on a static page (no bands, same row count).
+    @MainActor
+    func testNavigatorOutlineSiteSectionAndPageOutlineJourney() throws {
+        let application = launchScenario("workspace")
+        XCTAssertTrue(assertVisibleDesktopWindow(application))
+        selectShellTab("Pages", directIdentifier: "navigator.tab.pages", overflowIdentifier: "navigator.tab.overflow", in: application)
+        for identifier in ["navigator.site", "navigator.site.settings", "navigator.site.collections", "navigator.pages.group.pages"] {
+            XCTAssertTrue(application.descendants(matching: .any)[identifier].firstMatch.waitForExistence(timeout: 3), identifier)
+        }
+        let site = application.descendants(matching: .any)["navigator.site"].firstMatch
+        site.click()
+        XCTAssertTrue(waitForValue(site, containing: "Collapsed"))
+        XCTAssertFalse(application.descendants(matching: .any)["navigator.site.settings"].firstMatch.exists)
+        site.click()
+        XCTAssertTrue(application.descendants(matching: .any)["navigator.site.settings"].firstMatch.waitForExistence(timeout: 3))
+
+        componentMenu("Insert", "Insert Frame at Center", in: application)
+        XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 1", timeout: 5))
+        let outlineFrame = application.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "navigator.outline.node.", "Frame")).firstMatch
+        XCTAssertTrue(outlineFrame.waitForExistence(timeout: 3), "The active page shows its objects inline")
+
+        selectShellTab("Layers", directIdentifier: "navigator.tab.layers", overflowIdentifier: "navigator.tab.overflow", in: application)
+        let layerRows = application.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "navigator.layer."))
+        XCTAssertEqual(layerRows.count, 2)
+        XCTAssertFalse(application.descendants(matching: .any)["navigator.layers.band.body"].exists,
+                       "Pages without page flow have no bands")
+        let frameRow = application.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "navigator.layer.", "Frame")).firstMatch
+        XCTAssertTrue(frameRow.waitForExistence(timeout: 3))
+        XCTAssertTrue((frameRow.value as? String)?.contains("Level 1") == true)
+        attachWindowScreenshot(application, named: "Navigator outline site section and Layers")
+    }
+
+    // OD-080 part A4 (lane E1D): Collections > Import reads a fixture file through
+    // the DEBUG hook (-SiteForgeCollectionImportFixture) instead of the open panel,
+    // previews it, Cancel Import clears it, and Add to Draft + Apply commit it.
+    @MainActor
+    func testCollectionsImportFixtureAddToDraftApplyAndCancelJourney() throws {
+        let fixture = fixtureRoot.appendingPathComponent("collections-import-fixture.csv")
+        try Data("slug,title\nfirst-post,First post\nsecond-post,Second post\n".utf8).write(to: fixture, options: .atomic)
+        let application = launchScenario("workspace", extraArguments: ["-SiteForgeCollectionImportFixture", fixture.path])
+        XCTAssertTrue(assertVisibleDesktopWindow(application))
+        selectShellTab("Pages", directIdentifier: "navigator.tab.pages", overflowIdentifier: "navigator.tab.overflow", in: application)
+        let openCollections = application.descendants(matching: .any)["navigator.site.collections"].firstMatch
+        XCTAssertTrue(openCollections.waitForExistence(timeout: 3))
+        openCollections.click()
+        let newCollection = application.buttons["collections.empty.new"]
+        XCTAssertTrue(newCollection.waitForExistence(timeout: 5))
+        newCollection.click()
+        // The fifth segment of the pane picker (Import, or Import & Export once the export group lands).
+        let importSegment = application.descendants(matching: .any)["collections.pane"].firstMatch.radioButtons.element(boundBy: 4)
+        XCTAssertTrue(importSegment.waitForExistence(timeout: 3))
+        importSegment.click()
+        let choose = application.buttons["collections.import.choose"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 3))
+        choose.click()
+        let summary = application.staticTexts["collections.import.summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5), "The fixture is read without an open panel")
+        let summaryText = [summary.label, summary.value as? String ?? ""].joined(separator: " ")
+        XCTAssertTrue(summaryText.contains("Adds 2 items"), summaryText)
+        application.buttons["collections.import.cancel"].click()
+        XCTAssertFalse(application.staticTexts["collections.import.summary"].waitForExistence(timeout: 1),
+                       "Cancel Import clears the preview")
+        choose.click()
+        XCTAssertTrue(application.staticTexts["collections.import.summary"].waitForExistence(timeout: 5))
+        let add = application.buttons["collections.import.add"]
+        XCTAssertTrue(add.isEnabled)
+        add.click()
+        let apply = application.buttons["collections.apply"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 3))
+        attachWindowScreenshot(application, named: "OD-080 Collections import fixture in the draft")
+        apply.click()
+        let closed = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: apply)
+        wait(for: [closed], timeout: 5)
+    }
+
     @MainActor
     func testWorkspaceChromeUsesNativeMaterialWithoutInterceptingCanvasInput() throws {
         let application = launchScenario("workspace", extraArguments: [
@@ -13268,7 +13617,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             XCTAssertTrue(application.descendants(matching: .any)["shell.navigator"].exists)
             XCTAssertTrue(waitForHittable(application.buttons["navigator.tab.pages"]))
             if name == "larger-text" {
-                let design = application.buttons["inspector.tab.design"]
+                let design = application.buttons["inspector.tab.properties"]
                 XCTAssertTrue(waitForHittable(design))
                 let overflow = application.descendants(matching: .any)["inspector.tab.overflow"].firstMatch
                 if overflow.exists {
@@ -13289,7 +13638,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             XCTAssertLessThanOrEqual((navigatorTabs.map(\.frame.midY).max() ?? 0) -
                                      (navigatorTabs.map(\.frame.midY).min() ?? 0), 1,
                                      "Navigator destinations must remain on one visual row")
-            let inspectorTabs = ["design", "layout", "content", "interactions", "accessibility"].compactMap { name -> XCUIElement? in
+            let inspectorTabs = ["properties", "interactions", "accessibility"].compactMap { name -> XCUIElement? in
                 let element = application.buttons["inspector.tab.\(name)"]
                 return element.exists ? element : nil
             }

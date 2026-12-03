@@ -23,13 +23,17 @@ enum CanonicalGraphReferences {
             node.insertionStringProperty($0).flatMap(AssetID.init(uuidString:))
         } + node.properties.compactMap { property in
             guard CanonicalComponentMedia.overrideID(property.key.rawValue) != nil
-                    || SiteTranslationKey(rawValue: property.key.rawValue)?.field == .imageAssetID,
+                    || SiteTranslationKey(rawValue: property.key.rawValue)?.field == .imageAssetID
+                    // OD-141 (review R10-F4): an inner copy's image set by path travels too.
+                    || CanonicalComponentPaths.parse(property.key.rawValue).map({ CanonicalComponentPaths.kind(ofTyped: $0.typed) == .media }) == true,
                   case .string(let raw) = property.value else { return nil }
             return AssetID(uuidString: raw)
         }
     }
     static func tokens(_ node: DocumentNode) -> [ColorTokenID] {
         LocalColorTarget.allCases.compactMap { LocalColorTokenBinding.id(for: node, target: $0) }
+            // Review R10-F11: tokens a copy's per-instance appearance names (one-level and path form).
+            + CanonicalInstanceAppearance.tokenReferences(on: node)
     }
 }
 
@@ -63,7 +67,7 @@ enum CanonicalPageChrome {
             return .init(text: home.name, provenance: "Defaulted from Home page")
         }
         return .init(text: stored, provenance: stored.isEmpty
-            ? "No title source. Enter a title or set Site Name in Site Settings."
+            ? "No title source. Enter a title or set Site Name in Website Settings."
             : "Stored default title")
     }
     static func titleText(_ title: DocumentNode, in document: CanonicalDocument) -> String {
@@ -322,9 +326,55 @@ enum CanonicalPageFlow {
     static func isNavigationLink(_ node: DocumentNode) -> Bool { node.insertionProperty(memberKey)?.value == .boolean(true) }
     static func isManaged(_ node: DocumentNode) -> Bool { role(node) != nil || isNavigationLink(node) }
     static func padding(_ node: DocumentNode, breakpoint: ResponsiveBreakpoint, width: Double?) -> Double {
-        DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding
+        CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: breakpoint)
             ?? ResponsiveContainerLayoutResolver.value(for: .padding, node: node, breakpoint: breakpoint, viewportWidth: width)
                 .flatMap { if case .number(let value) = $0.0 { value } else { nil } } ?? 48
+    }
+    /// Lane U3/PBC (SF-0404, SF-0606): `validate` requires a Header/Footer with
+    /// navigation links to keep its inner spacing at the top and bottom plus
+    /// this navigation row at every breakpoint. The rule is written once here.
+    static let navigationRowMinimumHeight = 24.0
+    static func minimumNavigationOwnerHeight(_ node: DocumentNode, breakpoint: ResponsiveBreakpoint) -> Double {
+        2 * padding(node, breakpoint: breakpoint, width: pageWidth(breakpoint, nil)) + navigationRowMinimumHeight
+    }
+    /// The first breakpoint at which `node` is shorter than its floor; nil when
+    /// it has no navigation links or keeps the floor at every breakpoint.
+    static func navigationOwnerHeightShortfall(_ node: DocumentNode, in page: DocumentPage)
+        -> (breakpoint: ResponsiveBreakpoint, height: Double, minimum: Double)? {
+        guard !CanonicalPageChrome.links(owner: node, page: page).isEmpty else { return nil }
+        for breakpoint in ResponsiveBreakpoint.allCases {
+            let height = ResponsiveGeometryResolver.value(for: .height, node: node, breakpoint: breakpoint)?.0 ?? 0
+            let minimum = minimumNavigationOwnerHeight(node, breakpoint: breakpoint)
+            if !(height >= minimum) { return (breakpoint, height, minimum) }
+        }
+        return nil
+    }
+    /// The floor a height edit at `scope` must keep. Desktop's value is also the
+    /// height of every breakpoint without its own override, and each of those
+    /// is validated too. nil when no floor applies beyond one point.
+    static func minimumHeight(for node: DocumentNode, in page: DocumentPage,
+                              editing scope: ResponsiveBreakpoint) -> Double? {
+        guard role(node) != nil, !CanonicalPageChrome.links(owner: node, page: page).isEmpty else { return nil }
+        return ResponsiveBreakpoint.allCases.filter { breakpoint in
+            breakpoint == scope || (scope == .desktop
+                && ResponsiveGeometryResolver.value(for: .height, node: node, breakpoint: breakpoint)?.2 != .override(breakpoint))
+        }.map { minimumNavigationOwnerHeight(node, breakpoint: $0) }.max()
+    }
+    static func minimumHeightExplanation(_ node: DocumentNode, minimum: Double) -> String {
+        let name = role(node) == .footer ? "Footer" : "Header"
+        return "\(name) can't be shorter than \(GeometryInspectorNumberParser.format(minimum)) points: its inner spacing at the top "
+            + "and bottom plus a \(GeometryInspectorNumberParser.format(navigationRowMinimumHeight))-point navigation row. "
+            + "To make it shorter, reduce \(AuthoringLanguage.innerSpacing) first."
+    }
+    /// Lane PBC (owner 2026-12-01 12:52): raising Inner spacing hits the same
+    /// floor, so it is refused with this message instead of an invalid document.
+    static func innerSpacingExplanation(_ node: DocumentNode,
+                                        shortfall: (breakpoint: ResponsiveBreakpoint, height: Double, minimum: Double)) -> String {
+        let name = role(node) == .footer ? "Footer" : "Header"
+        return "This \(AuthoringLanguage.innerSpacing) needs a \(name) at least \(GeometryInspectorNumberParser.format(shortfall.minimum)) "
+            + "points tall at \(shortfall.breakpoint.title) (it is \(GeometryInspectorNumberParser.format(shortfall.height))): the spacing at "
+            + "the top and bottom plus a \(GeometryInspectorNumberParser.format(navigationRowMinimumHeight))-point navigation row. "
+            + "Make the \(name) taller first."
     }
     static func ordered(_ children: [DocumentNode]) -> [DocumentNode] {
         children.filter { role($0) == .header } + children.filter { role($0) == .body } + children.filter { role($0) == .footer }
@@ -380,7 +430,7 @@ enum CanonicalPageFlow {
             guard let frame = frames[node.id] else { return nil }
             let bottomPadding: Double
             if case .node(let parent) = node.parent, page.rootNodeIDs.contains(parent), let owner = byID[parent] {
-                bottomPadding = DesignBoxStyleCommandRegistry.resolvedStyle(for: owner)?.padding ?? 0
+                bottomPadding = CanonicalInnerSpacing.contentBoxPadding(owner, breakpoint: .desktop) ?? 0
             } else { bottomPadding = 0 }
             return frame.frame.maxY + bottomPadding
         }.reduce(900, max)
@@ -464,7 +514,7 @@ enum CanonicalPageFlow {
         for node in page.nodes {
             let metadata = node.properties.filter { $0.key.rawValue.hasPrefix(namespace) || $0.key.rawValue.hasPrefix(navigationNamespace) }
             guard !metadata.isEmpty else { continue }
-            guard page.role != .componentDefinition,
+            guard page.role.allowsPageFlow,
                   metadata.allSatisfy({ $0.origin == .authored || $0.origin == .defaulted }),
                   Set(metadata.map(\.key.rawValue)).isSubset(of: [roleKey, memberKey, hamburgerKey, alignmentKey]) else {
                 throw ModelValidationError.invalidSemanticElementState
@@ -498,13 +548,8 @@ enum CanonicalPageFlow {
                       CanonicalPageChrome.links(owner: node, page: page).count <= maximumLinks else {
                     throw ModelValidationError.invalidSemanticElementState
                 }
-                if !CanonicalPageChrome.links(owner: node, page: page).isEmpty {
-                    for breakpoint in ResponsiveBreakpoint.allCases {
-                        let height = ResponsiveGeometryResolver.value(for: .height, node: node, breakpoint: breakpoint)?.0 ?? 0
-                        guard height >= 2 * padding(node, breakpoint: breakpoint, width: pageWidth(breakpoint, nil)) + 24 else {
-                            throw ModelValidationError.invalidSemanticElementState
-                        }
-                    }
+                if navigationOwnerHeightShortfall(node, in: page) != nil {
+                    throw ModelValidationError.invalidSemanticElementState
                 }
             } else {
                 guard metadata.count == 1, isNavigationLink(node), node.kind == .link,
@@ -683,10 +728,10 @@ struct CanonicalFlowGradient: Equatable, Sendable {
     var response: Double
     var returnSeconds: Double
     var isValid: Bool {
-        radius.isFinite && (24...1_200).contains(radius)
-            && strength.isFinite && (0...1).contains(strength)
-            && response.isFinite && (0.5...30).contains(response)
-            && returnSeconds.isFinite && (0.1...5).contains(returnSeconds)
+        radius.isFinite && Self.radiusRange.contains(radius)
+            && strength.isFinite && Self.strengthRange.contains(strength)
+            && response.isFinite && Self.responseRange.contains(response)
+            && returnSeconds.isFinite && Self.returnSecondsRange.contains(returnSeconds)
     }
     var properties: [String: PropertyValue] {
         [Self.namespace + "enabled": .boolean(enabled), Self.namespace + "radius": .number(radius),
@@ -2572,9 +2617,11 @@ enum CanonicalFormSelectOptions {
     /// Page duplication owns all nested canonical identity remapping. Option
     /// labels and submitted values are intentional content; only option IDs
     /// are regenerated so a later reorder/delete cannot alias the source page.
-    static func remappingStableIDs(in value: String) throws -> String {
+    /// `newID` maps each old option ID to its new one (ADR-0165 deterministic
+    /// output clones); the default allocates fresh random IDs as before.
+    static func remappingStableIDs(in value: String, newID: (UUID) -> UUID = { _ in UUID() }) throws -> String {
         try encode(try decode(value).map { option in
-            .init(label: option.label, value: option.value)
+            .init(id: FormOptionID(newID(option.id.rawValue)), label: option.label, value: option.value)
         })
     }
 
@@ -2693,9 +2740,10 @@ enum CanonicalFluidValueCodec {
               target.accepts(value.maximum) else { throw ModelValidationError.invalidFluidValueState }
         return value
     }
-    static func remappingStableID(in raw: String, target: FluidValueTarget) throws -> String {
+    static func remappingStableID(in raw: String, target: FluidValueTarget,
+                                  newID: (UUID) -> UUID = { _ in UUID() }) throws -> String {
         let value = try decode(raw, target: target)
-        return try encode(.init(minimum: value.minimum, preferred: value.preferred,
+        return try encode(.init(id: FluidValueID(newID(value.id.rawValue)), minimum: value.minimum, preferred: value.preferred,
                                 maximum: value.maximum, curve: value.curve), target: target)
     }
     static func value(for target: FluidValueTarget, node: DocumentNode) -> (CanonicalFluidValue, PropertyOrigin)? {
@@ -2800,6 +2848,32 @@ enum PageRole: String, Codable, Equatable, Sendable {
     case standard
     /// A reusable node graph, never a website route.
     case componentDefinition
+    /// ADR-0165: the shared site header and footer graph (at most one per
+    /// document, schema 28), never a website route.
+    case siteChrome
+}
+
+extension PageRole {
+    /// Home, standard and Not Found pages: the pages a website publishes
+    /// (routes, sitemap, Pages list, navigation). Component definitions and
+    /// the site chrome graph live in `pages` but are never routes. Use this
+    /// instead of a raw "not a component definition" comparison
+    /// (ArchitectureBoundaryTests ratchets those).
+    var isWebsiteRoute: Bool {
+        switch self {
+        case .home, .notFound, .standard: true
+        case .componentDefinition, .siteChrome: false
+        }
+    }
+
+    /// Page-flow (Header/Section/Footer) metadata is allowed on website pages
+    /// and on the site chrome graph, never inside component definitions.
+    var allowsPageFlow: Bool {
+        switch self {
+        case .home, .notFound, .standard, .siteChrome: true
+        case .componentDefinition: false
+        }
+    }
 }
 
 enum PageProvenance: String, Codable, Equatable, Sendable {
@@ -4224,7 +4298,12 @@ enum CanonicalComponentReference {
                   // OD-033: a copy's variant choices, and variant overrides on
                   // an instance placed inside a definition.
                   || CanonicalComponentVariants.isChoiceKey($0.key.rawValue)
-                  || CanonicalComponentVariants.isOverrideKey($0.key.rawValue) }),
+                  || CanonicalComponentVariants.isOverrideKey($0.key.rawValue)
+                  // OD-141 (schema 29): nested override paths; their grammar
+                  // and values are checked by `CanonicalComponentPaths.validate`.
+                  || CanonicalComponentPaths.isPathKey($0.key.rawValue)
+                  // ADR-0168 §B (schema 29): per-instance appearance groups.
+                  || CanonicalInstanceAppearance.isAppearanceKey($0.key.rawValue) }),
               definitionID(for: node) != nil else {
             // Children are supplied slot content; `validateContent` owns them.
             throw ModelValidationError.invalidComponentReference
@@ -4328,7 +4407,9 @@ struct CanonicalComponentGraph: Equatable, Sendable {
     /// or indirectly (definitions in document order). Preview, Browser Preview
     /// and export apply the same recovery checks to all of them.
     static func outputInstances(in document: CanonicalDocument) -> [DocumentNode] {
-        let pageInstances = document.websitePages.flatMap(\.nodes).filter { $0.kind == .component }
+        // ADR-0165: instances in the shared site header/footer are output too.
+        let pageInstances = document.pages.filter { $0.role.isWebsiteRoute || $0.role == .siteChrome }
+            .flatMap(\.nodes).filter { $0.kind == .component }
         let used = CanonicalComponentGraph(document: document)
             .dependencyClosure(of: Set(pageInstances.compactMap(CanonicalComponentReference.definitionID)))
         return pageInstances + document.componentDefinitions.filter { used.contains($0.id) }
@@ -5688,7 +5769,10 @@ enum CanonicalComponentVariants {
     /// reference could dangle after copy or import.
     static func isVariantCapable(_ key: String) -> Bool {
         if ["layout.x", "layout.y", "layout.width", "layout.height", "hidden", "content.text",
-            CanonicalLinkTarget.labelKey].contains(key) { return true }
+            CanonicalLinkTarget.labelKey,
+            // OD-167 (review R10-F2): Inner spacing took over the Design content
+            // padding, which a variant could change (owner/Codex to confirm).
+            CanonicalInnerSpacing.paddingKey].contains(key) { return true }
         guard key.hasPrefix("style.") else { return false }
         return !key.hasPrefix(CanonicalReusableStyleIndex.namespace)
             && !key.hasPrefix(LocalColorTokenBinding.prefix)
@@ -5829,7 +5913,11 @@ enum CanonicalComponentVariants {
         var copy = node
         copy.properties.removeAll { property in
             let key = property.key.rawValue
-            return isOverrideKey(key) || (!keepingMetadata && isMetadataKey(key))
+            // OD-142 (review R10-F1): a variant's text translations sit beside its
+            // overrides and go with them; a resolved variant has no override left
+            // to translate, so keeping them made every definition with one invalid.
+            return isOverrideKey(key) || CanonicalVariantTranslations.isScopedKey(key)
+                || (!keepingMetadata && isMetadataKey(key))
         }
         guard !overrides.isEmpty else { return copy }
         for target in targets {
@@ -6460,7 +6548,7 @@ enum CanonicalComponentOverrides {
 
 extension CanonicalDocument {
     var componentDefinitions: [DocumentPage] { pages.filter { $0.role == .componentDefinition } }
-    var websitePages: [DocumentPage] { pages.filter { $0.role != .componentDefinition } }
+    var websitePages: [DocumentPage] { pages.filter { $0.role.isWebsiteRoute } }
 }
 
 enum BlankProjectDefaults {
@@ -7223,7 +7311,9 @@ enum CanonicalBoxStyleNamespaceValidator {
     ]
     private static let shadowEnabledKey = "shadow.enabled"
     private static let radiusKey = "radius.uniform"
-    private static let paddingKey = "padding.uniform"
+    /// OD-167: `padding.uniform` moved to `layout.padding` (schema 29) and is
+    /// refused here; this closed marker keeps the content-box behavior.
+    private static let contentBoxKey = "contentBox"
     private static let clipKey = "clip.content"
     private static let contentBoxKinds: Set<NodeKind> = [.frame, .section]
 
@@ -7233,7 +7323,7 @@ enum CanonicalBoxStyleNamespaceValidator {
         guard supportedKinds.contains(node.kind) else { throw ModelValidationError.invalidBoxStyleState }
         let suffixes = owned.map { String($0.key.rawValue.dropFirst(root.count)) }
         guard Set(suffixes).count == suffixes.count else { throw ModelValidationError.invalidBoxStyleState }
-        let allowed = borderKeys.union(shadowKeys).union([shadowEnabledKey, radiusKey, paddingKey, clipKey])
+        let allowed = borderKeys.union(shadowKeys).union([shadowEnabledKey, radiusKey, contentBoxKey, clipKey])
         guard Set(suffixes).isSubset(of: allowed) else { throw ModelValidationError.invalidBoxStyleState }
         let values = Dictionary(uniqueKeysWithValues: owned.map { (String($0.key.rawValue.dropFirst(root.count)), $0.value) })
         if !borderKeys.isDisjoint(with: suffixes) {
@@ -7245,8 +7335,10 @@ enum CanonicalBoxStyleNamespaceValidator {
         if let value = values[radiusKey] {
             guard case .number(let radius) = value, radius.isFinite, (0...10_000).contains(radius) else { throw ModelValidationError.invalidBoxStyleState }
         }
-        if let value = values[paddingKey] {
-            guard contentBoxKinds.contains(node.kind), case .number(let padding) = value,
+        if let value = values[contentBoxKey] {
+            let spacing = node.properties.filter { $0.key.rawValue == CanonicalInnerSpacing.paddingKey }
+            guard contentBoxKinds.contains(node.kind), value == .boolean(true), spacing.count == 1,
+                  case .number(let padding) = spacing[0].value,
                   padding.isFinite, (0...10_000).contains(padding) else { throw ModelValidationError.invalidBoxStyleState }
         }
         if let value = values[clipKey] {
@@ -7276,6 +7368,188 @@ enum CanonicalBoxStyleNamespaceValidator {
                 throw ModelValidationError.invalidBoxStyleState
             }
         }
+    }
+}
+
+// MARK: - OD-167 inner spacing: one value (document schema 29)
+
+/// OD-167 (owner 2026-12-01 3:55 PM, Option A). Inner spacing has one store,
+/// `layout.padding` (with its breakpoint overrides and fluid value as
+/// before). A Frame or Section that used the former Design content padding
+/// (`style.box.v1.padding.uniform`, schema 28 and older) carries the closed
+/// marker `style.box.v1.contentBox` = true, which keeps that behavior
+/// exactly: the object is a content box (a laid-out Frame, static CSS
+/// padding, natural-flow padding) and its inner spacing is one value at every
+/// breakpoint (the base `layout.padding`; breakpoint overrides and fluid
+/// padding are not applied to a content box, as they never were to box
+/// padding). Every reader asks `contentBoxPadding(_:breakpoint:)`.
+/// Reusable style definitions never carried padding
+/// (`CanonicalReusableBoxAppearance.fields`), so nothing moves from them.
+enum CanonicalInnerSpacing {
+    static let documentSchema = 29
+    static let contentBoxKey = "style.box.v1.contentBox"
+    static let legacyBoxPaddingKey = "style.box.v1.padding.uniform"
+    static let paddingKey = "layout.padding"
+    static let contentBoxKinds: Set<NodeKind> = [.frame, .section]
+    static let oneValueNote = "Inner spacing is the same at every screen size for this object."
+
+    static func isContentBox(_ node: DocumentNode) -> Bool {
+        contentBoxKinds.contains(node.kind) && node.insertionProperty(contentBoxKey)?.value == .boolean(true)
+    }
+
+    /// The inner spacing `node` lays its content out with as a content box,
+    /// or nil when it is not one (the drop-in for the former box padding).
+    /// `breakpoint` is part of the question every reader asks; a content box
+    /// has one value at every breakpoint.
+    static func contentBoxPadding(_ node: DocumentNode, breakpoint: ResponsiveBreakpoint) -> Double? {
+        guard isContentBox(node), let value = node.insertionNumberProperty(paddingKey),
+              value.isFinite, (0...10_000).contains(value) else { return nil }
+        return value
+    }
+
+    /// The marker and variant-scoped Inner spacing first appeared in schema 29.
+    static func requiresCurrentSchema(_ key: String) -> Bool {
+        key == contentBoxKey || (CanonicalComponentVariants.isOverrideKey(key)
+            && (key.hasSuffix("." + contentBoxKey) || key.hasSuffix("." + paddingKey)))
+    }
+
+    /// The marker's stable property ID: the same upgrade gives the same ID.
+    static func contentBoxPropertyID(for node: NodeID) -> PropertyID {
+        PropertyID(DocumentPage.deterministicUUID(namespace: node.rawValue, label: "inner-spacing.content-box"))
+    }
+
+    static func spacingText(_ value: Double) -> String {
+        value.rounded() == value && abs(value) < 1_000_000 ? String(Int(value)) : String(value)
+    }
+
+    /// Schema 28 and older: moves every box padding into `layout.padding`
+    /// and returns one line per converted value (a dropped value, or a
+    /// lossless variant conversion, review R21-F5).
+    static func migrateLegacyBoxPadding(in document: inout CanonicalDocument) -> [String] {
+        var conversions: [String] = []
+        for index in document.pages.indices {
+            conversions += migrateLegacyBoxPadding(&document.pages[index].nodes)
+        }
+        return conversions
+    }
+
+    /// Review R10-F2 (OD-167, schema 28 and older): a variant could change or
+    /// remove the former Design content padding (every `style.*` key was
+    /// variant-capable). Each such variant key follows the base rule, so the
+    /// variant keeps its layout and the upgraded definition validates:
+    /// `override.<t>.…padding.uniform = P` becomes the variant's inner spacing
+    /// `override.<t>.layout.padding = P` (plus a variant marker when the base
+    /// does not become a content box); `unset.<t>.…padding.uniform` becomes
+    /// `unset.<t>.style.box.v1.contentBox`, and the inner spacing the base takes
+    /// from its box value is removed for that variant (a defaulted structural
+    /// value comes back instead). An unset without a base box changed nothing
+    /// and is dropped. One conversions line per converted key. Runs before the
+    /// base node is converted; a malformed value is left for validation.
+    static func migrateLegacyVariantBoxPadding(_ node: inout DocumentNode) -> [String] {
+        let suffix = "." + legacyBoxPaddingKey
+        guard contentBoxKinds.contains(node.kind), node.insertionProperty(contentBoxKey) == nil,
+              node.properties.contains(where: { property in
+                  CanonicalComponentVariants.isOverrideKey(property.key.rawValue) && property.key.rawValue.hasSuffix(suffix)
+              }) else { return [] }
+        let legacy = node.properties.filter { $0.key.rawValue == legacyBoxPaddingKey }
+        let containers = node.properties.filter { $0.key.rawValue == paddingKey }
+        // The base becomes a content box exactly when `migrateLegacyBoxPadding` converts it.
+        var baseBecomesContentBox = false
+        if legacy.count == 1, containers.count <= 1, case .number(let box)? = legacy.first?.value,
+           box.isFinite, (0...10_000).contains(box) {
+            baseBecomesContentBox = true
+        }
+        var defaultedContainer: Double?
+        var authoredContainer = false
+        if let container = containers.first {
+            if case .number(let value) = container.value, value.isFinite, (0...10_000).contains(value) {
+                if container.origin == .defaulted { defaultedContainer = value } else { authoredContainer = true }
+            } else {
+                baseBecomesContentBox = false
+            }
+        }
+        let namespace = node.id.rawValue
+        let name = node.name
+        var lines: [String] = []
+        var added: [NodeProperty] = []
+        var dropped = Set<Int>()
+        for index in node.properties.indices {
+            let raw = node.properties[index].key.rawValue
+            guard CanonicalComponentVariants.isOverrideKey(raw), raw.hasSuffix(suffix) else { continue }
+            let head = String(raw.dropLast(suffix.count))
+            if head.hasPrefix(CanonicalComponentVariants.overridePrefix) {
+                guard case .number(let value) = node.properties[index].value else { continue }
+                node.properties[index].key = PropertyKey(rawValue: head + "." + paddingKey)
+                if !baseBecomesContentBox {
+                    added.append(NodeProperty(id: variantPropertyID(namespace, head + ".content-box"),
+                                              key: PropertyKey(rawValue: head + "." + contentBoxKey),
+                                              value: .boolean(true), origin: .authored))
+                }
+                lines.append("Node \(name): a variant's Design padding \(spacingText(value)) is now its inner spacing")
+            } else if !baseBecomesContentBox {
+                dropped.insert(index)
+            } else {
+                node.properties[index].key = PropertyKey(rawValue: head + "." + contentBoxKey)
+                if let defaulted = defaultedContainer {
+                    let target = String(head.dropFirst(CanonicalComponentVariants.unsetPrefix.count))
+                    added.append(NodeProperty(id: variantPropertyID(namespace, head + ".inner-spacing"),
+                                              key: PropertyKey(rawValue: CanonicalComponentVariants.overridePrefix + target + "." + paddingKey),
+                                              value: .number(defaulted), origin: .authored))
+                } else if !authoredContainer {
+                    added.append(NodeProperty(id: variantPropertyID(namespace, head + ".inner-spacing"),
+                                              key: PropertyKey(rawValue: head + "." + paddingKey),
+                                              value: .boolean(true), origin: .authored))
+                }
+                lines.append("Node \(name): a variant without Design padding no longer uses a content box")
+            }
+        }
+        if !dropped.isEmpty {
+            let kept = node.properties.indices.filter { !dropped.contains($0) }.map { node.properties[$0] }
+            node.properties = kept
+        }
+        node.properties += added
+        return lines
+    }
+
+    /// Stable IDs for properties the variant conversion adds (same upgrade, same IDs).
+    private static func variantPropertyID(_ namespace: UUID, _ label: String) -> PropertyID {
+        PropertyID(DocumentPage.deterministicUUID(namespace: namespace, label: "inner-spacing.variant:" + label))
+    }
+
+    /// Box only (or a structural default): `layout.padding` = the box value
+    /// + marker. Both equal: the box key goes, marker added. Both differ: the
+    /// container value is kept, the box value dropped, marker added and the
+    /// change reported. Container only: unchanged. A malformed or duplicated
+    /// legacy value is left in place, so validation refuses it as before.
+    static func migrateLegacyBoxPadding(_ nodes: inout [DocumentNode]) -> [String] {
+        var conversions: [String] = []
+        for index in nodes.indices {
+            conversions += migrateLegacyVariantBoxPadding(&nodes[index])
+            let node = nodes[index]
+            let legacy = node.properties.filter { $0.key.rawValue == legacyBoxPaddingKey }
+            let containers = node.properties.filter { $0.key.rawValue == paddingKey }
+            guard legacy.count == 1, let stored = legacy.first, containers.count <= 1,
+                  contentBoxKinds.contains(node.kind), node.insertionProperty(contentBoxKey) == nil,
+                  case .number(let box) = stored.value, box.isFinite, (0...10_000).contains(box) else { continue }
+            var properties = node.properties.filter { $0.key.rawValue != legacyBoxPaddingKey }
+            if let container = containers.first {
+                guard case .number(let kept) = container.value, kept.isFinite, (0...10_000).contains(kept),
+                      let containerIndex = properties.firstIndex(where: { $0.key.rawValue == paddingKey }) else { continue }
+                if container.origin == .defaulted {
+                    properties[containerIndex].value = .number(box)
+                    properties[containerIndex].origin = stored.origin
+                } else if kept != box {
+                    conversions.append("Node \(node.name): inner spacing \(spacingText(box)) dropped, kept \(spacingText(kept))")
+                }
+            } else {
+                properties.append(NodeProperty(id: stored.id, key: PropertyKey(rawValue: paddingKey),
+                                               value: .number(box), origin: stored.origin))
+            }
+            properties.append(NodeProperty(id: contentBoxPropertyID(for: node.id),
+                key: PropertyKey(rawValue: contentBoxKey), value: .boolean(true), origin: .authored))
+            nodes[index].properties = properties
+        }
+        return conversions
     }
 }
 
@@ -7547,11 +7821,11 @@ extension CanonicalDocument {
     func validate(checkpoint: () throws -> Void = {}) throws {
         try checkpoint()
         guard revision < UInt64.max else { throw ModelValidationError.revisionNotIncrementable }
-        guard pages.contains(where: { $0.role != .componentDefinition }) else { throw ModelValidationError.emptyPageList }
+        guard pages.contains(where: { $0.role.isWebsiteRoute }) else { throw ModelValidationError.emptyPageList }
         guard Set(pages.map(\.id)).count == pages.count else {
             throw ModelValidationError.duplicatePageID
         }
-        let websitePages = pages.filter { $0.role != .componentDefinition }
+        let websitePages = pages.filter { $0.role.isWebsiteRoute }
         guard Set(websitePages.map(\.route)).count == websitePages.count else {
             throw ModelValidationError.duplicatePageRoute
         }
@@ -7572,7 +7846,7 @@ extension CanonicalDocument {
               colorTokens.allSatisfy(\.isValid) else { throw ModelValidationError.invalidColorToken }
 
         if let websiteMetadata {
-            let websitePages = Set(pages.filter { $0.role != .componentDefinition }.map(\.id))
+            let websitePages = Set(pages.filter { $0.role.isWebsiteRoute }.map(\.id))
             guard websiteMetadata.isValid,
                   websiteMetadata.pages.count <= websitePages.count,
                   websiteMetadata.pages.allSatisfy({ websitePages.contains($0.pageID) }) else {
@@ -7653,6 +7927,8 @@ extension CanonicalDocument {
         _ = try CanonicalReusableStyleIndex(document: self)
         if let violation = CanonicalComponentGraph(document: self).violation { throw violation.validationError }
         try CanonicalComponentSlot.validateContent(in: self)
+        // ADR-0165: the site chrome graph and every page's Site setting.
+        try CanonicalSiteChrome.validate(self)
         let fluidValueIDs = pages.flatMap(\.nodes).flatMap { node in
             FluidValueTarget.allCases.compactMap {
                 CanonicalFluidValueCodec.value(for: $0, node: node)?.0.id
@@ -7691,7 +7967,7 @@ private extension DocumentPage {
             throw ModelValidationError.invalidPageName
         }
         let routeValue = route.rawValue
-        guard role == .componentDefinition ? routeValue.isEmpty : (routeValue.first == "/" && !routeValue.contains("?") && !routeValue.contains("#") &&
+        guard !role.isWebsiteRoute ? routeValue.isEmpty : (routeValue.first == "/" && !routeValue.contains("?") && !routeValue.contains("#") &&
               !routeValue.contains("//") &&
               (routeValue == "/" || !routeValue.hasSuffix("/"))) else {
             throw ModelValidationError.invalidPageRoute
@@ -7827,9 +8103,11 @@ private extension DocumentPage {
             _ = try CanonicalGlassSurface.resolve(node)
             _ = try CanonicalMotion.resolve(node)
             _ = try CanonicalEventGraph.resolve(node)
-            try CanonicalPageState.validate(node, isPageRoot: role != .componentDefinition && rootNodeIDs.count == 1
+            try CanonicalPageState.validate(node, isPageRoot: role.isWebsiteRoute && rootNodeIDs.count == 1
                 && node.id == rootNodeIDs[0] && node.parent == .page(id) && node.kind == .frame)
             try CanonicalBoxStyleNamespaceValidator.validate(node)
+            try CanonicalComponentPaths.validate(node)
+            try CanonicalInstanceAppearance.validate(node)
             try CanonicalSizingNamespaceValidator.validate(node)
             if case .node(let parentID) = node.parent, let parent = nodesByID[parentID],
                [.stack, .grid, .section].contains(parent.kind) {
@@ -7854,6 +8132,7 @@ private extension DocumentPage {
             try CanonicalImageNamespaceValidator.validate(node)
             try CanonicalImageFill.validate(node)
             try CanonicalTranslations.validate(node, assetIDs: assetIDs)
+            try CanonicalPageTranslations.validate(node, isPageRoot: CanonicalPageTranslations.isRoot(node, of: self))
             try CanonicalResponsiveGeometryNamespaceValidator.validate(node)
             try CanonicalResponsiveContainerNamespaceValidator.validate(node)
             try CanonicalResponsiveVisibilityNamespaceValidator.validate(node)
@@ -8128,7 +8407,13 @@ struct SiteExpressionSchema: Equatable, Sendable {
 /// The values one evaluation reads. Absent paths are missing.
 struct SiteExpressionContext: Equatable, Sendable {
     var values: [String: SiteExpressionValue]
-    init(_ values: [String: SiteExpressionValue] = [:]) { self.values = values }
+    /// OD-091 (ADR-0167): the output language's formats for `formatDate`,
+    /// `format` and `formatNumber`; English (the pre-OD-091 strings) by default.
+    var formats: SiteValueFormats
+    init(_ values: [String: SiteExpressionValue] = [:], formats: SiteValueFormats = .english) {
+        self.values = values
+        self.formats = formats
+    }
     subscript(path path: String) -> SiteExpressionValue { values[path] ?? .missing }
 }
 
@@ -8271,6 +8556,7 @@ enum SiteExpressionEngine {
         "endsWith(text, text) → true or false",
         "format(number, decimals) → text",
         "formatDate(date, \"iso\" | \"short\" | \"medium\" | \"long\" | \"dayMonthYear\" | \"year\") → text",
+        "formatNumber(number, decimals) → text",
         "if(condition, then, else) → value",
         "isEmpty(value) → true or false",
         "length(text) → number",
@@ -8450,7 +8736,7 @@ enum SiteExpressionEngine {
                 try expect([.number])
             }
             return .number
-        case "format":
+        case "format", "formatNumber":
             try expect([.number, .number])
             try requireWholeNumberLiteral(arguments[1], in: 0...10, function: name)
             return .text
@@ -8971,8 +9257,13 @@ private struct SiteExpressionEvaluator {
             let scale = pow(10.0, Double(values.count > 1 ? Self.wholeNumber(values[1]) : 0))
             return checkedNumber((number * scale).rounded(.toNearestOrAwayFromZero) / scale, at: range)
         case "format":
+            // OD-091: the output language's decimal mark, no grouping (English unchanged).
             guard case .number(let number) = values[0] else { return .missing }
-            return checkedText(String(format: "%.\(Self.wholeNumber(values[1]))f", number), at: range)
+            return checkedText(context.formats.decimalText(number, decimals: Self.wholeNumber(values[1])), at: range)
+        case "formatNumber":
+            // OD-091: grouped, with the output language's separators.
+            guard case .number(let number) = values[0], number.isFinite else { return .missing }
+            return checkedText(context.formats.groupedText(number, decimals: Self.wholeNumber(values[1])), at: range)
         case "abs":
             guard case .number(let number) = values[0] else { return .missing }
             return .number(Swift.abs(number))
@@ -9014,7 +9305,8 @@ private struct SiteExpressionEvaluator {
             return .date(date)
         case "formatDate":
             guard case .date(let date) = values[0] else { return .missing }
-            return .text(Self.formatted(date, style: Self.text(values[1])))
+            // OD-091: the output language's month names and date order.
+            return .text(context.formats.format(date, style: Self.text(values[1])))
         case "year", "month", "day":
             guard case .date(let date) = values[0] else { return .missing }
             return .number(Double(name == "year" ? date.year : (name == "month" ? date.month : date.day)))
@@ -9088,16 +9380,9 @@ private struct SiteExpressionEvaluator {
         return value
     }
 
+    /// The English strings (pre-OD-091); `SiteValueFormats.english` reproduces them.
     static func formatted(_ date: SiteExpressionDate, style: String) -> String {
-        let month = SiteExpressionDate.monthNames[date.month - 1]
-        switch style {
-        case "short": return "\(date.month)/\(date.day)/\(date.year)"
-        case "medium": return "\(month.prefix(3)) \(date.day), \(date.year)"
-        case "long": return "\(month) \(date.day), \(date.year)"
-        case "dayMonthYear": return "\(date.day) \(month) \(date.year)"
-        case "year": return String(date.year)
-        default: return date.iso
-        }
+        SiteValueFormats.english.format(date, style: style)
     }
 }
 
@@ -9371,7 +9656,7 @@ enum CanonicalLocalization {
         }
         // Critical invariant: a language's addresses can never collide with an
         // authored page address.
-        let websitePages = pages.filter { $0.role != .componentDefinition }
+        let websitePages = pages.filter { $0.role.isWebsiteRoute }
         for locale in localization.locales where locale.id != localization.defaultLocaleID && SiteLocaleCode.isValid(locale.code) {
             let prefix = "/" + SiteLocaleCode.routeSegment(locale.code)
             for page in websitePages {
@@ -9670,6 +9955,488 @@ struct SiteTranslationKey: Hashable, Sendable {
     var rawValue: String { Self.namespace + localeID.description + "." + field.rawValue }
 }
 
+
+/// OD-142 (owner 2026-12-01 3:47 PM, amendment of ADR-0087, schema 29): the
+/// translation of text a component variant overrides. It is stored beside
+/// the override on the definition node as
+/// `locale.translation.v1.<localeID>.variant.<target>.text`, where `<target>`
+/// is `CanonicalVariantTarget.keySegment`. The `override.` scope is reserved
+/// for OD-090 part 2 (instance and path text) and refused until it lands.
+struct SiteVariantTranslationKey: Hashable, Sendable {
+    static let variantScope = "variant."
+    static let reservedOverrideScope = "override."
+    let localeID: SiteLocaleID
+    let target: CanonicalVariantTarget
+
+    init(localeID: SiteLocaleID, target: CanonicalVariantTarget) {
+        self.localeID = localeID
+        self.target = target
+    }
+
+    init?(rawValue: String) {
+        guard rawValue.hasPrefix(SiteTranslationKey.namespace) else { return nil }
+        let rest = rawValue.dropFirst(SiteTranslationKey.namespace.count)
+        guard let dot = rest.firstIndex(of: ".") else { return nil }
+        let rawID = String(rest[..<dot])
+        let scoped = rest[rest.index(after: dot)...]
+        guard let id = SiteLocaleID(uuidString: rawID), id.description == rawID,
+              scoped.hasPrefix(Self.variantScope) else { return nil }
+        let afterScope = scoped.dropFirst(Self.variantScope.count)
+        guard let end = afterScope.firstIndex(of: ".") else { return nil }
+        let segment = String(afterScope[..<end])
+        guard String(afterScope[afterScope.index(after: end)...]) == SiteTranslationField.text.rawValue,
+              let target = CanonicalVariantTarget.parse(segment), target.keySegment == segment else { return nil }
+        self.init(localeID: id, target: target)
+    }
+
+    var rawValue: String {
+        SiteTranslationKey.namespace + localeID.description + "." + Self.variantScope + target.keySegment
+            + "." + SiteTranslationField.text.rawValue
+    }
+}
+
+/// OD-142 rules, read access, fallback and output. Resolution uses the same
+/// chain as base translations: the language's own variant translation, then
+/// its fallback languages', then the variant's default-language text (and
+/// the report lists it as missing).
+enum CanonicalVariantTranslations {
+    static let documentSchema = 29
+
+    /// A translation key with a scope (the variant scope or the reserved one).
+    static func isScopedKey(_ raw: String) -> Bool {
+        guard raw.hasPrefix(SiteTranslationKey.namespace) else { return false }
+        let rest = raw.dropFirst(SiteTranslationKey.namespace.count)
+        guard let dot = rest.firstIndex(of: ".") else { return false }
+        let scoped = rest[rest.index(after: dot)...]
+        return scoped.hasPrefix(SiteVariantTranslationKey.variantScope)
+            || scoped.hasPrefix(SiteVariantTranslationKey.reservedOverrideScope)
+    }
+
+    static func uses(_ pages: [DocumentPage]) -> Bool {
+        pages.contains { page in page.nodes.contains { node in node.properties.contains { isScopedKey($0.key.rawValue) } } }
+    }
+
+    static func translations(on node: DocumentNode) -> [(key: SiteVariantTranslationKey, property: NodeProperty)] {
+        node.properties.compactMap { property in
+            SiteVariantTranslationKey(rawValue: property.key.rawValue).map { (key: $0, property: property) }
+        }
+    }
+
+    /// The variant override that holds `target`'s text on `node`.
+    static func overrideKey(_ target: CanonicalVariantTarget, on node: DocumentNode) -> String? {
+        SiteTranslationField.text.baseKey(for: node.kind).map { CanonicalComponentVariants.overrideKey(target, $0) }
+    }
+
+    static func overriddenText(_ target: CanonicalVariantTarget, on node: DocumentNode) -> String? {
+        guard let key = overrideKey(target, on: node) else { return nil }
+        return node.insertionStringProperty(key)
+    }
+
+    /// The variant targets whose text `node` overrides, in property order.
+    static func textTargets(on node: DocumentNode) -> [CanonicalVariantTarget] {
+        guard let base = SiteTranslationField.text.baseKey(for: node.kind) else { return [] }
+        let prefix = CanonicalComponentVariants.overridePrefix, suffix = "." + base
+        return node.properties.compactMap { property in
+            let raw = property.key.rawValue
+            guard raw.hasPrefix(prefix), raw.hasSuffix(suffix), raw.count > prefix.count + suffix.count,
+                  case .string = property.value else { return nil }
+            let segment = String(raw.dropFirst(prefix.count).dropLast(suffix.count))
+            guard let target = CanonicalVariantTarget.parse(segment), target.keySegment == segment else { return nil }
+            return target
+        }
+    }
+
+    static func value(for localeID: SiteLocaleID, target: CanonicalVariantTarget, on node: DocumentNode) -> String? {
+        node.insertionStringProperty(SiteVariantTranslationKey(localeID: localeID, target: target).rawValue)
+    }
+
+    /// Each key parses (the reserved scope does not), sits beside a text
+    /// override for its target, and holds an authored text within limits.
+    static func validate(_ node: DocumentNode) throws {
+        let owned = node.properties.filter { isScopedKey($0.key.rawValue) }
+        guard !owned.isEmpty else { return }
+        guard owned.count <= CanonicalComponentVariants.maximumOverrides else { throw ModelValidationError.invalidTranslation }
+        for property in owned {
+            guard let key = SiteVariantTranslationKey(rawValue: property.key.rawValue), property.origin == .authored,
+                  overriddenText(key.target, on: node) != nil,
+                  case .string(let value) = property.value,
+                  CanonicalTranslations.isValid(value, for: .text, assetIDs: []) else {
+                throw ModelValidationError.invalidTranslation
+            }
+        }
+    }
+
+    static func resolve(_ target: CanonicalVariantTarget, on node: DocumentNode, for localeID: SiteLocaleID,
+                        in localization: SiteLocalization) -> SiteTranslationResolution? {
+        guard localization.locale(localeID) != nil, let base = overriddenText(target, on: node) else { return nil }
+        let defaultID = localization.defaultLocaleID
+        let found = SiteLocaleResolver.firstAvailable(localeID, in: localization) { candidate in
+            candidate == defaultID || value(for: candidate, target: target, on: node) != nil
+        }
+        guard let found else {
+            return SiteTranslationResolution(field: .text, localeID: localeID, value: nil, sourceLocaleID: nil, source: .missing)
+        }
+        if found == defaultID {
+            return SiteTranslationResolution(field: .text, localeID: localeID, value: base, sourceLocaleID: found, source: .defaultValue)
+        }
+        return SiteTranslationResolution(field: .text, localeID: localeID, value: value(for: found, target: target, on: node),
+                                         sourceLocaleID: found, source: found == localeID ? .translation : .fallback)
+    }
+
+    /// A language tree's copy of `node`: each variant text override holds the
+    /// language's variant translation (or a fallback's); without one the
+    /// variant keeps its default-language text.
+    static func translatedOverrides(_ node: DocumentNode, to localeID: SiteLocaleID,
+                                    in localization: SiteLocalization) -> DocumentNode {
+        var result = node
+        for target in textTargets(on: node) {
+            guard let key = overrideKey(target, on: node),
+                  let resolution = resolve(target, on: node, for: localeID, in: localization),
+                  resolution.source == .translation || resolution.source == .fallback,
+                  let value = resolution.value,
+                  let index = result.properties.firstIndex(where: { $0.key.rawValue == key }) else { continue }
+            result.properties[index].value = .string(value)
+        }
+        return result
+    }
+
+    /// The language-change edits for variant translations, mirroring
+    /// `SiteTranslationEditing.transitionCommands` for base values.
+    static func transitionCommands(on node: DocumentNode, pageID: PageID, kept: Set<SiteLocaleID>,
+                                   from oldDefault: SiteLocaleID?, to newDefault: SiteLocaleID?,
+                                   keepsOldDefault: Bool) -> [DocumentCommand] {
+        var commands: [DocumentCommand] = []
+        let entries = translations(on: node)
+        for entry in entries where !kept.contains(entry.key.localeID) {
+            commands.append(.removeProperty(RemovePropertyCommand(pageID: pageID, nodeID: node.id, propertyID: entry.property.id)))
+        }
+        guard let oldDefault, let newDefault else { return commands }
+        for entry in entries where entry.key.localeID == newDefault && kept.contains(newDefault) {
+            guard let key = overrideKey(entry.key.target, on: node), let base = node.insertionProperty(key),
+                  case .string(let promoted) = entry.property.value, case .string = base.value else {
+                commands.append(.removeProperty(RemovePropertyCommand(pageID: pageID, nodeID: node.id, propertyID: entry.property.id)))
+                continue
+            }
+            commands.append(.setProperty(SetPropertyCommand(pageID: pageID, nodeID: node.id, property: NodeProperty(
+                id: base.id, key: base.key, value: .string(promoted), origin: base.origin))))
+            if keepsOldDefault {
+                commands.append(.setProperty(SetPropertyCommand(pageID: pageID, nodeID: node.id, property: NodeProperty(
+                    id: entry.property.id,
+                    key: PropertyKey(rawValue: SiteVariantTranslationKey(localeID: oldDefault, target: entry.key.target).rawValue),
+                    value: base.value, origin: .authored))))
+            } else {
+                commands.append(.removeProperty(RemovePropertyCommand(pageID: pageID, nodeID: node.id, propertyID: entry.property.id)))
+            }
+        }
+        return commands
+    }
+}
+
+/// OD-090 part 2 (owner 2026-12-01 3:47 PM, amendment of ADR-0087, schema
+/// 29): a page's name and its search title and description per language,
+/// stored on the page's root Frame as
+/// `locale.translation.v1.<localeID>.page.name|page.title|page.description`
+/// (closed namespace: an older reader refuses the unknown field). The
+/// default language's values stay `DocumentPage.name` and the page's
+/// `PageWebsiteMetadata` title/description. Routes are not translated.
+enum SitePageTranslationField: String, CaseIterable, Sendable {
+    case name = "page.name"
+    case metaTitle = "page.title"
+    case metaDescription = "page.description"
+
+    var label: String {
+        switch self {
+        case .name: "Page name"
+        case .metaTitle: "Page title"
+        case .metaDescription: "Page description"
+        }
+    }
+
+    /// The same limits as `DocumentPage.name` / `PageWebsiteMetadata`.
+    var maximumBytes: Int {
+        switch self {
+        case .name, .metaTitle: 512
+        case .metaDescription: 2_048
+        }
+    }
+}
+
+struct SitePageTranslationKey: Hashable, Sendable {
+    static let pageScope = "page."
+    let localeID: SiteLocaleID
+    let field: SitePageTranslationField
+
+    init(localeID: SiteLocaleID, field: SitePageTranslationField) {
+        self.localeID = localeID
+        self.field = field
+    }
+
+    init?(rawValue: String) {
+        guard rawValue.hasPrefix(SiteTranslationKey.namespace) else { return nil }
+        let rest = rawValue.dropFirst(SiteTranslationKey.namespace.count)
+        guard let dot = rest.firstIndex(of: ".") else { return nil }
+        let rawID = String(rest[..<dot])
+        guard let id = SiteLocaleID(uuidString: rawID), id.description == rawID,
+              let field = SitePageTranslationField(rawValue: String(rest[rest.index(after: dot)...])) else { return nil }
+        self.init(localeID: id, field: field)
+    }
+
+    var rawValue: String { SiteTranslationKey.namespace + localeID.description + "." + field.rawValue }
+}
+
+/// One page value in one language and which rule chose it. `value` is the
+/// shown translation; `nil` with `.defaultValue` means the page's own value.
+struct SitePageTranslationResolution: Equatable, Sendable {
+    let field: SitePageTranslationField
+    let localeID: SiteLocaleID
+    let value: String?
+    let sourceLocaleID: SiteLocaleID?
+    let source: SiteTranslationResolution.Source
+
+    /// Which rule won, in words. Contains no value, language name or code.
+    var explanation: String {
+        switch source {
+        case .translation: "\(field.label) is translated for this language."
+        case .fallback: "\(field.label) is not translated for this language; a fallback language's translation is shown."
+        case .defaultValue: "\(field.label) is not translated for this language or its fallbacks; the default language's value is shown."
+        case .missing: "\(field.label) has no value in this language, its fallbacks or the default language."
+        }
+    }
+}
+
+/// OD-090 part 2 rules, read access, fallback, output and language changes.
+enum CanonicalPageTranslations {
+    static let documentSchema = 29
+
+    static func isPageKey(_ raw: String) -> Bool {
+        guard raw.hasPrefix(SiteTranslationKey.namespace) else { return false }
+        let rest = raw.dropFirst(SiteTranslationKey.namespace.count)
+        guard let dot = rest.firstIndex(of: ".") else { return false }
+        return rest[rest.index(after: dot)...].hasPrefix(SitePageTranslationKey.pageScope)
+    }
+
+    static func uses(_ pages: [DocumentPage]) -> Bool {
+        pages.contains { page in page.nodes.contains { node in node.properties.contains { isPageKey($0.key.rawValue) } } }
+    }
+
+    /// Whether `node` is the node that holds `page`'s translations: the single
+    /// root Frame of a website page (the page-variable root rule).
+    static func isRoot(_ node: DocumentNode, of page: DocumentPage) -> Bool {
+        page.role.isWebsiteRoute && page.rootNodeIDs.count == 1 && node.id == page.rootNodeIDs[0]
+            && node.parent == .page(page.id) && node.kind == .frame
+    }
+
+    static func root(of page: DocumentPage) -> DocumentNode? {
+        page.nodes.first { isRoot($0, of: page) }
+    }
+
+    static func translations(on node: DocumentNode) -> [(key: SitePageTranslationKey, property: NodeProperty)] {
+        node.properties.compactMap { property in
+            SitePageTranslationKey(rawValue: property.key.rawValue).map { (key: $0, property: property) }
+        }
+    }
+
+    static func value(_ field: SitePageTranslationField, for localeID: SiteLocaleID, on node: DocumentNode) -> String? {
+        node.insertionStringProperty(SitePageTranslationKey(localeID: localeID, field: field).rawValue)
+    }
+
+    static func isValid(_ value: String, for field: SitePageTranslationField) -> Bool {
+        WebsiteMetadata.validText(value, maximumBytes: field.maximumBytes)
+    }
+
+    /// The default language's value: the page name, or the page's own
+    /// search title/description (`nil` when the page has none).
+    static func baseValue(_ field: SitePageTranslationField, of page: DocumentPage, in document: CanonicalDocument) -> String? {
+        switch field {
+        case .name: return page.name
+        case .metaTitle: return document.websiteMetadata?.pages.first(where: { $0.pageID == page.id })?.title
+        case .metaDescription: return document.websiteMetadata?.pages.first(where: { $0.pageID == page.id })?.description
+        }
+    }
+
+    /// Keys only on a page root, each parsed, authored, a valid string.
+    static func validate(_ node: DocumentNode, isPageRoot: Bool) throws {
+        let owned = node.properties.filter { isPageKey($0.key.rawValue) }
+        guard !owned.isEmpty else { return }
+        guard isPageRoot, owned.count <= SiteLocalization.maximumLocales * SitePageTranslationField.allCases.count else {
+            throw ModelValidationError.invalidTranslation
+        }
+        for property in owned {
+            guard let key = SitePageTranslationKey(rawValue: property.key.rawValue), property.origin == .authored,
+                  case .string(let value) = property.value, isValid(value, for: key.field) else {
+                throw ModelValidationError.invalidTranslation
+            }
+        }
+    }
+
+    static func resolve(_ field: SitePageTranslationField, on root: DocumentNode, for localeID: SiteLocaleID,
+                        in localization: SiteLocalization) -> SitePageTranslationResolution? {
+        guard localization.locale(localeID) != nil else { return nil }
+        let defaultID = localization.defaultLocaleID
+        let found = SiteLocaleResolver.firstAvailable(localeID, in: localization) { candidate in
+            candidate == defaultID || value(field, for: candidate, on: root) != nil
+        }
+        guard let found else {
+            return SitePageTranslationResolution(field: field, localeID: localeID, value: nil, sourceLocaleID: nil, source: .missing)
+        }
+        guard found != defaultID else {
+            return SitePageTranslationResolution(field: field, localeID: localeID, value: nil, sourceLocaleID: found,
+                                                 source: .defaultValue)
+        }
+        return SitePageTranslationResolution(field: field, localeID: localeID, value: value(field, for: found, on: root),
+                                             sourceLocaleID: found, source: found == localeID ? .translation : .fallback)
+    }
+
+    /// Output only: `copy` (made from `source`) gets each page's name and
+    /// search title/description in one language (own or a fallback's);
+    /// pages without one keep the default language's.
+    static func apply(from source: CanonicalDocument, to copy: inout CanonicalDocument, localeID: SiteLocaleID,
+                      in localization: SiteLocalization) {
+        guard uses(source.pages), copy.pages.count == source.pages.count else { return }
+        var metadata = copy.websiteMetadata
+        for (index, page) in source.pages.enumerated() {
+            guard let root = root(of: page), !translations(on: root).isEmpty else { continue }
+            func shown(_ field: SitePageTranslationField) -> String? {
+                guard let resolution = resolve(field, on: root, for: localeID, in: localization),
+                      resolution.source == .translation || resolution.source == .fallback else { return nil }
+                return resolution.value
+            }
+            if let name = shown(.name) { copy.pages[index].name = name }
+            let title = shown(.metaTitle), description = shown(.metaDescription)
+            guard title != nil || description != nil else { continue }
+            var record = metadata ?? WebsiteMetadata()
+            var entry = record.pages.first(where: { $0.pageID == page.id }) ?? PageWebsiteMetadata(pageID: page.id)
+            if let title { entry.title = title }
+            if let description { entry.description = description }
+            record.pages.removeAll { $0.pageID == page.id }
+            record.pages.append(entry)
+            record.pages.sort { $0.pageID.description < $1.pageID.description }
+            metadata = record
+        }
+        copy.websiteMetadata = metadata
+    }
+
+    /// The language-change edits for page translations (ADR-0081 rules):
+    /// translations of gone languages are removed; when the default moves to
+    /// another existing language, its page name becomes the page's name, its
+    /// title/description the page's own, and the old default's values become
+    /// that language's translations (dropped when it is removed too).
+    static func transitionCommands(from oldDefault: SiteLocaleID?, to newDefault: SiteLocaleID?, kept: Set<SiteLocaleID>,
+                                   keepsOldDefault: Bool, in document: CanonicalDocument) -> [DocumentCommand] {
+        var commands: [DocumentCommand] = []
+        var metadata = document.websiteMetadata
+        var metadataChanged = false
+        for page in document.pages {
+            guard let root = root(of: page) else { continue }
+            let entries = translations(on: root)
+            guard !entries.isEmpty else { continue }
+            for entry in entries where !kept.contains(entry.key.localeID) {
+                commands.append(.removeProperty(RemovePropertyCommand(pageID: page.id, nodeID: root.id, propertyID: entry.property.id)))
+            }
+            guard let oldDefault, let newDefault, kept.contains(newDefault) else { continue }
+            for entry in entries where entry.key.localeID == newDefault {
+                guard case .string(let promoted) = entry.property.value else { continue }
+                let previous = baseValue(entry.key.field, of: page, in: document)
+                switch entry.key.field {
+                case .name:
+                    commands.append(.renamePage(RenamePageCommand(pageID: page.id, name: promoted)))
+                case .metaTitle, .metaDescription:
+                    var record = metadata ?? WebsiteMetadata()
+                    var item = record.pages.first(where: { $0.pageID == page.id }) ?? PageWebsiteMetadata(pageID: page.id)
+                    if entry.key.field == .metaTitle { item.title = promoted } else { item.description = promoted }
+                    record.pages.removeAll { $0.pageID == page.id }
+                    record.pages.append(item)
+                    record.pages.sort { $0.pageID.description < $1.pageID.description }
+                    metadata = record
+                    metadataChanged = true
+                }
+                if keepsOldDefault, let previous {
+                    commands.append(.setProperty(SetPropertyCommand(pageID: page.id, nodeID: root.id, property: NodeProperty(
+                        id: entry.property.id,
+                        key: PropertyKey(rawValue: SitePageTranslationKey(localeID: oldDefault, field: entry.key.field).rawValue),
+                        value: .string(previous), origin: .authored))))
+                } else {
+                    commands.append(.removeProperty(RemovePropertyCommand(pageID: page.id, nodeID: root.id,
+                                                                          propertyID: entry.property.id)))
+                }
+            }
+        }
+        if metadataChanged {
+            commands.append(.setWebsiteMetadata(SetWebsiteMetadataCommand(documentID: document.id, metadata: metadata)))
+        }
+        return commands
+    }
+
+    /// SF-1007-002 for pages: counts only, never values or names. A page's
+    /// name always needs a translation; its title and description only when
+    /// the page has its own.
+    struct Report: Equatable, Sendable {
+        let missing: [SiteLocaleID: Int]
+        let orphanedCount: Int
+        let translatableCount: Int
+
+        func missingCount(_ localeID: SiteLocaleID) -> Int { missing[localeID] ?? 0 }
+    }
+
+    static func report(_ document: CanonicalDocument) -> Report {
+        let localization = document.localization
+        let known = Set(localization?.locales.map(\.id) ?? [])
+        let others = localization.map { record in record.locales.filter { $0.id != record.defaultLocaleID } } ?? []
+        var missing: [SiteLocaleID: Int] = [:]
+        var orphaned = 0, translatable = 0
+        for page in document.pages {
+            guard let root = root(of: page) else { continue }
+            orphaned += translations(on: root).filter { !known.contains($0.key.localeID) }.count
+            guard localization != nil else { continue }
+            for field in SitePageTranslationField.allCases where baseValue(field, of: page, in: document) != nil {
+                translatable += 1
+                for locale in others where value(field, for: locale.id, on: root) == nil {
+                    missing[locale.id, default: 0] += 1
+                }
+            }
+        }
+        return Report(missing: missing, orphanedCount: orphaned, translatableCount: translatable)
+    }
+}
+
+/// OD-090 part 2: page translation edits for the editor, automation and tests.
+enum SitePageTranslationEditing {
+    /// Sets (`value`) or clears (`nil`) one page translation; one undoable
+    /// grouped edit, validated before it is returned.
+    static func prepare(_ value: String?, field: SitePageTranslationField, pageID: PageID, localeID: SiteLocaleID,
+                        openingRevision: UInt64, document: CanonicalDocument,
+                        isLifecycleAvailable: Bool) throws -> DocumentCommand {
+        guard isLifecycleAvailable else { throw SiteTranslationEditError.busy }
+        guard openingRevision == document.revision else { throw SiteTranslationEditError.stale }
+        guard document.revision < UInt64.max - 1 else { throw SiteTranslationEditError.revisionExhausted }
+        guard let localization = document.localization else { throw SiteTranslationEditError.notLocalized }
+        guard localization.locale(localeID) != nil else { throw SiteTranslationEditError.unknownLocale }
+        guard localeID != localization.defaultLocaleID else {
+            throw SiteTranslationEditError.refused("The default language's value is the page's own. Edit it in the page settings. Nothing changed.")
+        }
+        guard let page = document.pages.first(where: { $0.id == pageID }) else { throw SiteTranslationEditError.unknownNode }
+        guard let root = CanonicalPageTranslations.root(of: page) else { throw SiteTranslationEditError.unsupportedField }
+        let key = SitePageTranslationKey(localeID: localeID, field: field).rawValue
+        let existing = root.insertionProperty(key)
+        let command: DocumentCommand
+        if let value {
+            guard CanonicalPageTranslations.isValid(value, for: field) else { throw SiteTranslationEditError.invalidValue }
+            if let existing, existing.value == .string(value) { throw SiteTranslationEditError.unchanged }
+            command = .setProperty(SetPropertyCommand(pageID: pageID, nodeID: root.id, property: NodeProperty(
+                id: existing?.id ?? PropertyID(), key: PropertyKey(rawValue: key), value: .string(value), origin: .authored)))
+        } else {
+            guard let existing else { throw SiteTranslationEditError.unchanged }
+            command = .removeProperty(RemovePropertyCommand(pageID: pageID, nodeID: root.id, propertyID: existing.id))
+        }
+        let grouped = DocumentCommand.batch([command])
+        let availability = CommandRegistry().availability(for: grouped, in: document)
+        guard availability.isEnabled else {
+            throw SiteTranslationEditError.refused(availability.disabledReason ?? "The translation could not be changed. Nothing changed.")
+        }
+        return grouped
+    }
+}
+
 /// SF-1007-001/004: the translation rules and read access.
 enum CanonicalTranslations {
     static let requirementIDs: Set<String> = [
@@ -9684,7 +10451,13 @@ enum CanonicalTranslations {
     /// node's kind; values are authored strings within limits; translated
     /// images reference an existing asset.
     static func validate(_ node: DocumentNode, assetIDs: Set<AssetID>) throws {
-        let owned = node.properties.filter { $0.key.rawValue.hasPrefix(SiteTranslationKey.namespace) }
+        // OD-142: scoped (variant) translations have their own rules.
+        try CanonicalVariantTranslations.validate(node)
+        let owned = node.properties.filter {
+            $0.key.rawValue.hasPrefix(SiteTranslationKey.namespace) && !CanonicalVariantTranslations.isScopedKey($0.key.rawValue)
+                // OD-090 part 2: page translations are validated with their page (page root only).
+                && !CanonicalPageTranslations.isPageKey($0.key.rawValue)
+        }
         guard owned.count <= maximumPerNode else { throw ModelValidationError.invalidTranslation }
         for property in owned {
             guard let key = SiteTranslationKey(rawValue: property.key.rawValue),
@@ -9704,10 +10477,23 @@ enum CanonicalTranslations {
     static func validate(_ document: CanonicalDocument) throws {
         guard let defaultID = document.localization?.defaultLocaleID else { return }
         for page in document.pages {
-            for node in page.nodes where translations(on: node).contains(where: { $0.key.localeID == defaultID }) {
+            for node in page.nodes where translations(on: node).contains(where: { $0.key.localeID == defaultID })
+                || CanonicalVariantTranslations.translations(on: node).contains(where: { $0.key.localeID == defaultID }) {
                 throw ModelValidationError.invalidTranslation
             }
         }
+        // OD-090 part 2: nor a page translation.
+        let translatesDefaultPage = document.pages.contains(where: { page in
+            page.nodes.contains(where: { node in
+                CanonicalPageTranslations.translations(on: node).contains(where: { $0.key.localeID == defaultID })
+            })
+        })
+        if translatesDefaultPage { throw ModelValidationError.invalidTranslation }
+        // OD-080 part B: no item translation for the default language either.
+        let translatesDefault = document.collections.contains(where: { collection in
+            collection.items.contains(where: { item in item.translations.contains(where: { $0.localeID == defaultID }) })
+        })
+        if translatesDefault { throw ModelValidationError.invalidTranslation }
     }
 
     static func isValid(_ value: String, for field: SiteTranslationField, assetIDs: Set<AssetID>) -> Bool {
@@ -9819,6 +10605,8 @@ struct SiteTranslationGap: Hashable, Sendable {
     let field: SiteTranslationField
     /// For `missing`: the language whose value is shown instead.
     let shownLocaleID: SiteLocaleID?
+    /// OD-142: the variant whose text this is (`nil` for the base value).
+    var variantTarget: CanonicalVariantTarget? = nil
 }
 
 /// SF-1007-002: missing translations are visible before publish. Text and
@@ -9877,7 +10665,22 @@ struct SiteTranslationReport: Equatable, Sendable {
                     gaps.append(SiteTranslationGap(kind: .orphaned, localeID: entry.key.localeID, pageID: page.id,
                                                    nodeID: node.id, field: entry.key.field, shownLocaleID: nil))
                 }
+                for entry in CanonicalVariantTranslations.translations(on: node) where !known.contains(entry.key.localeID) {
+                    gaps.append(SiteTranslationGap(kind: .orphaned, localeID: entry.key.localeID, pageID: page.id,
+                                                   nodeID: node.id, field: .text, shownLocaleID: nil, variantTarget: entry.key.target))
+                }
                 guard let localization else { continue }
+                // OD-142: text a variant overrides needs a translation too.
+                for target in CanonicalVariantTranslations.textTargets(on: node) {
+                    guard let text = CanonicalVariantTranslations.overriddenText(target, on: node),
+                          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    translatable += 1
+                    for locale in others where CanonicalVariantTranslations.value(for: locale.id, target: target, on: node) == nil {
+                        let shown = CanonicalVariantTranslations.resolve(target, on: node, for: locale.id, in: localization)?.sourceLocaleID
+                        gaps.append(SiteTranslationGap(kind: .missing, localeID: locale.id, pageID: page.id, nodeID: node.id,
+                                                       field: .text, shownLocaleID: shown, variantTarget: target))
+                    }
+                }
                 for field in requiredFields(on: node) {
                     translatable += 1
                     for locale in others where CanonicalTranslations.value(field, for: locale.id, on: node) == nil {
@@ -9976,8 +10779,14 @@ enum SiteTranslationEditing {
     /// identities, so a paste between them drops such a translation instead
     /// of being refused.
     static func pastableProperties(_ properties: [NodeProperty], into localization: SiteLocalization?) -> [NodeProperty] {
+        // OD-090 part 2 (review R12-F2): a pasted object is never the page root, so page translations always
+        // stay behind, also in a project without languages (on any other node they are invalid).
+        let properties = properties.filter { !CanonicalPageTranslations.isPageKey($0.key.rawValue) }
         guard let defaultID = localization?.defaultLocaleID else { return properties }
-        return properties.filter { SiteTranslationKey(rawValue: $0.key.rawValue)?.localeID != defaultID }
+        return properties.filter {
+            SiteTranslationKey(rawValue: $0.key.rawValue)?.localeID != defaultID
+                && SiteVariantTranslationKey(rawValue: $0.key.rawValue)?.localeID != defaultID
+        }
     }
 
     /// `pastableProperties` for every node of an imported component definition.
@@ -9997,8 +10806,16 @@ enum SiteTranslationEditing {
         for page in document.pages {
             for node in page.nodes {
                 count += CanonicalTranslations.translations(on: node).filter { !kept.contains($0.key.localeID) }.count
+                count += CanonicalVariantTranslations.translations(on: node).filter { !kept.contains($0.key.localeID) }.count
             }
         }
+        // OD-090 part 2: page translations of removed languages.
+        for page in document.pages {
+            guard let root = CanonicalPageTranslations.root(of: page) else { continue }
+            count += CanonicalPageTranslations.translations(on: root).filter { !kept.contains($0.key.localeID) }.count
+        }
+        // OD-080 part B: translated collection values of removed languages.
+        count += CollectionItemTranslations.droppedCount(keeping: kept, in: document.collections)
         return count
     }
 
@@ -10026,6 +10843,9 @@ enum SiteTranslationEditing {
                     commands.append(.removeProperty(RemovePropertyCommand(pageID: page.id, nodeID: node.id,
                                                                           propertyID: entry.property.id)))
                 }
+                // OD-142: variant translations follow the same language change.
+                commands += CanonicalVariantTranslations.transitionCommands(on: node, pageID: page.id, kept: kept,
+                    from: swap?.from, to: swap?.to, keepsOldDefault: swap?.keepsOldDefault ?? false)
                 guard let swap else { continue }
                 for field in SiteTranslationField.fields(for: node.kind) {
                     let promotedKey = SiteTranslationKey(localeID: swap.to, field: field).rawValue
@@ -10049,6 +10869,15 @@ enum SiteTranslationEditing {
                         value: base.value, origin: .authored))))
                 }
             }
+        }
+        // OD-090 part 2: page names, titles and descriptions follow the same change.
+        commands += CanonicalPageTranslations.transitionCommands(from: swap?.from, to: swap?.to, kept: kept,
+            keepsOldDefault: swap?.keepsOldDefault ?? false, in: document)
+        // OD-080 part B: collection item translations follow the same change.
+        let collections = CollectionItemTranslations.transitioned(document.collections, kept: kept,
+            from: swap?.from, to: swap?.to, keepsOldDefault: swap?.keepsOldDefault ?? false)
+        if collections != document.collections {
+            commands.append(.setCollections(SetCollectionsCommand(documentID: document.id, collections: collections)))
         }
         return commands
     }
@@ -10272,14 +11101,15 @@ enum SiteRightToLeftCanvasLayout {
     static let requirementIDs: Set<String> = ["SF-1007-002", "SF-1007-003", "SF-1506-003"]
 
     static let statusNote = "It reads right to left, so the canvas mirrors the layout the way exported pages do. "
-        + "Moving and resizing on the canvas are off while it is shown."
+        + "Moving and resizing follow the mirrored layout."
 
     static let transformRefusal = "Moving and resizing on the canvas are off while a right-to-left language is shown, "
         + "because the canvas shows the mirrored layout. Show the default language to change the layout."
 
     /// ADR-0087: the status while the author mirrors a right-to-left default language.
     static let defaultMirrorStatusNote = "The default language reads right to left, so the canvas mirrors the layout "
-        + "the way exported pages do. Moving, resizing and text editing on the canvas are off until Mirror Layout is turned off."
+        + "the way exported pages do. Moving, resizing and text editing follow the mirrored layout. "
+        + "Turn off Mirror Layout to see the authored left-to-right layout."
 
     /// ADR-0087: transforms and canvas text editing are refused while the default is mirrored.
     static let defaultMirrorRefusal = "Moving, resizing and text editing on the canvas are off while Mirror Layout is on, "
@@ -10341,7 +11171,7 @@ enum SiteRightToLeftCanvasLayout {
         let policy = ResolvedContainerLayoutPolicy.resolve(parent, children: children, breakpoint: breakpoint,
                                                           viewportWidth: viewportWidth)
         guard !policy.naturalFlow,
-              parent.kind != .frame || DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding != nil else {
+              parent.kind != .frame || CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint) != nil else {
             return (false, false)
         }
         let flow: Bool = switch parent.kind {
@@ -10491,15 +11321,22 @@ struct CollectionField: Codable, Equatable, Identifiable, Sendable {
     var isRequired: Bool
     /// The collection a reference field points into; nil for other types.
     var referencedCollectionID: CollectionID?
+    /// OD-080 part A: the value a NEW item gets for this field (copy-on-create:
+    /// New Item and new import rows store it in the item; it is never resolved
+    /// at read, render or export time). Stored only when set, and only once the
+    /// document schema stores defaults (`CollectionFieldDefaultStorage`).
+    var defaultValue: CollectionFieldValue?
 
     init(id: CollectionFieldID = CollectionFieldID(), key: String, label: String, type: CollectionFieldType,
-         isRequired: Bool = false, referencedCollectionID: CollectionID? = nil) {
+         isRequired: Bool = false, referencedCollectionID: CollectionID? = nil,
+         defaultValue: CollectionFieldValue? = nil) {
         self.id = id
         self.key = key
         self.label = label
         self.type = type
         self.isRequired = isRequired
         self.referencedCollectionID = referencedCollectionID
+        self.defaultValue = defaultValue
     }
 
     /// Starts with a lowercase ASCII letter; then ASCII letters, digits or
@@ -10532,12 +11369,15 @@ struct CollectionField: Codable, Equatable, Identifiable, Sendable {
         return candidate
     }
 
-    private enum CodingKeys: String, CodingKey, CaseIterable { case id, key, label, type, isRequired, referencedCollectionID }
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, key, label, type, isRequired, referencedCollectionID, defaultValue
+    }
 
     init(from decoder: Decoder) throws {
         let actual = Set(try decoder.container(keyedBy: AnySiteForgeCodingKey.self).allKeys.map(\.stringValue))
-        let base = Set(CodingKeys.allCases.map(\.stringValue)).subtracting([CodingKeys.referencedCollectionID.stringValue])
-        guard actual == base || actual == base.union([CodingKeys.referencedCollectionID.stringValue]) else {
+        let optional: Set<String> = [CodingKeys.referencedCollectionID.stringValue, CodingKeys.defaultValue.stringValue]
+        let base = Set(CodingKeys.allCases.map(\.stringValue)).subtracting(optional)
+        guard base.isSubset(of: actual), actual.subtracting(base).isSubset(of: optional) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                 debugDescription: "Current SiteForge schema requires an exact closed key set."))
         }
@@ -10549,6 +11389,9 @@ struct CollectionField: Codable, Equatable, Identifiable, Sendable {
         isRequired = try values.decode(Bool.self, forKey: .isRequired)
         referencedCollectionID = actual.contains(CodingKeys.referencedCollectionID.stringValue)
             ? try values.decode(CollectionID.self, forKey: .referencedCollectionID) : nil
+        // Present means a default: an explicit null is refused, not read as none.
+        defaultValue = actual.contains(CodingKeys.defaultValue.stringValue)
+            ? try values.decode(CollectionFieldValue.self, forKey: .defaultValue) : nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -10559,6 +11402,63 @@ struct CollectionField: Codable, Equatable, Identifiable, Sendable {
         try values.encode(type, forKey: .type)
         try values.encode(isRequired, forKey: .isRequired)
         try values.encodeIfPresent(referencedCollectionID, forKey: .referencedCollectionID)
+        try values.encodeIfPresent(defaultValue, forKey: .defaultValue)
+    }
+}
+
+/// OD-080 part A — THE single storage seam for collection field defaults.
+/// `CollectionField.defaultValue` is an additive stored key that ships with the
+/// shared document schema bump to 29 (owner decision 2026-12-01 3:47 PM, wave
+/// E2, lane E2M). Until `DocumentSerializer.currentSchemaVersion` reaches
+/// `documentSchema`, a document holding a default is invalid
+/// (`CollectionIssue.Kind.defaultValueUnavailable`): it can't be committed,
+/// saved or opened, and `CollectionEditing.setDefaultValue` refuses to set one.
+/// Applying defaults (New Item, new import rows) is always live and does
+/// nothing while no field has one. Below `documentSchema` the serializer also
+/// refuses a stored default as malformed, so after the bump a schema-28 file
+/// that carries one is refused like every other newer-schema feature.
+enum CollectionFieldDefaultStorage {
+    /// The first document schema that stores `CollectionField.defaultValue`.
+    static let documentSchema = 29
+    static let unavailableMessage = "Field defaults need a newer project format that this SiteForge doesn't write yet. Nothing changed."
+
+    static var isAvailable: Bool { DocumentSerializer.currentSchemaVersion >= documentSchema }
+
+    /// Whether any field of any collection has a default (the schema gate).
+    static func uses(_ collections: [ContentCollection]) -> Bool {
+        collections.contains { collection in collection.fields.contains { $0.defaultValue != nil } }
+    }
+
+    /// The defaults of `collection`'s fields, in field order.
+    static func defaults(in collection: ContentCollection) -> [CollectionItemValue] {
+        collection.fields.compactMap { field in field.defaultValue.map { CollectionItemValue(fieldID: field.id, value: $0) } }
+    }
+
+    /// Copy-on-create: fills every field of `item` that has no value with its
+    /// default; values the item has (including authored empty text) stay.
+    static func apply(_ defaults: [CollectionItemValue], to item: inout CollectionItem) {
+        guard !defaults.isEmpty else { return }
+        let present = Set(item.values.map(\.fieldID))
+        let missing = defaults.filter { !present.contains($0.fieldID) }
+        guard !missing.isEmpty else { return }
+        item.values = (item.values + missing).sorted { $0.fieldID.description < $1.fieldID.description }
+    }
+
+    /// The stored rule for one default: it matches the field type, is not empty
+    /// text, stays within 64 KB without a NUL character, and a reference points
+    /// to an existing item of the referenced collection. Image defaults follow
+    /// item images (a missing asset is skipped at render; the asset counts as used).
+    static func isValid(_ value: CollectionFieldValue, for field: CollectionField, in collections: [ContentCollection]) -> Bool {
+        guard value.matches(field.type), !value.isEmpty else { return false }
+        switch value {
+        case .text(let text):
+            return text.utf8.count <= ContentCollection.maximumTextBytes && !text.contains("\u{0}")
+        case .reference(let item):
+            guard let target = collections.first(where: { $0.id == field.referencedCollectionID }) else { return false }
+            return target.items.contains { $0.id == item }
+        case .number, .date, .image:
+            return true
+        }
     }
 }
 
@@ -10598,6 +11498,38 @@ struct CollectionItemValue: Codable, Equatable, Sendable {
     }
 }
 
+/// OD-080 part B (owner 2026-12-01 3:47 PM, amendment of ADR-0087, schema
+/// 29): one language's values of an item's text and rich text fields.
+/// Sorted by field identity, at most one per field, never empty.
+struct CollectionItemTranslation: Codable, Equatable, Sendable {
+    let localeID: SiteLocaleID
+    var values: [CollectionItemValue]
+
+    init(localeID: SiteLocaleID, values: [CollectionItemValue]) {
+        self.localeID = localeID
+        self.values = values.sorted { $0.fieldID.description < $1.fieldID.description }
+    }
+
+    func value(for field: CollectionFieldID) -> CollectionFieldValue? {
+        values.first { $0.fieldID == field }?.value
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case localeID, values }
+
+    init(from decoder: Decoder) throws {
+        try requireExactKeys(CodingKeys.self, in: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        localeID = try container.decode(SiteLocaleID.self, forKey: .localeID)
+        values = try container.decode([CollectionItemValue].self, forKey: .values)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(localeID, forKey: .localeID)
+        try container.encode(values, forKey: .values)
+    }
+}
+
 struct CollectionItem: Codable, Equatable, Identifiable, Sendable {
     let id: CollectionItemID
     /// The item's address segment, unique in its collection.
@@ -10606,13 +11538,18 @@ struct CollectionItem: Codable, Equatable, Identifiable, Sendable {
     /// Sorted by field identity, at most one per field. An absent value is an
     /// empty field, distinct from an authored empty text.
     var values: [CollectionItemValue]
+    /// OD-080 part B (schema 29): other languages' values of text and rich
+    /// text fields, sorted by language identity, one record per language.
+    /// Stored only when there is at least one (`CollectionItemTranslations`).
+    var translations: [CollectionItemTranslation]
 
     init(id: CollectionItemID = CollectionItemID(), slug: String, status: CollectionItemStatus = .draft,
-         values: [CollectionItemValue] = []) {
+         values: [CollectionItemValue] = [], translations: [CollectionItemTranslation] = []) {
         self.id = id
         self.slug = slug
         self.status = status
         self.values = values.sorted { $0.fieldID.description < $1.fieldID.description }
+        self.translations = translations.sorted { $0.localeID.description < $1.localeID.description }
     }
 
     func value(for field: CollectionFieldID) -> CollectionFieldValue? {
@@ -10625,15 +11562,28 @@ struct CollectionItem: Codable, Equatable, Identifiable, Sendable {
         values.sort { $0.fieldID.description < $1.fieldID.description }
     }
 
-    private enum CodingKeys: String, CodingKey, CaseIterable { case id, slug, status, values }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case id, slug, status, values, translations }
 
     init(from decoder: Decoder) throws {
-        try requireExactKeys(CodingKeys.self, in: decoder)
+        let actual = Set(try decoder.container(keyedBy: AnySiteForgeCodingKey.self).allKeys.map(\.stringValue))
+        let optional: Set<String> = [CodingKeys.translations.stringValue]
+        let base = Set(CodingKeys.allCases.map(\.stringValue)).subtracting(optional)
+        guard base.isSubset(of: actual), actual.subtracting(base).isSubset(of: optional) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "Current SiteForge schema requires an exact closed key set."))
+        }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(CollectionItemID.self, forKey: .id)
         slug = try container.decode(String.self, forKey: .slug)
         status = try container.decode(CollectionItemStatus.self, forKey: .status)
         values = try container.decode([CollectionItemValue].self, forKey: .values)
+        let storesTranslations = actual.contains(CodingKeys.translations.stringValue)
+        translations = storesTranslations ? try container.decode([CollectionItemTranslation].self, forKey: .translations) : []
+        // No translations are stored by omitting the key, so there is one stored form.
+        guard !storesTranslations || !translations.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "An item without translations is stored by omitting them."))
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -10642,6 +11592,7 @@ struct CollectionItem: Codable, Equatable, Identifiable, Sendable {
         try container.encode(slug, forKey: .slug)
         try container.encode(status, forKey: .status)
         try container.encode(values, forKey: .values)
+        if !translations.isEmpty { try container.encode(translations, forKey: .translations) }
     }
 }
 
@@ -10733,7 +11684,8 @@ struct ContentCollection: Codable, Equatable, Identifiable, Sendable {
 
     /// The values of one item for `expressionSchema`. Missing references and
     /// empty fields are missing values.
-    func expressionContext(for item: CollectionItem, in collections: [ContentCollection]) -> SiteExpressionContext {
+    func expressionContext(for item: CollectionItem, in collections: [ContentCollection],
+                           formats: SiteValueFormats = .english) -> SiteExpressionContext {
         var values: [String: SiteExpressionValue] = ["slug": .text(item.slug)]
         for field in fields {
             guard let value = item.value(for: field.id) else { continue }
@@ -10746,7 +11698,7 @@ struct ContentCollection: Codable, Equatable, Identifiable, Sendable {
                 if let nestedValue = targetItem.value(for: nested.id) { values[field.key + "." + nested.key] = nestedValue.expressionValue }
             }
         }
-        return SiteExpressionContext(values)
+        return SiteExpressionContext(values, formats: formats)
     }
 
     private enum CodingKeys: String, CodingKey, CaseIterable { case id, name, slug, fields, items, template, lists }
@@ -10795,6 +11747,10 @@ struct CollectionIssue: Hashable, Sendable {
         case tooManyFields, fieldLabel, fieldKey, duplicateFieldKey, reference
         case tooManyItems, itemSlug, duplicateItemSlug, unknownField, duplicateValue, valueType, textTooLong, requiredMissing
         case template, duplicateTemplatePage, list, duplicateListLayer
+        // OD-080 part A: field defaults (`CollectionFieldDefaultStorage`).
+        case defaultValue, defaultValueUnavailable
+        // OD-080 part B: item translations (`CollectionItemTranslations`).
+        case translation
     }
 
     let kind: Kind
@@ -10827,6 +11783,9 @@ struct CollectionIssue: Hashable, Sendable {
         case .valueType: "An item value does not match its field type."
         case .textTooLong: "A text value is longer than 64 KB or contains a NUL character."
         case .requiredMissing: "A published item is missing a required field. Fill it in or keep the item as a draft."
+        case .defaultValue: "A field's default must match its type, stay within 64 KB without a NUL character, and point to an existing item. Change or clear the default."
+        case .defaultValueUnavailable: "A field has a default, which needs a newer project format that this SiteForge doesn't write yet. Clear the default."
+        case .translation: "An item's translations must each name one language once, hold only text and rich text fields of this collection (one value per field, at most 64 KB without a NUL character), and stay within \(CollectionItemTranslations.maximumPerCollection) translated values per collection."
         }
     }
 }
@@ -10881,10 +11840,18 @@ enum CanonicalCollections {
                 let pointsToCollection = field.referencedCollectionID.map { collectionIDs.contains($0) } ?? false
                 let referenceIsValid = field.type == .reference ? pointsToCollection : field.referencedCollectionID == nil
                 if !referenceIsValid { add(.reference, field: field.id) }
+                if let value = field.defaultValue {
+                    if !CollectionFieldDefaultStorage.isAvailable { add(.defaultValueUnavailable, field: field.id) }
+                    if !CollectionFieldDefaultStorage.isValid(value, for: field, in: collections) { add(.defaultValue, field: field.id) }
+                }
             }
             if collection.items.count > ContentCollection.maximumItems { add(.tooManyItems) }
             var itemIDs = Set<CollectionItemID>(), itemSlugs = Set<String>()
+            var translatedValues = 0
             for item in collection.items {
+                // OD-080 part B: translations of text and rich text fields.
+                if !CollectionItemTranslations.isWellFormed(item, in: collection) { add(.translation, item: item.id) }
+                translatedValues += item.translations.reduce(0) { $0 + $1.values.count }
                 if !itemIDs.insert(item.id).inserted { add(.duplicateIdentity, item: item.id) }
                 if !CollectionSlug.isValid(item.slug) {
                     add(.itemSlug, item: item.id)
@@ -10912,13 +11879,16 @@ enum CanonicalCollections {
                     }
                 }
             }
+            if translatedValues > CollectionItemTranslations.maximumPerCollection { add(.translation) }
         }
         return result
     }
 
     static func usesAsset(_ asset: AssetID, in collections: [ContentCollection]) -> Bool {
         collections.contains { collection in
-            collection.items.contains { item in item.values.contains { $0.value == .image(asset) } }
+            // OD-080 part A: an image a field default names counts as used too.
+            collection.fields.contains { $0.defaultValue == .image(asset) }
+                || collection.items.contains { item in item.values.contains { $0.value == .image(asset) } }
         }
     }
 
@@ -10937,6 +11907,238 @@ enum CanonicalCollections {
         collections.reduce(0) { count, collection in
             count + collection.items.filter { candidate in candidate.values.contains { $0.value == .reference(item) } }.count
         }
+    }
+}
+
+/// OD-080 part B (owner 2026-12-01 3:47 PM, amendment of ADR-0087, schema
+/// 29): per-language values of collection items, stored in each item
+/// (`CollectionItem.translations`). Only text and rich text fields translate;
+/// images, numbers, dates, references and the item address are shared by
+/// every language. Resolution follows node translations: the language's own
+/// value, then its fallback languages', then the default language's (the
+/// item's own value). Lists filter, order and paginate on the default
+/// language's values in every language, so every language lists the same
+/// items in the same order on the same page numbers; only shown values
+/// change. Import and export read and write the default language only (v1).
+/// Translations of languages the site no longer has stay representable as
+/// orphans (reported, never shown, dropped by the next language edit).
+enum CollectionItemTranslations {
+    static let documentSchema = 29
+    /// Keeps validation linear and a 10,000-item site realistic.
+    static let maximumPerCollection = 200_000
+
+    static func isTranslatable(_ type: CollectionFieldType) -> Bool { type == .text || type == .richText }
+
+    /// Whether any item of any collection has a translation (the schema gate).
+    static func uses(_ collections: [ContentCollection]) -> Bool {
+        collections.contains { collection in collection.items.contains { !$0.translations.isEmpty } }
+    }
+
+    /// Structural rules that need no language list: records sorted by
+    /// language identity, one per language, never empty; values sorted by
+    /// field, one per field, text or rich text fields of `collection` only,
+    /// text within limits.
+    static func isWellFormed(_ item: CollectionItem, in collection: ContentCollection) -> Bool {
+        guard !item.translations.isEmpty else { return true }
+        guard item.translations.count <= SiteLocalization.maximumLocales else { return false }
+        let localeKeys = item.translations.map(\.localeID.description)
+        guard localeKeys == localeKeys.sorted(), Set(localeKeys).count == localeKeys.count else { return false }
+        for translation in item.translations {
+            let fieldKeys = translation.values.map(\.fieldID.description)
+            guard !translation.values.isEmpty, fieldKeys == fieldKeys.sorted(), Set(fieldKeys).count == fieldKeys.count else {
+                return false
+            }
+            for entry in translation.values {
+                guard let field = collection.field(entry.fieldID), isTranslatable(field.type),
+                      case .text(let text) = entry.value,
+                      text.utf8.count <= ContentCollection.maximumTextBytes, !text.contains("\u{0}") else { return false }
+            }
+        }
+        return true
+    }
+
+    /// The stored translation of `field` in one language (no fallback).
+    static func value(_ field: CollectionFieldID, for localeID: SiteLocaleID, on item: CollectionItem) -> String? {
+        guard case .text(let text)? = item.translations.first(where: { $0.localeID == localeID })?.value(for: field) else {
+            return nil
+        }
+        return text
+    }
+
+    /// Whether any item has a translated value for `field`.
+    static func hasTranslations(for field: CollectionFieldID, in collection: ContentCollection) -> Bool {
+        collection.items.contains { item in item.translations.contains { $0.value(for: field) != nil } }
+    }
+
+    /// `item` with one translated value set (`value`) or cleared (`nil`); a
+    /// language left without values is removed (one stored form).
+    static func setting(_ value: String?, field: CollectionFieldID, localeID: SiteLocaleID,
+                        on item: CollectionItem) -> CollectionItem {
+        var result = item
+        var values = result.translations.first(where: { $0.localeID == localeID })?.values ?? []
+        values.removeAll { $0.fieldID == field }
+        if let value { values.append(CollectionItemValue(fieldID: field, value: .text(value))) }
+        result.translations.removeAll { $0.localeID == localeID }
+        if !values.isEmpty { result.translations.append(CollectionItemTranslation(localeID: localeID, values: values)) }
+        result.translations.sort { $0.localeID.description < $1.localeID.description }
+        return result
+    }
+
+    /// `item` without any translation of `field` (the field was removed).
+    static func removingField(_ field: CollectionFieldID, from item: CollectionItem) -> CollectionItem {
+        var result = item
+        for language in item.translations.map(\.localeID) {
+            result = setting(nil, field: field, localeID: language, on: result)
+        }
+        return result
+    }
+
+    /// The value of a text or rich text field in one language and which
+    /// rule chose it (wording of `SiteTranslationResolution`). `nil` for an
+    /// unknown language or a field that does not translate.
+    static func resolve(_ field: CollectionField, on item: CollectionItem, for localeID: SiteLocaleID,
+                        in localization: SiteLocalization) -> SiteTranslationResolution? {
+        guard localization.locale(localeID) != nil, isTranslatable(field.type) else { return nil }
+        let defaultID = localization.defaultLocaleID
+        var base: String?
+        if case .text(let text)? = item.value(for: field.id) { base = text }
+        let found = SiteLocaleResolver.firstAvailable(localeID, in: localization) { candidate in
+            candidate == defaultID ? base != nil : value(field.id, for: candidate, on: item) != nil
+        }
+        guard let found else {
+            return SiteTranslationResolution(field: .text, localeID: localeID, value: nil, sourceLocaleID: nil, source: .missing)
+        }
+        if found == defaultID {
+            return SiteTranslationResolution(field: .text, localeID: localeID, value: base, sourceLocaleID: found, source: .defaultValue)
+        }
+        return SiteTranslationResolution(field: .text, localeID: localeID, value: value(field.id, for: found, on: item),
+                                         sourceLocaleID: found, source: found == localeID ? .translation : .fallback)
+    }
+
+    /// The collections as one language shows them, for output only: each
+    /// text and rich text value is the language's translation or a fallback
+    /// language's; values with neither keep the default language's.
+    /// Translations are removed.
+    static func translatedCollections(_ collections: [ContentCollection], to localeID: SiteLocaleID,
+                                      in localization: SiteLocalization) -> [ContentCollection] {
+        guard uses(collections) else { return collections }
+        var result = collections
+        for collectionIndex in result.indices {
+            let fields = result[collectionIndex].fields.filter { isTranslatable($0.type) }
+            for itemIndex in result[collectionIndex].items.indices {
+                let item = result[collectionIndex].items[itemIndex]
+                guard !item.translations.isEmpty else { continue }
+                var shown = item
+                for field in fields {
+                    guard let resolution = resolve(field, on: item, for: localeID, in: localization),
+                          resolution.source == .translation || resolution.source == .fallback,
+                          let text = resolution.value else { continue }
+                    shown.setValue(.text(text), for: field.id)
+                }
+                shown.translations = []
+                result[collectionIndex].items[itemIndex] = shown
+            }
+        }
+        return result
+    }
+
+    /// The collection half of a language change (ADR-0081 rules, as
+    /// `SiteTranslationEditing.transitionCommands` does for nodes): values
+    /// of languages that are gone are removed; when the default moves to
+    /// another existing language, that language's values become the items'
+    /// own and the old default's own values become its translation (dropped
+    /// when the old default is removed in the same edit). No text is lost
+    /// otherwise; Undo restores both.
+    static func transitioned(_ collections: [ContentCollection], kept: Set<SiteLocaleID>,
+                             from oldDefault: SiteLocaleID?, to newDefault: SiteLocaleID?,
+                             keepsOldDefault: Bool) -> [ContentCollection] {
+        var result = collections
+        for collectionIndex in result.indices {
+            let fields = result[collectionIndex].fields.filter { isTranslatable($0.type) }
+            for itemIndex in result[collectionIndex].items.indices {
+                var item = result[collectionIndex].items[itemIndex]
+                guard !item.translations.isEmpty else { continue }
+                if let oldDefault, let newDefault, kept.contains(newDefault),
+                   let promoted = item.translations.first(where: { $0.localeID == newDefault }) {
+                    var demoted: [CollectionItemValue] = []
+                    for field in fields {
+                        guard case .text(let text)? = promoted.value(for: field.id) else { continue }
+                        if case .text(let previous)? = item.value(for: field.id) {
+                            demoted.append(CollectionItemValue(fieldID: field.id, value: .text(previous)))
+                        }
+                        item.setValue(.text(text), for: field.id)
+                    }
+                    item.translations.removeAll { $0.localeID == newDefault || $0.localeID == oldDefault }
+                    if keepsOldDefault, !demoted.isEmpty {
+                        item.translations.append(CollectionItemTranslation(localeID: oldDefault, values: demoted))
+                    }
+                }
+                item.translations.removeAll { !kept.contains($0.localeID) }
+                item.translations.sort { $0.localeID.description < $1.localeID.description }
+                result[collectionIndex].items[itemIndex] = item
+            }
+        }
+        return result
+    }
+
+    /// How many translated values a language change to `kept` drops.
+    static func droppedCount(keeping kept: Set<SiteLocaleID>, in collections: [ContentCollection]) -> Int {
+        collections.reduce(0) { count, collection in
+            count + collection.items.reduce(0) { itemCount, item in
+                itemCount + item.translations.filter { !kept.contains($0.localeID) }.reduce(0) { $0 + $1.values.count }
+            }
+        }
+    }
+
+    /// SF-1007-002 for collections: counts only, never values or names.
+    struct Report: Equatable, Sendable {
+        /// Missing values per non-default language (published items only).
+        let missing: [SiteLocaleID: Int]
+        /// Translated values of languages the site no longer has.
+        let orphanedCount: Int
+        /// Non-empty text and rich text values of published items.
+        let translatableCount: Int
+
+        func missingCount(_ localeID: SiteLocaleID) -> Int { missing[localeID] ?? 0 }
+
+        var summary: String {
+            let total = missing.values.reduce(0, +)
+            guard total > 0 || orphanedCount > 0 else { return "Every collection value that needs a translation is translated." }
+            var parts: [String] = []
+            if total > 0 {
+                parts.append("\(total) collection value(s) missing a translation; until they are added, a fallback language's value is shown")
+            }
+            if orphanedCount > 0 {
+                parts.append("\(orphanedCount) collection value(s) belong to languages the site no longer has and are never shown")
+            }
+            return parts.joined(separator: ". ") + "."
+        }
+    }
+
+    /// Deterministic: collections and items in stored order, languages in
+    /// the order authors arranged them.
+    static func report(_ document: CanonicalDocument) -> Report {
+        let localization = document.localization
+        let known = Set(localization?.locales.map(\.id) ?? [])
+        let others = localization.map { record in record.locales.filter { $0.id != record.defaultLocaleID } } ?? []
+        var missing: [SiteLocaleID: Int] = [:]
+        var orphaned = 0, translatable = 0
+        for collection in document.collections {
+            let fields = collection.fields.filter { isTranslatable($0.type) }
+            for item in collection.items {
+                orphaned += item.translations.filter { !known.contains($0.localeID) }.reduce(0) { $0 + $1.values.count }
+                guard item.status == .published, localization != nil else { continue }
+                for field in fields {
+                    guard case .text(let text)? = item.value(for: field.id),
+                          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    translatable += 1
+                    for locale in others where value(field.id, for: locale.id, on: item) == nil {
+                        missing[locale.id, default: 0] += 1
+                    }
+                }
+            }
+        }
+        return Report(missing: missing, orphanedCount: orphaned, translatableCount: translatable)
     }
 }
 
@@ -11076,6 +12278,8 @@ struct CollectionTemplateFinding: Hashable, Sendable {
         case missingPage, unsupportedPage, missingNode, unsupportedNode, expression, imageField, routeCollision, noPublishedItems
         // SF-1003-002 lists.
         case listPage, listLayerMissing, listNeedsFlow, listOverlap, listFilter, listSortField, paginationControl, noItemPages
+        // SF-1007-004 (OD-038): item addresses inside a language's address tree.
+        case languageRouteCollision
     }
 
     let kind: Kind
@@ -11099,6 +12303,7 @@ struct CollectionTemplateFinding: Hashable, Sendable {
         case .routeCollision: listID == nil ? "An item page would use the same address as another page. Change the item or page address."
             : "A later page of a list (…/page/2 and on) would use the same address as another page. Change the page address or show more items per page."
         case .noPublishedItems: "No item is published, so no item pages are written and links to the template page do not open."
+        case .languageRouteCollision: "The collection's address is also a site language's address, so its item pages would be written inside that language's pages. Change the collection address."
         case .listPage: "Lists can be on Home or a regular page, not on the Not Found page, a component or a page used as an item template."
         case .listLayerMissing: "The layer a list repeats is no longer on its page. The list is kept, but not written."
         case .listNeedsFlow: "The repeated layer must be directly inside a Stack or Grid, so its copies line up instead of overlapping."
@@ -11253,8 +12458,12 @@ enum CollectionTemplates {
     static func findings(_ document: CanonicalDocument) -> [CollectionTemplateFinding] {
         var result: [CollectionTemplateFinding] = []
         let templatePages = templatePageIDs(document)
-        let otherRoutes = Set(document.pages.filter { $0.role != .componentDefinition && !templatePages.contains($0.id) }
+        let otherRoutes = Set(document.pages.filter { $0.role.isWebsiteRoute && !templatePages.contains($0.id) }
             .map(\.route.rawValue))
+        // SF-1007-004: the address segments of the languages written in folders
+        // (`/fr/…`). `CanonicalLocalization.issues` keeps authored pages out of
+        // them; item pages (`/<collection>/<item>`) are checked here.
+        let languageSegments = Self.languageRouteSegments(document.localization)
         for collection in document.collections {
             guard let template = collection.template else { continue }
             guard let page = document.pages.first(where: { $0.id == template.pageID }) else {
@@ -11271,9 +12480,43 @@ enum CollectionTemplates {
             for item in published where otherRoutes.contains(itemRoute(collection, item).rawValue) {
                 result.append(.init(kind: .routeCollision, collectionID: collection.id, itemID: item.id))
             }
+            // Reported once per collection, so a large collection gives one finding.
+            if !published.isEmpty, languageSegments.contains(collection.slug.lowercased()) {
+                result.append(.init(kind: .languageRouteCollision, collectionID: collection.id))
+            }
         }
         result += CollectionLists.findings(document)
         return result
+    }
+
+    /// The route segments of every valid language except the default, which
+    /// is written at the site root.
+    static func languageRouteSegments(_ localization: SiteLocalization?) -> Set<String> {
+        guard let localization else { return [] }
+        return Set(localization.locales.filter { $0.id != localization.defaultLocaleID && SiteLocaleCode.isValid($0.code) }
+            .map { SiteLocaleCode.routeSegment($0.code) })
+    }
+
+    /// SF-1007-004: the collections whose item pages would be written inside
+    /// `locale`'s address (`/<segment>/<item>`), in document order. The same
+    /// rule as `.languageRouteCollision` in `findings(_:)`, for one language of
+    /// a draft, so the Languages sheet can show it before Apply. Empty for the
+    /// default language and an invalid code. Non-blocking, like the finding.
+    static func collectionsInsideLanguageAddress(_ locale: SiteLocale, of localization: SiteLocalization,
+                                                 in document: CanonicalDocument) -> [ContentCollection] {
+        guard locale.id != localization.defaultLocaleID, SiteLocaleCode.isValid(locale.code) else { return [] }
+        let segment = SiteLocaleCode.routeSegment(locale.code)
+        return document.collections.filter {
+            activePage(for: $0, in: document) != nil && !publishedItems($0).isEmpty && $0.slug.lowercased() == segment
+        }
+    }
+
+    /// The Languages sheet's note for `collectionsInsideLanguageAddress`, naming the fix.
+    static func languageAddressCollisionMessage(_ collections: [ContentCollection], segment: String) -> String {
+        let names = collections.map { "\u{201C}\($0.name)\u{201D}" }.joined(separator: ", ")
+        let subject = collections.count == 1 ? "The collection \(names) uses" : "The collections \(names) use"
+        return "\(subject) this language's address /\(segment)/, so its item pages would be written inside this language's pages. "
+            + "Change the collection's Address in File > Collections\u{2026} > Settings, or use another language code."
     }
 
     /// One item's page: the template's design, the item's address, and every
@@ -11286,8 +12529,9 @@ enum CollectionTemplates {
     }
 
     private static func boundPage(_ page: DocumentPage, collection: ContentCollection, item: CollectionItem,
-                                  document: CanonicalDocument, compiled: Compiled) -> DocumentPage {
-        let context = collection.expressionContext(for: item, in: document.collections)
+                                  document: CanonicalDocument, compiled: Compiled,
+                                  formats: SiteValueFormats = .english) -> DocumentPage {
+        let context = collection.expressionContext(for: item, in: document.collections, formats: formats)
         let assets = Set(document.imageAssets.map(\.id))
         var result = page
         result.route = itemRoute(collection, item)
@@ -11336,19 +12580,26 @@ enum CollectionTemplates {
     /// SF-1003-002/006: the pages a build writes. `pages` are the build's
     /// (component-resolved) pages; each active template is replaced by one
     /// page per published item, in item order.
-    static func outputPages(_ pages: [DocumentPage], document: CanonicalDocument) -> [OutputPage] {
+    /// `orderingCollections` (OD-080 part B): for a language other than the
+    /// default, the default language's collections, so lists filter, order
+    /// and paginate on default values while showing `document`'s values.
+    /// `formats` (OD-091): the pass language's formats for text bound from items.
+    static func outputPages(_ pages: [DocumentPage], document: CanonicalDocument,
+                            orderingCollections: [ContentCollection]? = nil,
+                            formats: SiteValueFormats = .english) -> [OutputPage] {
         var templates: [PageID: ContentCollection] = [:]
         for collection in document.collections {
             if let page = activePage(for: collection, in: document), templates[page.id] == nil { templates[page.id] = collection }
         }
         // SF-1003-002: a page with lists is written once per page of its longest list.
         var ignoredListFindings: [CollectionTemplateFinding] = []
-        let listed = CollectionLists.placements(document, pages: pages, findings: &ignoredListFindings)
+        let listed = CollectionLists.placements(document, pages: pages, findings: &ignoredListFindings,
+                                                ordering: orderingCollections)
         var result: [OutputPage] = []
         for page in pages {
             guard let collection = templates[page.id] else {
                 if let placements = listed[page.id] {
-                    result += CollectionLists.outputPages(page, placements: placements, document: document)
+                    result += CollectionLists.outputPages(page, placements: placements, document: document, formats: formats)
                 } else {
                     result.append(.init(page: page, isPrimary: true, itemID: nil))
                 }
@@ -11357,7 +12608,8 @@ enum CollectionTemplates {
             var ignored: [CollectionTemplateFinding] = []
             let compiled = compile(collection, page: page, document: document, findings: &ignored)
             for (index, item) in publishedItems(collection).enumerated() {
-                result.append(.init(page: boundPage(page, collection: collection, item: item, document: document, compiled: compiled),
+                result.append(.init(page: boundPage(page, collection: collection, item: item, document: document, compiled: compiled,
+                                                    formats: formats),
                                     isPrimary: index == 0, itemID: item.id))
             }
         }
@@ -11373,6 +12625,149 @@ enum CollectionTemplates {
                 .reduce(0) { $0 + publishedItems($1).count },
             durationMilliseconds: max(0, Int(Date().timeIntervalSince(start) * 1_000)),
             failureCategory: found.first?.kind.rawValue ?? "none")
+    }
+}
+
+/// OD-080 part A3: what a bound layer shows. The canvas chip, the Inspector
+/// "Value from collection" row and the Layers badge help all read this.
+/// Derived from the document on demand and never stored; it names fields and
+/// collections, never item values.
+struct CollectionBindingDisplay: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        /// A Text layer's text, from an expression.
+        case text
+        /// An Image layer's picture, from an image field.
+        case image
+        /// A Link or Button layer that opens the item's own page.
+        case itemLink
+        /// The layer a list repeats for every item.
+        case listRepeat
+    }
+
+    let nodeID: NodeID
+    let collectionID: CollectionID
+    let collectionName: String
+    let kind: Kind
+    /// The list (its repeated layer) the binding belongs to; nil on a template page.
+    let listID: NodeID?
+    /// What the binding reads, as field labels ("Title", "Author \u{203A} Name",
+    /// "Address"), sorted by field path. Empty for item links, repeated
+    /// layers and expressions that read no field.
+    let fieldLabels: [String]
+    /// False when the binding no longer checks (deleted field, invalid
+    /// expression): the layer keeps its design and Check Website reports it.
+    let isUsable: Bool
+
+    /// One short line for the canvas chip.
+    var chipText: String {
+        switch kind {
+        case .listRepeat: return "List: \(collectionName)"
+        case .itemLink: return "Item link"
+        case .text, .image:
+            guard isUsable else { return "Unused binding" }
+            return fieldLabels.isEmpty ? "Expression" : fieldLabels.joined(separator: ", ")
+        }
+    }
+
+    /// "Blog \u{203A} Title" for the Inspector row and accessibility values.
+    var sourceText: String {
+        fieldLabels.isEmpty ? collectionName : collectionName + " \u{203A} " + fieldLabels.joined(separator: ", ")
+    }
+
+    var help: String {
+        let place = listID == nil ? "on each item page" : "for each item in the list"
+        switch kind {
+        case .listRepeat:
+            return "Repeated for each listed item of the collection \(collectionName)."
+        case .itemLink:
+            return "Opens the item's own page, \(place), from the collection \(collectionName)."
+        case .text, .image:
+            guard isUsable else {
+                return "This binding to the collection \(collectionName) can't be used, so the layer keeps its design. Check it in Collections."
+            }
+            guard !fieldLabels.isEmpty else { return "Shows a value worked out from the collection \(collectionName) \(place)." }
+            let noun = fieldLabels.count == 1 ? "the field" : "the fields"
+            return "Shows \(noun) \(fieldLabels.joined(separator: ", ")) from the collection \(collectionName) \(place)."
+        }
+    }
+}
+
+/// OD-080 part A3: the bound layers of one page (template bindings when the
+/// page is a collection's template, list bindings and repeated layers of lists
+/// on the page). Linear in bindings and fields; pure.
+enum CollectionBindingDisplays {
+    static func displays(onPage pageID: PageID, in document: CanonicalDocument) -> [NodeID: [CollectionBindingDisplay]] {
+        var result: [NodeID: [CollectionBindingDisplay]] = [:]
+        for collection in document.collections {
+            let template = collection.template.flatMap { $0.pageID == pageID ? $0 : nil }
+            let lists = collection.lists.filter { $0.pageID == pageID }
+            guard template != nil || !lists.isEmpty else { continue }
+            let schema = collection.expressionSchema(in: document.collections)
+            for binding in template?.bindings ?? [] {
+                result[binding.nodeID, default: []].append(
+                    display(binding, collection: collection, schema: schema, collections: document.collections, listID: nil))
+            }
+            for list in lists {
+                result[list.repeatedNodeID, default: []].append(CollectionBindingDisplay(
+                    nodeID: list.repeatedNodeID, collectionID: collection.id, collectionName: collection.name,
+                    kind: .listRepeat, listID: list.repeatedNodeID, fieldLabels: [], isUsable: true))
+                for binding in list.bindings {
+                    result[binding.nodeID, default: []].append(
+                        display(binding, collection: collection, schema: schema, collections: document.collections,
+                                listID: list.repeatedNodeID))
+                }
+            }
+        }
+        return result
+    }
+
+    static func displays(for nodeID: NodeID, onPage pageID: PageID, in document: CanonicalDocument) -> [CollectionBindingDisplay] {
+        displays(onPage: pageID, in: document)[nodeID] ?? []
+    }
+
+    /// One chip line per bound layer; several bindings of one layer are joined by a middle dot.
+    static func chipTexts(onPage pageID: PageID, in document: CanonicalDocument) -> [NodeID: String] {
+        displays(onPage: pageID, in: document).mapValues { $0.map(\.chipText).joined(separator: " \u{00B7} ") }
+    }
+
+    /// "slug" is "Address"; `key` is the field's label; `key.slug` and
+    /// `key.nested` name the reference field and the referenced field.
+    static func fieldLabel(forPath path: String, in collection: ContentCollection, collections: [ContentCollection]) -> String {
+        if path == "slug" { return "Address" }
+        let parts = path.split(separator: ".", maxSplits: 1).map(String.init)
+        guard let first = parts.first, let field = collection.fields.first(where: { $0.key == first }) else { return path }
+        guard parts.count == 2 else { return field.label }
+        let nested = parts[1]
+        if nested == "slug" { return field.label + " \u{203A} Address" }
+        let target = collections.first { $0.id == field.referencedCollectionID }
+        return field.label + " \u{203A} " + (target?.fields.first { $0.key == nested }?.label ?? nested)
+    }
+
+    private static func display(_ binding: CollectionBinding, collection: ContentCollection, schema: SiteExpressionSchema,
+                                collections: [ContentCollection], listID: NodeID?) -> CollectionBindingDisplay {
+        var labels: [String] = []
+        var usable = true
+        let kind: CollectionBindingDisplay.Kind
+        switch binding.target {
+        case .text:
+            kind = .text
+            if let program = try? binding.expression?.check(schema) {
+                labels = program.fieldPaths.map { fieldLabel(forPath: $0, in: collection, collections: collections) }
+            } else {
+                usable = false
+            }
+        case .image:
+            kind = .image
+            if let fieldID = binding.fieldID, let field = collection.field(fieldID), field.type == .image {
+                labels = [field.label]
+            } else {
+                usable = false
+            }
+        case .link:
+            kind = .itemLink
+        }
+        return CollectionBindingDisplay(nodeID: binding.nodeID, collectionID: collection.id, collectionName: collection.name,
+                                        kind: kind, listID: listID, fieldLabels: labels, isUsable: usable)
     }
 }
 
@@ -11657,7 +13052,8 @@ enum CollectionLists {
     /// built (component-resolved) or the document's own. Unusable lists are
     /// reported and left out; their page is written as designed.
     fileprivate static func placements(_ document: CanonicalDocument, pages: [DocumentPage],
-                                       findings: inout [CollectionTemplateFinding]) -> [PageID: [Placement]] {
+                                       findings: inout [CollectionTemplateFinding],
+                                       ordering: [ContentCollection]? = nil) -> [PageID: [Placement]] {
         let pagesByID = Dictionary(pages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let templatePages = CollectionTemplates.templatePageIDs(document)
         var found: [CollectionTemplateFinding] = []
@@ -11696,7 +13092,17 @@ enum CollectionLists {
                 CollectionTemplates.compileBindings(list.bindings, into: &compiled, collection: collection,
                                                     nodes: page.nodes.filter { layers.contains($0.id) }, schema: schema,
                                                     linksAvailable: linksAvailable, listID: list.id, findings: &found)
-                let resolution = resolve(list, collection: collection, collections: document.collections, findings: &found)
+                var resolution = resolve(list, collection: collection, collections: document.collections, findings: &found)
+                // OD-080 part B: every language lists the same items in the same
+                // order on the same pages (the default language's values decide).
+                if let ordering, let source = ordering.first(where: { $0.id == collection.id }) {
+                    var ignoredOrdering: [CollectionTemplateFinding] = []
+                    let byDefault = resolve(list, collection: source, collections: ordering, findings: &ignoredOrdering)
+                    let shown = Dictionary(collection.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    resolution = CollectionListResolution(publishedCount: byDefault.publishedCount,
+                        matchingCount: byDefault.matchingCount, items: byDefault.items.compactMap { shown[$0.id] },
+                        pageSize: byDefault.pageSize, explanation: byDefault.explanation)
+                }
                 result[page.id, default: []].append(Placement(collection: collection, list: list, subtree: layers,
                     compiled: compiled, resolution: resolution,
                     previousNodeID: control(list.previousNodeID), nextNodeID: control(list.nextNodeID)))
@@ -11712,7 +13118,7 @@ enum CollectionLists {
     /// or are left out. Interactions and section links inside a copy follow
     /// the copy.
     fileprivate static func expand(_ page: DocumentPage, placements: [Placement], number: Int,
-                                   document: CanonicalDocument) -> DocumentPage {
+                                   document: CanonicalDocument, formats: SiteValueFormats = .english) -> DocumentPage {
         let assets = Set(document.imageAssets.map(\.id))
         var copies: [NodeID: [DocumentNode]] = [:], roots: [NodeID: [NodeID]] = [:]
         var repeated = Set<NodeID>(), removed = Set<NodeID>()
@@ -11725,7 +13131,7 @@ enum CollectionLists {
             var written: [DocumentNode] = []
             for (slot, item) in items.enumerated() {
                 let ids = Dictionary(uniqueKeysWithValues: placement.subtree.map { ($0, copyID($0, slot: slot)) })
-                let context = placement.collection.expressionContext(for: item, in: document.collections)
+                let context = placement.collection.expressionContext(for: item, in: document.collections, formats: formats)
                 for original in originals {
                     var copy = DocumentNode(id: ids[original.id] ?? original.id, kind: original.kind, name: original.name,
                                             parent: original.parent, childIDs: original.childIDs.map { ids[$0] ?? $0 },
@@ -11778,11 +13184,12 @@ enum CollectionLists {
         return result
     }
 
-    fileprivate static func outputPages(_ page: DocumentPage, placements: [Placement],
-                                        document: CanonicalDocument) -> [CollectionTemplates.OutputPage] {
+    fileprivate static func outputPages(_ page: DocumentPage, placements: [Placement], document: CanonicalDocument,
+                                        formats: SiteValueFormats = .english) -> [CollectionTemplates.OutputPage] {
         let count = placements.map(\.resolution.pageCount).max() ?? 1
         return (1...count).map { number in
-            CollectionTemplates.OutputPage(page: expand(page, placements: placements, number: number, document: document),
+            CollectionTemplates.OutputPage(page: expand(page, placements: placements, number: number, document: document,
+                                                        formats: formats),
                                            isPrimary: number == 1, itemID: nil, listPageNumber: number)
         }
     }
@@ -11818,7 +13225,7 @@ enum CollectionLists {
         var result: [CollectionTemplateFinding] = []
         let listed = placements(document, pages: document.pages, findings: &result)
         let templatePages = CollectionTemplates.templatePageIDs(document)
-        var taken = Set(document.pages.filter { $0.role != .componentDefinition && !templatePages.contains($0.id) }.map(\.route.rawValue))
+        var taken = Set(document.pages.filter { $0.role.isWebsiteRoute && !templatePages.contains($0.id) }.map(\.route.rawValue))
         taken.formUnion(CollectionTemplates.itemLinkRoutes(document).values.map(\.rawValue))
         for page in document.pages {
             guard let placements = listed[page.id], let first = placements.first else { continue }
@@ -12239,8 +13646,20 @@ enum CollectionImport {
         }
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]) else { throw CollectionImportError.unreadable }
         guard (values.fileSize ?? 0) <= CollectionImportTable.maximumBytes else { throw CollectionImportError.tooLarge }
-        guard let data = try? Data(contentsOf: url) else { throw CollectionImportError.unreadable }
-        return try parse(data, format: format)
+        return try parse(try readBounded(url, limit: CollectionImportTable.maximumBytes), format: format)
+    }
+
+    /// SF-1005-007: reads at most `limit` bytes plus one, so a file that
+    /// reports no size, or grew after its size was checked, is refused as too
+    /// large instead of being read whole into memory.
+    static func readBounded(_ url: URL, limit: Int) throws -> Data {
+        let handle: FileHandle
+        do { handle = try FileHandle(forReadingFrom: url) } catch { throw CollectionImportError.unreadable }
+        defer { try? handle.close() }
+        let data: Data
+        do { data = try handle.read(upToCount: limit + 1) ?? Data() } catch { throw CollectionImportError.unreadable }
+        guard data.count <= limit else { throw CollectionImportError.tooLarge }
+        return data
     }
 
     /// A number as typed or exported: ASCII digits, sign, point and exponent
@@ -12528,6 +13947,9 @@ enum CollectionImport {
             skipped += 1
         }
         let columns = mapping.fields.sorted { $0.key < $1.key }
+        // OD-080 part A: new rows get each field's default where the row has no
+        // value (unmapped column, absent or empty cell); updated items never do.
+        let defaults = CollectionFieldDefaultStorage.defaults(in: collection)
         for (offset, cells) in table.rows.enumerated() {
             let row = offset + 1
             var values: [(field: CollectionFieldID, value: CollectionFieldValue?)] = []
@@ -12574,6 +13996,7 @@ enum CollectionImport {
             }
             var item = CollectionItem(slug: "item", status: mapping.newItemStatus)
             for entry in values { item.setValue(entry.value, for: entry.field) }
+            CollectionFieldDefaultStorage.apply(defaults, to: &item)
             let unique = uniqueSlug(slug ?? CollectionSlug.make(from: CollectionEditing.displayTitle(item, in: result), fallback: "item"))
             guard CollectionSlug.isValid(unique) else {
                 skip([.init(kind: .slug, row: row, column: mapping.slugColumn)])
@@ -12707,7 +14130,11 @@ enum CollectionEditing {
     /// items have a value (`CanonicalCollections.itemsWithValue`).
     static func removeField(_ field: CollectionFieldID, from collection: inout ContentCollection) {
         collection.fields.removeAll { $0.id == field }
-        for index in collection.items.indices { collection.items[index].setValue(nil, for: field) }
+        for index in collection.items.indices {
+            collection.items[index].setValue(nil, for: field)
+            // OD-080 part B: the field's translations go with it.
+            collection.items[index] = CollectionItemTranslations.removingField(field, from: collection.items[index])
+        }
     }
 
     /// Changing a type never discards data: text and rich text convert freely;
@@ -12722,11 +14149,22 @@ enum CollectionEditing {
         guard (textual.contains(current) && textual.contains(type)) || CanonicalCollections.itemsWithValue(for: field, in: collection) == 0 else {
             throw CollectionEditError.refused("Items have values in this field. Clear them first, or add a new field of the other type.")
         }
+        // OD-080 part B: translations are text; they never go silently either.
+        guard textual.contains(type) || !CollectionItemTranslations.hasTranslations(for: field, in: collection) else {
+            throw CollectionEditError.refused("Items have translations in this field. Clear them first, or add a new field of the other type.")
+        }
         guard type != .reference || target != nil else {
             throw CollectionEditError.refused("Choose the collection this reference field points to.")
         }
+        let previousTarget = collection.fields[index].referencedCollectionID
         collection.fields[index].type = type
         collection.fields[index].referencedCollectionID = type == .reference ? target : nil
+        // OD-080 part A: a default that no longer fits goes with the change
+        // (text and rich text keep it; a reference keeps it for the same collection).
+        if let value = collection.fields[index].defaultValue,
+           !value.matches(type) || (type == .reference && previousTarget != target) {
+            collection.fields[index].defaultValue = nil
+        }
     }
 
     static func moveField(_ field: CollectionFieldID, by offset: Int, in collection: inout ContentCollection) {
@@ -12734,6 +14172,39 @@ enum CollectionEditing {
         let destination = index + offset
         guard collection.fields.indices.contains(destination) else { return }
         collection.fields.swapAt(index, destination)
+    }
+
+    /// OD-080 part A: sets the default a NEW item gets for `field`
+    /// (copy-on-create: existing items keep their values). Nil or empty text
+    /// clears it, which is always allowed; setting one is refused until the
+    /// document schema stores defaults (`CollectionFieldDefaultStorage.isAvailable`).
+    /// `collections` is the draft (reference targets resolve against it).
+    static func setDefaultValue(_ value: CollectionFieldValue?, of field: CollectionFieldID,
+                                in collection: inout ContentCollection, collections: [ContentCollection],
+                                assetIDs: Set<AssetID>) throws {
+        guard let index = collection.fields.firstIndex(where: { $0.id == field }) else {
+            throw CollectionEditError.refused("The field no longer exists.")
+        }
+        guard let value, !value.isEmpty else {
+            collection.fields[index].defaultValue = nil
+            return
+        }
+        guard CollectionFieldDefaultStorage.isAvailable else {
+            throw CollectionEditError.refused(CollectionFieldDefaultStorage.unavailableMessage)
+        }
+        if case .image(let asset) = value, !assetIDs.contains(asset) {
+            throw CollectionEditError.refused("The image is no longer in this project. Choose another image for the default.")
+        }
+        var current = collections
+        if let position = current.firstIndex(where: { $0.id == collection.id }) {
+            current[position] = collection
+        } else {
+            current.append(collection)
+        }
+        guard CollectionFieldDefaultStorage.isValid(value, for: collection.fields[index], in: current) else {
+            throw CollectionEditError.refused("A default must match the field type, stay within 64 KB without a NUL character, and point to an existing item.")
+        }
+        collection.fields[index].defaultValue = value
     }
 
     static func removeCollection(_ id: CollectionID, from collections: inout [ContentCollection]) throws {
@@ -12744,8 +14215,11 @@ enum CollectionEditing {
         collections.removeAll { $0.id == id }
     }
 
+    /// A new draft item; OD-080 part A: every field with a default starts with it.
     static func newItem(in collection: ContentCollection) -> CollectionItem {
-        CollectionItem(slug: CollectionSlug.unique("item", existing: Set(collection.items.map(\.slug))))
+        var item = CollectionItem(slug: CollectionSlug.unique("item", existing: Set(collection.items.map(\.slug))))
+        CollectionFieldDefaultStorage.apply(CollectionFieldDefaultStorage.defaults(in: collection), to: &item)
+        return item
     }
 
     /// Inserts a draft copy after the original and returns it.
@@ -12755,9 +14229,33 @@ enum CollectionEditing {
         let source = collection.items[index]
         let slug = CollectionSlug.unique(CollectionSlug.make(from: "\(source.slug.prefix(50)) copy"),
                                          existing: Set(collection.items.map(\.slug)))
-        let copy = CollectionItem(slug: slug, status: .draft, values: source.values)
+        let copy = CollectionItem(slug: slug, status: .draft, values: source.values, translations: source.translations)
         collection.items.insert(copy, at: index + 1)
         return copy
+    }
+
+    /// OD-080 part B: sets (`value`) or clears (`nil`) the translation of one
+    /// text or rich text value of `item` in a language other than the
+    /// default. Apply the result with `prepare` (one undoable `setCollections`).
+    static func setTranslation(_ value: String?, field: CollectionFieldID, item: CollectionItemID,
+                               localeID: SiteLocaleID, in collection: inout ContentCollection,
+                               localization: SiteLocalization?) throws {
+        guard let localization else { throw CollectionEditError.refused("Add a second language in Languages before translating.") }
+        guard localization.locale(localeID) != nil else { throw CollectionEditError.refused("This language is no longer part of the site.") }
+        guard localeID != localization.defaultLocaleID else {
+            throw CollectionEditError.refused("The default language's value is the item's own value. Edit it in the field.")
+        }
+        guard let record = collection.field(field), CollectionItemTranslations.isTranslatable(record.type) else {
+            throw CollectionEditError.refused("Only text and rich text fields have translations; other values are the same in every language.")
+        }
+        guard let index = collection.items.firstIndex(where: { $0.id == item }) else {
+            throw CollectionEditError.refused("The item no longer exists.")
+        }
+        if let value, value.utf8.count > ContentCollection.maximumTextBytes || value.contains("\u{0}") {
+            throw CollectionEditError.refused("A translation must stay within 64 KB without a NUL character.")
+        }
+        collection.items[index] = CollectionItemTranslations.setting(value, field: field, localeID: localeID,
+                                                                     on: collection.items[index])
     }
 
     static func missingRequiredFields(_ item: CollectionItem, in collection: ContentCollection) -> [CollectionField] {
@@ -12846,7 +14344,12 @@ enum DocumentSerializer {
     // Schema 27 adds query containers and container-query rules (SF-0605,
     // ADR-0031), suppressed responsive-audit findings (SF-0606, ADR-0032) and
     // the site address and social image in website metadata (SF-1207, ADR-0034).
-    static let currentSchemaVersion = CanonicalContainerQueries.documentSchema
+    // Schema 28 adds the shared site header and footer: the `siteChrome` page
+    // role and the per-page `site.chrome.v1.` Site setting (ADR-0165, OD-165).
+    // Schema 29 merges the Design content padding into Inner spacing with the
+    // closed content-box marker (OD-167) and carries the other additive
+    // schema-29 keys (owner 2026-12-01 3:47 PM: one shared bump).
+    static let currentSchemaVersion = CanonicalInnerSpacing.documentSchema
     static let minimumSupportedSchemaVersion = 1
 
     private struct SchemaHeader: Decodable {
@@ -13136,6 +14639,13 @@ enum DocumentSerializer {
     }
 
     static func decode(_ data: Data, checkpoint: () throws -> Void = {}) throws -> CanonicalDocument {
+        try decodeReportingConversions(data, checkpoint: checkpoint).document
+    }
+
+    /// `decode` plus the values the upgrade could not keep (OD-167: "Node
+    /// <name>: inner spacing <P> dropped, kept <C>"), for the migration report.
+    static func decodeReportingConversions(_ data: Data, checkpoint: () throws -> Void = {}) throws
+        -> (document: CanonicalDocument, conversions: [String]) {
         try checkpoint()
         let decoder = JSONDecoder()
         let header: SchemaHeader
@@ -13222,7 +14732,7 @@ enum DocumentSerializer {
                     }
                 }
             } catch { throw DocumentSerializationError.malformedInput }
-        case 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, currentSchemaVersion:
+        case 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, currentSchemaVersion:
             do {
                 let strictDecoder = JSONDecoder()
                 strictDecoder.userInfo[SiteForgeDecodingPolicy.strictCurrentSchema] = true
@@ -13246,6 +14756,13 @@ enum DocumentSerializer {
            document.componentDefinitions.contains(where: { $0.nodes.contains { $0.kind == .component } }) {
             throw DocumentSerializationError.malformedInput
         }
+        // ADR-0165: the shared site header and footer need schema 28.
+        if header.schemaVersion < CanonicalSiteChrome.documentSchema,
+           document.pages.contains(where: { page in
+               page.role == .siteChrome || page.nodes.contains { $0.properties.contains(where: CanonicalSiteChrome.ownsProperty) }
+           }) {
+            throw DocumentSerializationError.malformedInput
+        }
         // SF-0804: SVG image assets need schema 27.
         if header.schemaVersion < CanonicalContainerQueries.documentSchema,
            document.imageAssets.contains(where: { $0.format == .svg }) {
@@ -13265,6 +14782,16 @@ enum DocumentSerializer {
         }
         // OD-035 / SF-1001: collections need schema 27.
         if header.schemaVersion < CanonicalCollections.documentSchema, !document.collections.isEmpty {
+            throw DocumentSerializationError.malformedInput
+        }
+        // OD-080 part A: collection field defaults need schema 29 (CollectionFieldDefaultStorage).
+        if header.schemaVersion < CollectionFieldDefaultStorage.documentSchema,
+           CollectionFieldDefaultStorage.uses(document.collections) {
+            throw DocumentSerializationError.malformedInput
+        }
+        // OD-080 part B: collection item translations need schema 29.
+        if header.schemaVersion < CollectionItemTranslations.documentSchema,
+           CollectionItemTranslations.uses(document.collections) {
             throw DocumentSerializationError.malformedInput
         }
         // SF-1207 / SF-1107: website metadata version 2 and 3 fields need schema 27.
@@ -13374,13 +14901,44 @@ enum DocumentSerializer {
            document.pages.contains(where: { $0.nodes.contains { $0.kind.isLinkControl } }) {
             throw DocumentSerializationError.malformedInput
         }
+        // OD-142 (schema 29): scoped (variant) translation keys are new.
+        if header.schemaVersion < CanonicalVariantTranslations.documentSchema,
+           CanonicalVariantTranslations.uses(document.pages) {
+            throw DocumentSerializationError.malformedInput
+        }
+        // OD-090 part 2: page translations need schema 29.
+        if header.schemaVersion < CanonicalPageTranslations.documentSchema, CanonicalPageTranslations.uses(document.pages) {
+            throw DocumentSerializationError.malformedInput
+        }
+        // OD-141 (schema 29): nested override paths are new.
+        if header.schemaVersion < CanonicalComponentPaths.documentSchema,
+           CanonicalComponentPaths.usesPaths(document.pages) {
+            throw DocumentSerializationError.malformedInput
+        }
+        // ADR-0168 §B (schema 29): per-instance appearance is new.
+        if header.schemaVersion < CanonicalInstanceAppearance.documentSchema,
+           document.pages.contains(where: { $0.nodes.contains(where: CanonicalInstanceAppearance.hasOverrides) }) {
+            throw DocumentSerializationError.malformedInput
+        }
+        // OD-167 (schema 29): content boxes and variant Inner spacing are new; older documents
+        // move their box padding into `layout.padding` here, before validation.
+        if header.schemaVersion < CanonicalInnerSpacing.documentSchema,
+           document.pages.contains(where: { page in page.nodes.contains { node in
+               node.properties.contains { CanonicalInnerSpacing.requiresCurrentSchema($0.key.rawValue) }
+           } }) {
+            throw DocumentSerializationError.malformedInput
+        }
+        var conversions: [String] = []
+        if header.schemaVersion < CanonicalInnerSpacing.documentSchema {
+            conversions = CanonicalInnerSpacing.migrateLegacyBoxPadding(in: &document)
+        }
         do {
             try document.validate(checkpoint: checkpoint)
             try CanonicalComponentOverrides.validateSerializableRetention(document, checkpoint: checkpoint)
         } catch let error as ModelValidationError {
             throw DocumentSerializationError.invalidModel(error)
         }
-        return document
+        return (document, conversions)
     }
 
     static func schemaVersion(in data: Data) throws -> Int {
@@ -13395,7 +14953,7 @@ enum DocumentSerializer {
 // MARK: - Document migrations (SF-0309, ADR-0130)
 // The registry orders and describes the upgrades `DocumentSerializer` already
 // performs; it adds a dry-run report, loss checks and refusal, never a second
-// conversion path. Still document schema 27.
+// conversion path. Document schema 29 (OD-167 and the shared schema-29 bump).
 
 /// One step in the closed registry of document schema upgrades.
 struct DocumentMigrationStep: Equatable, Sendable {
@@ -13462,6 +15020,10 @@ struct DocumentMigrationReport: Equatable, Sendable {
     let migratedPageCount: Int
     let migratedNodeCount: Int
     let sourceByteCount: Int
+    /// OD-167: one line per value the upgrade changed ("Node <name>:
+    /// inner spacing <P> dropped, kept <C>", or a lossless variant
+    /// conversion, R10-F2); empty when nothing changed.
+    var conversions: [String] = []
 
     var needsMigration: Bool { sourceSchemaVersion < targetSchemaVersion }
     /// What the current schema requires in addition (for example the minimum
@@ -13476,11 +15038,13 @@ struct DocumentMigrationReport: Equatable, Sendable {
         if addedPageCount > 0 || addedNodeCount > 0 {
             text += "; added \(addedPageCount) page(s) and \(addedNodeCount) element(s) the current schema requires"
         }
-        return text + "."
+        return text + "." + (conversions.isEmpty ? "" : " Changed \(conversions.count) value(s) during the upgrade; see the details.")
     }
 
     /// One line per step, oldest first, for details and diagnostics exports.
     var stepLines: [String] { steps.map { "Schema \($0.fromSchema) to \($0.toSchema): \($0.summary)" } }
+    /// The step lines followed by the conversion lines (OD-167).
+    var detailLines: [String] { stepLines + conversions }
 }
 
 /// A dry-run report together with the stored document bytes it describes, so
@@ -13541,6 +15105,8 @@ enum DocumentMigrations {
         .init(fromSchema: 24, toSchema: 25, summary: "Adds instance-owned slot content and slot rules."),
         .init(fromSchema: 25, toSchema: 26, summary: "Adds property-only component variants."),
         .init(fromSchema: 26, toSchema: 27, summary: "Adds container queries, responsive-audit suppressions and the other optional schema-27 features."),
+        .init(fromSchema: 27, toSchema: 28, summary: "Adds the shared site header and footer (site chrome graph and per-page Site setting). Existing pages keep their own header and footer."),
+        .init(fromSchema: 28, toSchema: 29, summary: "Merges the Design content padding into Inner spacing (objects that used it keep their content-box layout); adds optional collection field defaults, translated collection item values, translated page names, titles and descriptions, nested component override paths, per-instance appearance and translations of variant text."),
     ]
 
     /// Throws unless the registry is one contiguous chain from the minimum
@@ -13584,8 +15150,11 @@ enum DocumentMigrations {
         let chain = try path(from: schema)
         let source = storedIdentifiers(in: data)
         let document: CanonicalDocument
+        let conversions: [String]
         do {
-            document = try DocumentSerializer.decode(data)
+            let decoded = try DocumentSerializer.decodeReportingConversions(data)
+            document = decoded.document
+            conversions = decoded.conversions
         } catch DocumentSerializationError.unsupportedSchema(let version) {
             throw version > DocumentSerializer.currentSchemaVersion
                 ? DocumentMigrationRefusal.newerSchema(version)
@@ -13612,7 +15181,8 @@ enum DocumentMigrations {
             sourceNodeCount: source.nodes.count,
             migratedPageCount: migratedPages.count,
             migratedNodeCount: migratedNodes.count,
-            sourceByteCount: data.count
+            sourceByteCount: data.count,
+            conversions: conversions
         )
     }
 

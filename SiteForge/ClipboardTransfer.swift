@@ -18,7 +18,22 @@ struct SiteForgeClipboardEnvelope: Codable, Equatable, Sendable {
     /// Version 8 carries query containers and container-query rules (SF-0605)
     /// and suppressed responsive-audit findings (SF-0606).
     static let versionWithContainerQueries = 8
-    static let currentVersion = versionWithContainerQueries
+    /// Version 9 carries the document schema 29 keys (owner 2026-12-01 3:47 PM:
+    /// one shared bump): the OD-167 content-box marker and the other additive
+    /// schema-29 namespaces listed in `schema29KeyPrefixes`.
+    static let versionWithSchema29Data = 9
+    static let currentVersion = versionWithSchema29Data
+
+    /// Schema 29: any key only document schema 29 can hold.
+    static func carriesSchema29Data(_ nodes: [DocumentNode]) -> Bool {
+        nodes.contains { node in node.properties.contains { property in
+            Self.schema29KeyPrefixes.contains { property.key.rawValue.hasPrefix($0) }
+                || CanonicalVariantTranslations.isScopedKey(property.key.rawValue)
+                || CanonicalPageTranslations.isPageKey(property.key.rawValue)
+                || CanonicalInnerSpacing.requiresCurrentSchema(property.key.rawValue)
+        } }
+    }
+    static let schema29KeyPrefixes: [String] = [CanonicalComponentPaths.namespace, CanonicalInstanceAppearance.namespace]
 
     /// SF-0605: any container name or container-query rule.
     static func carriesContainerQueries(_ nodes: [DocumentNode]) -> Bool {
@@ -90,7 +105,9 @@ struct SiteForgeClipboardEnvelope: Codable, Equatable, Sendable {
         let requiresV6 = Self.carriesSlotContent(nodes + componentDefinitions.flatMap(\.nodes))
         let requiresV7 = Self.carriesVariantData(nodes + componentDefinitions.flatMap(\.nodes))
         let requiresV8 = Self.carriesContainerQueries(nodes + componentDefinitions.flatMap(\.nodes))
-        self.version = version ?? (requiresV8 ? Self.versionWithContainerQueries
+        let requiresV9 = Self.carriesSchema29Data(nodes + componentDefinitions.flatMap(\.nodes))
+        self.version = version ?? (requiresV9 ? Self.versionWithSchema29Data
+            : requiresV8 ? Self.versionWithContainerQueries
             : requiresV7 ? Self.versionWithVariants
             : requiresV6 ? Self.versionWithSlotContent
             : requiresV5 ? Self.versionWithLinkedBoxStyles
@@ -114,19 +131,46 @@ struct SiteForgeClipboardEnvelope: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         try requireExactKeys(CodingKeys.self, in: decoder)
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        version = try values.decode(Int.self, forKey: .version)
+        let storedVersion = try values.decode(Int.self, forKey: .version)
         sourceDocumentID = try values.decode(DocumentID.self, forKey: .sourceDocumentID)
         sourcePageID = try values.decode(PageID.self, forKey: .sourcePageID)
         roots = try values.decode([NodeID].self, forKey: .roots)
-        nodes = try values.decode([DocumentNode].self, forKey: .nodes)
+        var decodedNodes = try values.decode([DocumentNode].self, forKey: .nodes)
         imageDependencies = try values.decode([ClipboardImageDependency].self, forKey: .imageDependencies)
         colorTokenDependencies = try values.decode([LocalColorToken].self, forKey: .colorTokenDependencies)
         reusableStyleDependencies = try values.decode([ClipboardReusableStyleDependency].self, forKey: .reusableStyleDependencies)
-        componentDefinitions = try values.decode([DocumentPage].self, forKey: .componentDefinitions)
-        try validate()
+        var decodedDefinitions = try values.decode([DocumentPage].self, forKey: .componentDefinitions)
+        // Schema 29 keys first appear in v9. An older clipboard's Design
+        // content padding moves into Inner spacing exactly as a document
+        // upgrade does (OD-167), so pasting it keeps its layout.
+        if storedVersion < Self.versionWithSchema29Data {
+            guard !Self.carriesSchema29Data(decodedNodes + decodedDefinitions.flatMap(\.nodes)) else {
+                throw ClipboardTransferError.unsupportedVersion
+            }
+            _ = CanonicalInnerSpacing.migrateLegacyBoxPadding(&decodedNodes)
+            for index in decodedDefinitions.indices {
+                _ = CanonicalInnerSpacing.migrateLegacyBoxPadding(&decodedDefinitions[index].nodes)
+            }
+        }
+        // Migrated padding requires v9 on re-encode. Validate compatibility
+        // against the original header so migration cannot bypass version gates.
+        version = storedVersion < Self.versionWithSchema29Data
+            && Self.carriesSchema29Data(decodedNodes + decodedDefinitions.flatMap(\.nodes))
+            ? Self.versionWithSchema29Data : storedVersion
+        nodes = decodedNodes
+        componentDefinitions = decodedDefinitions
+        try validate(version: storedVersion)
     }
 
     func validate() throws {
+        if version < Self.versionWithSchema29Data,
+           Self.carriesSchema29Data(nodes + componentDefinitions.flatMap(\.nodes)) {
+            throw ClipboardTransferError.unsupportedVersion
+        }
+        try validate(version: version)
+    }
+
+    private func validate(version: Int) throws {
         guard (Self.versionWithoutUsageNotes...Self.currentVersion).contains(version) else {
             throw ClipboardTransferError.unsupportedVersion
         }
@@ -255,9 +299,8 @@ struct SiteForgeClipboardEnvelope: Codable, Equatable, Sendable {
         }
         // The same references copying collects (translated images included).
         let referencedAssets = Set(allNodes.flatMap(CanonicalGraphReferences.assets))
-        let referencedTokens = Set(allNodes.flatMap { node in
-            LocalColorTarget.allCases.compactMap { LocalColorTokenBinding.id(for: node, target: $0) }
-        })
+        // Review R10-F11: the same token references copying collects (appearance overrides included).
+        let referencedTokens = Set(allNodes.flatMap(CanonicalGraphReferences.tokens))
         let referencedStyles = Set(try allNodes.flatMap(CanonicalReusableStyleIndex.strictlyDecodedAppliedIDs))
         guard referencedAssets == Set(imageDependencies.map { $0.asset.id }),
               referencedTokens == Set(colorTokenDependencies.map(\.id)),
@@ -391,6 +434,16 @@ struct ClipboardImageDependency: Codable, Equatable, Sendable {
               descriptor.byteCount == bytes.count,
               ProjectResourceStore.digest(bytes) == descriptor.sha256 else {
             throw ClipboardTransferError.invalidDependency
+        }
+        // SF-0804-004 / OD-045 (lane Q08): only sanitized SVG bytes enter a
+        // project, so pasted SVG must already be the canonical sanitized form
+        // and must not travel under another image type.
+        let svgType = ImageAssetFormat.svg.mediaType
+        if asset.format == .svg || descriptor.mediaType == svgType {
+            guard asset.format == .svg, descriptor.mediaType == svgType,
+                  SVGAssetSanitizer.isCanonicalSanitized(bytes) else {
+                throw ClipboardTransferError.invalidDependency
+            }
         }
     }
 }
@@ -789,6 +842,10 @@ struct ClipboardTransferRegistry {
               !container.selectionBooleanProperty("hidden") else {
             throw ClipboardTransferError.invalidTarget
         }
+        // ADR-0165: the site header and footer graph holds only its Header and Footer.
+        if page.role == .siteChrome, page.rootNodeIDs.first == containerID {
+            throw ClipboardTransferError.unavailable(CanonicalSiteChrome.pasteIntoGraphRootMessage)
+        }
         destination = .node(containerID)
         // OD-018: a slot target appends after the slot's last top-level item.
         var slotTarget: (slot: ExposedComponentSlotProperty, existing: [DocumentNode], marker: NodeProperty?)?
@@ -814,8 +871,9 @@ struct ClipboardTransferRegistry {
         var assetMap: [AssetID: AssetID] = [:]
         var resourceDependencies: [ClipboardImageDependency] = []
         var assetCommands: [DocumentCommand] = []
+        // Every dependency was validated by `envelope.validate()` above (and
+        // at decode). SVG checks parse the whole file, so not a third time here.
         for dependency in envelope.imageDependencies {
-            try dependency.validate()
             if let existing = document.imageAssets.first(where: { $0.contentHash == dependency.asset.contentHash }) {
                 assetMap[dependency.asset.id] = existing.id
             } else {
@@ -912,8 +970,8 @@ struct ClipboardTransferRegistry {
                     || SiteTranslationKey(rawValue: key)?.field == .imageAssetID,
                    case .string(let raw) = value, let old = AssetID(uuidString: raw), let mapped = assetMap[old] {
                     value = .string(mapped.description)
-                } else if key.hasPrefix(LocalColorTokenBinding.prefix), case .string(let raw) = value,
-                          let old = ColorTokenID(uuidString: raw), let mapped = tokenMap[old] {
+                } else if key.hasPrefix(LocalColorTokenBinding.prefix) || CanonicalInstanceAppearance.isTokenReferenceKey(key),
+                          case .string(let raw) = value, let old = ColorTokenID(uuidString: raw), let mapped = tokenMap[old] {
                     value = .string(mapped.description)
                 } else if key == CanonicalReusableStyleIndex.appliedKey, case .string(let raw) = value {
                     let remapped = try raw.split(separator: ",", omittingEmptySubsequences: false).map { part -> String in
@@ -1390,8 +1448,8 @@ struct ClipboardTransferRegistry {
                             || SiteTranslationKey(rawValue: key)?.field == .imageAssetID,
                           case .string(let raw) = property.value, let id = AssetID(uuidString: raw), let semantic = assets[id] {
                     value = "asset:\(semantic)"
-                } else if key.hasPrefix(LocalColorTokenBinding.prefix), case .string(let raw) = property.value,
-                          let id = ColorTokenID(uuidString: raw), let semantic = tokens[id] {
+                } else if key.hasPrefix(LocalColorTokenBinding.prefix) || CanonicalInstanceAppearance.isTokenReferenceKey(key),
+                          case .string(let raw) = property.value, let id = ColorTokenID(uuidString: raw), let semantic = tokens[id] {
                     value = "token:\(semantic)"
                 } else if key == CanonicalReusableStyleIndex.appliedKey, case .string(let raw) = property.value {
                     value = "styles:" + (try raw.split(separator: ",", omittingEmptySubsequences: false).map { part in

@@ -203,6 +203,33 @@ final class PersistedHistoryTests: XCTestCase {
         XCTAssertTrue(CanonicalComponentText.overrides(on: recovery.session.document.pages[0].nodes[1]).isEmpty)
     }
 
+    // Lane C4 (owner 2026-12-01 3:14 PM EST): Rename Layer (`renameNode`) and
+    // Lock (`locked` property) history entries save and restore exactly.
+    func testLayerRenameAndLockHistoryRestoresAfterReopen() async throws {
+        let pageID = PageID(), rootID = NodeID(), textID = NodeID()
+        let text = DocumentNode(id: textID, kind: .text, name: "Heading", parent: .node(rootID),
+            properties: [NodeProperty(key: PropertyKey(rawValue: "text.content"), value: .string("Hello"))])
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Body", parent: .page(pageID), childIDs: [textID])
+        let document = CanonicalDocument(id: DocumentID(), pages: [
+            DocumentPage(id: pageID, name: "Home", rootNodeIDs: [rootID], nodes: [root, text])
+        ])
+        let session = DocumentSession(document: document)
+        let registry = LayerCommandRegistry()
+        try session.execute(registry.prepare(.rename(textID, name: "Title"), pageID: pageID, in: session.document).command)
+        try session.execute(registry.prepare(.setLocked([textID], locked: true), pageID: pageID, in: session.document).command)
+        try session.undo()
+        let store = PersistedHistoryStore()
+        let history = try await store.encodeRetained(session.historySnapshot())
+        XCTAssertTrue(String(decoding: history, as: UTF8.self).contains("\"renameNode\""))
+        let loaded = try await store.load(from: ProjectPackage(document: session.document,
+            optionalMembers: [.init(path: PersistedHistoryStore.memberPath, data: history)]))
+        guard case .restored(let snapshot) = loaded else { return XCTFail("Layer history must restore: \(loaded)") }
+        XCTAssertEqual(snapshot.undoEntries.map(\.commandName), [.renameNode])
+        XCTAssertEqual(snapshot.undoEntries.first?.inverse,
+                       .renameNode(RenameNodeCommand(pageID: pageID, nodeID: textID, name: "Heading")))
+        XCTAssertEqual(snapshot.redoEntries.map(\.commandName), [.setProperty])
+    }
+
     func testWebsiteMetadataForgedRedoInverseCannotHideOutsidePageContent() async throws {
         let session = DocumentSession()
         try session.execute(.setWebsiteMetadata(.init(documentID: session.document.id,
@@ -836,6 +863,82 @@ final class PersistedHistoryTests: XCTestCase {
     // language drops its translations in the same undoable edit (counted
     // first); a new default swaps values without losing text; turning
     // languages off drops every translation; orphans are never shown.
+    // OD-142 (ADR-0087 amendment, schema 29): a variant's text translation is
+    // `locale.translation.v1.<language>.variant.<target>.text` beside the
+    // override; it falls back like base text (own → fallback → the variant's
+    // default-language text, reported missing); `override.` stays reserved.
+    func testVariantTextTranslationKeyParsesValidatesNextToOverrideAndRequiresSchema29() throws {
+        typealias V = CanonicalVariantTranslations
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let english = localization.defaultLocaleID
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        let german = try SiteLocalizationEditing.addLocale(code: "de", name: "Deutsch", to: &localization)
+        let small = CanonicalVariantTarget.value(ComponentVariantValueID())
+        let pageID = PageID()
+        var node = DocumentNode(kind: .text, name: "Title", parent: .page(pageID), properties: [
+            NodeProperty(key: .init(rawValue: "content.text"), value: .string("Hello")),
+            NodeProperty(key: .init(rawValue: CanonicalComponentVariants.overrideKey(small, "content.text")), value: .string("Hi"),
+                         origin: .authored),
+        ])
+        let key = SiteVariantTranslationKey(localeID: french.id, target: small)
+        XCTAssertEqual(SiteVariantTranslationKey(rawValue: key.rawValue), key)
+        XCTAssertTrue(key.rawValue.hasSuffix(".variant." + small.keySegment + ".text"))
+        XCTAssertNil(SiteTranslationKey(rawValue: key.rawValue), "The base parser never reads a scoped key")
+        let reserved = SiteTranslationKey.namespace + french.id.description + ".override.x.text"
+        XCTAssertNil(SiteVariantTranslationKey(rawValue: reserved))
+        XCTAssertTrue(V.isScopedKey(reserved))
+        XCTAssertNil(SiteVariantTranslationKey(rawValue: SiteTranslationKey.namespace + french.id.description + ".variant." + small.keySegment + ".image.alt"),
+                     "Variant scope translates text only")
+
+        node.properties.append(NodeProperty(key: .init(rawValue: key.rawValue), value: .string("Salut"), origin: .authored))
+        XCTAssertNoThrow(try V.validate(node))
+        XCTAssertNoThrow(try CanonicalTranslations.validate(node, assetIDs: []))
+        XCTAssertEqual(V.textTargets(on: node), [small])
+        var orphan = node
+        orphan.properties.removeAll { $0.key.rawValue == CanonicalComponentVariants.overrideKey(small, "content.text") }
+        XCTAssertThrowsError(try V.validate(orphan), "A variant translation needs its override")
+        var reservedNode = node
+        reservedNode.properties.append(NodeProperty(key: .init(rawValue: reserved), value: .string("x"), origin: .authored))
+        XCTAssertThrowsError(try CanonicalTranslations.validate(reservedNode, assetIDs: []), "override. is reserved")
+
+        XCTAssertEqual(V.resolve(small, on: node, for: french.id, in: localization)?.value, "Salut")
+        XCTAssertEqual(V.resolve(small, on: node, for: french.id, in: localization)?.source, .translation)
+        XCTAssertEqual(V.resolve(small, on: node, for: german.id, in: localization)?.value, "Hi",
+                       "No translation in the chain: the variant's default-language text")
+        XCTAssertEqual(V.resolve(small, on: node, for: german.id, in: localization)?.source, .defaultValue)
+        XCTAssertEqual(V.resolve(small, on: node, for: english, in: localization)?.value, "Hi")
+        var withFallback = localization
+        let germanIndex = try XCTUnwrap(withFallback.locales.firstIndex { $0.id == german.id })
+        withFallback.locales[germanIndex].fallbackLocaleID = french.id
+        XCTAssertEqual(V.resolve(small, on: node, for: german.id, in: withFallback)?.source, .fallback)
+        let translated = V.translatedOverrides(node, to: french.id, in: localization)
+        XCTAssertEqual(translated.insertionStringProperty(CanonicalComponentVariants.overrideKey(small, "content.text")), "Salut")
+        XCTAssertEqual(V.translatedOverrides(node, to: german.id, in: localization), node)
+
+        var document = CanonicalDocument(pages: [DocumentPage(id: pageID, name: "Card", route: .init(rawValue: "/card"),
+                                                              rootNodeIDs: [node.id], nodes: [node])])
+        document.localization = localization
+        let report = SiteTranslationReport.build(document)
+        XCTAssertEqual(report.translatableCount, 2, "The base text and the variant's text")
+        XCTAssertEqual(report.missingCount(french.id), 1)
+        XCTAssertEqual(report.missingCount(german.id), 2)
+        XCTAssertEqual(report.gaps.filter { $0.variantTarget == small }.map(\.localeID), [german.id])
+        XCTAssertTrue(V.uses(document.pages))
+        XCTAssertTrue(SiteForgeClipboardEnvelope.carriesSchema29Data([node]))
+        XCTAssertEqual(V.documentSchema, 29)
+        let pasted = SiteTranslationEditing.pastableProperties(node.properties, into: SiteLocalization(
+            defaultLocaleID: french.id, locales: localization.locales))
+        XCTAssertFalse(pasted.contains { $0.key.rawValue == key.rawValue }, "The destination's default language is never a translation")
+        // Removing German removes its variant translations; promoting French swaps them with the override.
+        var withGerman = node
+        withGerman.properties.append(NodeProperty(key: .init(rawValue: SiteVariantTranslationKey(localeID: german.id, target: small).rawValue),
+                                                  value: .string("Hallo"), origin: .authored))
+        XCTAssertEqual(V.transitionCommands(on: withGerman, pageID: pageID, kept: [english, french.id],
+                                            from: nil, to: nil, keepsOldDefault: false).count, 1)
+        XCTAssertEqual(V.transitionCommands(on: node, pageID: pageID, kept: [english, french.id],
+                                            from: english, to: french.id, keepsOldDefault: true).count, 2)
+    }
+
     func testSiteTranslationReportAndLanguageChangesKeepTranslationsConsistent() throws {
         let fixture = try siteTranslationFixture()
         let pageID = fixture.pageID, headingID = fixture.headingID, pictureID = fixture.pictureID
@@ -1268,7 +1371,8 @@ final class PersistedHistoryTests: XCTestCase {
         XCTAssertFalse(shell.canvasMirrorsRightToLeft)
         XCTAssertFalse(shell.canvasLanguageStatus.contains("mirrors"))
 
-        // Shown: mirrored, explained, and moving/resizing are refused with the recovery.
+        // Shown: mirrored and explained; OD-090 part 1b (owner 2026-12-01 3:47 PM, D-090-a A):
+        // moving and resizing follow the mirrored layout instead of being refused.
         XCTAssertTrue(shell.showCanvasLanguage(arabic.id))
         XCTAssertTrue(shell.canvasMirrorsRightToLeft)
         XCTAssertTrue(shell.canvasLanguageStatus.contains(SiteRightToLeftCanvasLayout.statusNote))
@@ -1277,8 +1381,9 @@ final class PersistedHistoryTests: XCTestCase {
         XCTAssertNotEqual(shell.lastTransformAnnouncement, SiteRightToLeftCanvasLayout.transformRefusal,
                           "A press that would not move or resize the selection is not refused aloud")
         shell.performTransform(.move(delta: WorldVector(dx: 8, dy: 0), constraint: .none), provenance: .keyboard)
-        XCTAssertEqual(shell.lastTransformAnnouncement, SiteRightToLeftCanvasLayout.transformRefusal)
-        XCTAssertEqual(session.document, committed, "A mirrored canvas never changes the document")
+        XCTAssertNotEqual(shell.lastTransformAnnouncement, SiteRightToLeftCanvasLayout.transformRefusal,
+                          "OD-090 part 1b: the mirrored canvas no longer refuses moving")
+        XCTAssertEqual(session.document, committed, "Nothing is selected, so nothing changes")
         XCTAssertEqual(session.nextUndoLabel, undoLabel)
 
         // An authored left-to-right direction stops mirroring; Undo mirrors again.
@@ -1423,14 +1528,16 @@ final class PersistedHistoryTests: XCTestCase {
         XCTAssertEqual(FeatureFlagRegistry.definition(.siteLanguages)?.summary.contains("canvas and Local Preview"), true)
     }
 
-    // SF-1007-002/003/007/008, SF-1506-003 (OD-038, ADR-0087): a right-to-left
-    // default language mirrors the canvas only while Mirror Layout is on (view
-    // state; moving, resizing and canvas text editing refused with the
-    // recovery); text keeps the alignment export writes; the scene worker
-    // translates for the shown language; the canvas status follows every
-    // revision; Website Preview opens the shown language's address; the
-    // Geometry Inspector says a computed X is mirrored.
-    func testSiteRightToLeftDefaultMirrorsOnRequestKeepsExportedAlignmentAndOpensPreviewInTheShownLanguage() async throws {
+    // SF-1007-002/003/007/008, SF-1506-003 (OD-038, ADR-0087; OD-090 part 1b,
+    // owner 2026-12-01 3:47 PM): a right-to-left default language mirrors the
+    // canvas at every open while Mirror Layout is on (view state, off per
+    // window); on the live mirrored canvas a keyboard move commits as one undo
+    // step and goes where the arrow points, and canvas text editing starts;
+    // text keeps the alignment export writes; the scene worker translates for
+    // the shown language; the canvas status follows every revision; Website
+    // Preview opens the shown language's address; the Geometry Inspector says a
+    // computed X is mirrored. (Review R17-F2: renamed from …MirrorsOnRequest….)
+    func testSiteRightToLeftDefaultMirrorsAtEveryOpenKeepsExportedAlignmentAndOpensPreviewInTheShownLanguage() async throws {
         let fixture = try siteTranslationFixture()
         let pageID = fixture.pageID, headingID = fixture.headingID
         var localization = try SiteLocalizationEditing.start(code: "ar", name: "Arabic")
@@ -1444,10 +1551,17 @@ final class PersistedHistoryTests: XCTestCase {
         let undoLabel = session.nextUndoLabel
         let shell = WorkspaceShellState(documentSession: session, announcementPoster: AccessibilityAnnouncementPoster { _ in })
         XCTAssertTrue(shell.canvasDefaultReadsRightToLeft)
-        XCTAssertFalse(shell.canvasMirrorsRightToLeft, "A right-to-left default is mirrored only on request")
+        // OD-090 part 1b (owner 2026-12-01 3:47 PM, D-090-b A): Mirror Layout is on at every open
+        // for a right-to-left default; turning it off lasts for this window.
+        XCTAssertTrue(shell.canvasMirrorsDefaultLanguage)
+        XCTAssertTrue(shell.canvasMirrorsRightToLeft, "A right-to-left default is mirrored at every open")
+        XCTAssertEqual(shell.canvasLanguageStatus, SiteRightToLeftCanvasLayout.defaultMirrorStatusNote)
+        XCTAssertTrue(shell.setDefaultLanguageMirroring(false))
+        XCTAssertFalse(shell.canvasMirrorsDefaultLanguage)
+        XCTAssertFalse(shell.canvasMirrorsRightToLeft)
         XCTAssertEqual(shell.canvasLanguageStatus, "")
 
-        // Mirror Layout is view state; moving, resizing and canvas text editing are refused with the recovery.
+        // Mirror Layout is view state; moving, resizing and canvas text editing follow the mirrored layout.
         XCTAssertTrue(shell.setDefaultLanguageMirroring(true))
         XCTAssertTrue(shell.canvasMirrorsDefaultLanguage)
         XCTAssertTrue(shell.canvasMirrorsRightToLeft)
@@ -1455,12 +1569,53 @@ final class PersistedHistoryTests: XCTestCase {
         XCTAssertEqual(shell.lastCanvasLanguageDiagnostic?.operation, "mirror-default")
         XCTAssertEqual(shell.lastCanvasLanguageDiagnostic?.localeIdentifier, localization.defaultLocaleID.description)
         XCTAssertEqual(shell.lastCanvasLanguageDiagnostic?.failureCategory, "none")
+        // R17-F2: on the live mirrored canvas (render plan adopted) a keyboard
+        // move of the selected heading commits as one undo step and moves it
+        // where the arrow points on screen; canvas text editing then starts.
+        shell.selectPage(pageID)
+        shell.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum MirroredCanvasAdoption: Error { case timeout }
+        func settleMirroredCanvas() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while shell.canvasRenderPlan?.identity.revision != session.document.revision
+                    || shell.selectionState.sceneIdentity?.revision != session.document.revision
+                    || shell.canvasRenderPlan?.authoredObjects.contains(where: { $0.id == headingID }) != true {
+                guard ContinuousClock.now < deadline else { throw MirroredCanvasAdoption.timeout }
+                await Task.yield()
+            }
+        }
+        try await settleMirroredCanvas()
+        XCTAssertTrue(shell.canvasMirrorsRightToLeft)
+        // The fixture's two objects share an origin. Isolate direction and
+        // history from the separate snap-to-alignment behavior.
+        shell.setSnappingSuppressed(true)
+        shell.selectLayer(headingID)
+        XCTAssertEqual(shell.selectionState.primaryID, headingID)
+        func storedHeadingFrame() -> WorldRect? {
+            session.document.pages.first { $0.id == pageID }?
+                .nodes.first { $0.id == headingID }?.insertionGeometry?.frame
+        }
+        let storedBefore = try XCTUnwrap(storedHeadingFrame())
+        let drawnBefore = try XCTUnwrap(shell.canvasRenderPlan?.authoredObjects.first { $0.id == headingID }?.frame)
+        let undoCount = session.historySnapshot().undoEntries.count
         shell.performTransform(.move(delta: WorldVector(dx: 8, dy: 0), constraint: .none), provenance: .keyboard)
-        XCTAssertEqual(shell.lastTransformAnnouncement, SiteRightToLeftCanvasLayout.defaultMirrorRefusal)
-        XCTAssertFalse(shell.beginTextEditing(nodeID: headingID, provenance: .keyboard))
+        XCTAssertNotEqual(shell.lastTransformAnnouncement, SiteRightToLeftCanvasLayout.defaultMirrorRefusal)
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, undoCount + 1, "The mirrored move is one undo step")
+        XCTAssertNotEqual(storedHeadingFrame(), storedBefore, "The mirrored move commits")
+        try await settleMirroredCanvas()
+        let drawnAfter = try XCTUnwrap(shell.canvasRenderPlan?.authoredObjects.first { $0.id == headingID }?.frame)
+        XCTAssertEqual(drawnAfter.origin.x - drawnBefore.origin.x, 8, accuracy: 1e-6, "Right Arrow moves it right on screen")
+        XCTAssertEqual(drawnAfter.origin.y, drawnBefore.origin.y, accuracy: 1e-6)
+        try session.undo()
+        XCTAssertEqual(storedHeadingFrame(), storedBefore, "Undo restores the heading")
+        try await settleMirroredCanvas()
+        // D-090-c A: canvas text editing starts while the default is mirrored.
+        XCTAssertTrue(shell.beginTextEditing(nodeID: headingID, provenance: .keyboard))
+        XCTAssertNotEqual(shell.lastTextEditingAnnouncement, SiteRightToLeftCanvasLayout.defaultMirrorRefusal)
+        shell.cancelTextEditing()
         XCTAssertFalse(shell.textEditingSession.isActive)
-        XCTAssertEqual(shell.lastTextEditingAnnouncement, SiteRightToLeftCanvasLayout.defaultMirrorRefusal)
-        XCTAssertEqual(session.document, committed, "Mirror Layout never changes the document")
+        XCTAssertEqual(session.document.localization, committed.localization, "Mirror Layout never changes the document")
+        XCTAssertEqual(storedHeadingFrame(), storedBefore, "A cancelled edit changes nothing")
         XCTAssertEqual(session.nextUndoLabel, undoLabel)
 
         // A left-to-right language is not mirrored; its status follows every revision.
@@ -2066,6 +2221,100 @@ final class PersistedHistoryTests: XCTestCase {
         try removed.validate()
         XCTAssertEqual(CollectionTemplates.findings(removed).map(\.kind), [.missingPage])
         XCTAssertEqual(removed.collections[0].template, template)
+    }
+
+    // SF-1003-003/004 (OD-035, prompt 05): a template with no published item
+    // writes no page, so a link to it is an inert control instead of naming a
+    // file the build never writes; Check Website carries the collection's
+    // no-published-items finding and Preview opens Home. Publishing an item
+    // routes the same link, and Preview, to that item's page.
+    func testCollectionTemplateWithoutPublishedItemsLeavesNoDeadLinkAndIsReported() throws {
+        func layout(_ width: Double, _ height: Double) -> [NodeProperty] {
+            [("layout.x", 0.0), ("layout.y", 0.0), ("layout.width", width), ("layout.height", height)].map {
+                NodeProperty(key: .init(rawValue: $0.0), value: .number($0.1), origin: .defaulted)
+            }
+        }
+        let templateID = PageID(), headingID = NodeID()
+        let heading = DocumentNode(id: headingID, kind: .text, name: "Heading", parent: .page(templateID),
+            properties: layout(200, 40) + [.init(key: .init(rawValue: "content.text"), value: .string("Placeholder heading"))])
+        var document = ProjectCreation.blank()
+        document.pages.append(DocumentPage(id: templateID, name: "Post", route: .init(rawValue: "/post"),
+                                           rootNodeIDs: [headingID], nodes: [heading]))
+        var posts = CollectionEditing.newCollection(in: [], name: "Posts")
+        let title = try XCTUnwrap(posts.fields.first)
+        var hello = CollectionItem(slug: "hello")
+        hello.setValue(.text("Hello"), for: title.id)
+        posts.items = [hello]
+        CollectionEditing.setTemplatePage(templateID, in: &posts)
+        XCTAssertTrue(CollectionEditing.setTextBinding("title", node: headingID, in: &posts))
+        document.collections = [posts]
+        try document.validate()
+        let session = DocumentSession(document: document)
+        let rootID = document.pages[0].rootNodeIDs[0]
+        let linkProperties: [NodeProperty] = CanonicalLinkTarget.page(templateID).properties.map { .init(key: .init(rawValue: $0.0), value: $0.1) }
+        let link = DocumentNode(kind: .link, name: "Latest post", parent: .node(rootID), properties: linkProperties
+            + [.init(key: .init(rawValue: CanonicalLinkTarget.labelKey), value: .string("Latest post"))])
+        try session.execute(.insertNode(.init(pageID: document.pages[0].id, node: link, index: 0)))
+        let unpublished = session.document
+        let template = try XCTUnwrap(unpublished.pages.first { $0.id == templateID })
+
+        XCTAssertTrue(CollectionTemplates.findings(unpublished).contains { $0.kind == .noPublishedItems })
+        XCTAssertTrue(CollectionTemplates.linkTargets(unpublished).isEmpty)
+        let plan = try MultiPageStaticBuildPlanner.plan(document: unpublished)
+        XCTAssertFalse(plan.files.contains { $0.path == "post.html" || $0.path.hasPrefix("posts/") }, "Nothing is written for the template")
+        XCTAssertEqual(StaticOutputReferenceAudit.unresolved(in: plan), [:], "No link names a file the build does not write")
+        let home = try XCTUnwrap(plan.files.first { $0.path == "index.html" }?.contents)
+        XCTAssertTrue(home.contains("Latest post"), "The link stays on the page as an inert control")
+        XCTAssertFalse(home.contains("post.html"))
+
+        let compiled = StaticBuildCompiler.compile(document: unpublished, profileSelection: .init(profile: .development),
+                                                   resourceDescriptors: [:], resourceData: [:])
+        let compiledPlan = try XCTUnwrap(compiled.plan, "\(compiled.findings.map(\.code))")
+        let finding = try XCTUnwrap(compiled.findings.first { $0.code == CollectionTemplateBuildFindings.noPublishedItemsCode },
+                                    "\(compiled.findings.map(\.code))")
+        XCTAssertEqual(finding.severity, .warning)
+        XCTAssertEqual(finding.requirementID, "SF-1003-004")
+        XCTAssertEqual(finding.outputPath, "/posts/")
+        XCTAssertEqual(finding.explanation, CollectionTemplateFinding(kind: .noPublishedItems, collectionID: posts.id).message)
+        // Reviews R3/R5: the finding names the collection by stable identity, so
+        // Check Website can open it and renaming its address keeps the finding.
+        XCTAssertEqual(finding.affectedCollectionID, posts.id)
+        XCTAssertNil(finding.affectedNodeID)
+        XCTAssertFalse(finding.id.contains(posts.id.description), "Only a sanitized token")
+        XCTAssertFalse(finding.redactedSummary.contains(posts.id.description))
+        var renamed = unpublished
+        renamed.collections[0].slug = "articles"
+        let renamedFinding = try XCTUnwrap(CollectionTemplateBuildFindings.findings(document: renamed).first)
+        XCTAssertEqual(renamedFinding.id, finding.id, "Renaming the address keeps the finding's identity")
+        XCTAssertEqual(renamedFinding.outputPath, "/articles/")
+        XCTAssertFalse(compiled.findings.contains { $0.code == "output-reference-unresolved" }, "\(compiled.findings.map(\.code))")
+        XCTAssertEqual(try WebsitePreviewEntry.path(for: template, document: unpublished, plan: compiledPlan), "index.html",
+                       "Preview opens Home, not an absent page")
+        XCTAssertEqual(try WebsitePreviewEntry.path(for: nil, document: unpublished, plan: compiledPlan), "index.html")
+
+        // An empty collection is the same case; a collection without a template has no item pages to miss.
+        var empty = unpublished
+        empty.collections[0].items = []
+        XCTAssertEqual(CollectionTemplateBuildFindings.findings(document: empty).map(\.code), [CollectionTemplateBuildFindings.noPublishedItemsCode])
+        XCTAssertEqual(StaticOutputReferenceAudit.unresolved(in: try MultiPageStaticBuildPlanner.plan(document: empty)), [:])
+        var withoutTemplate = unpublished
+        withoutTemplate.collections[0].template = nil
+        XCTAssertTrue(CollectionTemplateBuildFindings.findings(document: withoutTemplate).isEmpty)
+        let ordinaryPlan = try MultiPageStaticBuildPlanner.plan(document: withoutTemplate)
+        XCTAssertTrue(ordinaryPlan.files.contains { $0.path == "post.html" }, "Without a template the page is an ordinary page")
+        XCTAssertEqual(StaticOutputReferenceAudit.unresolved(in: ordinaryPlan), [:])
+
+        // Publishing the item routes the same link, and Preview, to its page.
+        var published = unpublished
+        published.collections[0].items[0].status = .published
+        try published.validate()
+        XCTAssertTrue(CollectionTemplateBuildFindings.findings(document: published).isEmpty)
+        let publishedPlan = try MultiPageStaticBuildPlanner.plan(document: published)
+        XCTAssertTrue(publishedPlan.files.contains { $0.path == "posts/hello.html" })
+        XCTAssertTrue(try XCTUnwrap(publishedPlan.files.first { $0.path == "index.html" }?.contents).contains("href=\"posts/hello.html\""))
+        XCTAssertEqual(StaticOutputReferenceAudit.unresolved(in: publishedPlan), [:])
+        XCTAssertEqual(try WebsitePreviewEntry.path(for: template, document: published, plan: publishedPlan), "posts/hello.html")
+        XCTAssertEqual(session.document, unpublished, "Output planning is immutable")
     }
 
     // SF-1003-001/003/005/008 (OD-035): templates are strict stored records
@@ -2731,6 +2980,132 @@ final class PersistedHistoryTests: XCTestCase {
     // read the chosen file, choose what each column fills, preview, add to
     // the draft only while the preview is current, then Apply as one
     // undoable change.
+    // Lane Q10 (SF-1005-007): the Import tab's read is bounded by bytes read,
+    // not only by the size the file reports.
+    func testCollectionImportReadStopsAtTheSizeLimitWhateverTheFileReports() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("collection-import-bounded-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("Rows.csv")
+        let contents = Data("Title\nOne\n".utf8)
+        XCTAssertEqual(contents.count, 10)
+        try contents.write(to: url)
+
+        XCTAssertEqual(try CollectionImport.readBounded(url, limit: 10), contents, "A file at the limit is read whole")
+        XCTAssertThrowsError(try CollectionImport.readBounded(url, limit: 9)) { error in
+            XCTAssertEqual(error as? CollectionImportError, .tooLarge, "One byte over the limit is refused")
+        }
+        XCTAssertThrowsError(try CollectionImport.readBounded(folder.appendingPathComponent("Missing.csv"), limit: 10)) { error in
+            XCTAssertEqual(error as? CollectionImportError, .unreadable)
+        }
+        let table = try CollectionImport.read(url)
+        XCTAssertEqual(table.columns, ["Title"])
+        XCTAssertEqual(table.rows, [["One"]], "Reading through the bound keeps every row")
+    }
+
+    // Lane Q10 (SF-1007-004, OD-038): item pages of a collection whose address
+    // is a language's address segment would be written inside that language's
+    // tree; the Collections editor reports it before publish.
+    func testCollectionItemAddressesInsideALanguageAddressAreReportedBeforePublish() throws {
+        let templateID = PageID()
+        var document = ProjectCreation.blank()
+        document.pages.append(DocumentPage(id: templateID, name: "Post", route: .init(rawValue: "/post")))
+        var posts = CollectionEditing.newCollection(in: [], name: "Posts")
+        let title = try XCTUnwrap(posts.fields.first)
+        var hello = CollectionItem(slug: "hello", status: .published)
+        hello.setValue(.text("Hello"), for: title.id)
+        posts.items = [hello]
+        CollectionEditing.setTemplatePage(templateID, in: &posts)
+        document.collections = [posts]
+        let english = SiteLocale(code: "en", name: "English")
+        let french = SiteLocale(code: "fr", name: "Français")
+        document.localization = SiteLocalization(defaultLocaleID: english.id, locales: [english, french])
+        XCTAssertNoThrow(try document.validate())
+        XCTAssertEqual(CollectionTemplates.languageRouteSegments(document.localization), ["fr"],
+                       "The default language is written at the site root")
+        XCTAssertEqual(CollectionTemplates.languageRouteSegments(nil), [])
+        XCTAssertFalse(CollectionTemplates.findings(document).contains { $0.kind == .languageRouteCollision })
+
+        var inside = document
+        inside.collections[0].slug = "fr"
+        let found = CollectionTemplates.findings(inside).filter { $0.kind == .languageRouteCollision }
+        XCTAssertEqual(found, [CollectionTemplateFinding(kind: .languageRouteCollision, collectionID: posts.id)],
+                       "Reported once per collection, located by identity")
+        XCTAssertEqual(found.first?.message, "The collection's address is also a site language's address, so its item pages would be written inside that language's pages. Change the collection address.")
+        XCTAssertFalse(found.first?.message.contains("Français") ?? true, "Messages never name languages")
+
+        // Review R5: Check Website and Publish show it too, as a non-blocking
+        // warning that names the collection by identity.
+        let built = CollectionTemplateBuildFindings.findings(document: inside)
+        XCTAssertEqual(built.map(\.code), [CollectionTemplateBuildFindings.languageRouteCollisionCode])
+        XCTAssertEqual(built.first?.requirementID, "SF-1007-004")
+        XCTAssertEqual(built.first?.severity, .warning)
+        XCTAssertEqual(built.first?.affectedCollectionID, posts.id)
+        XCTAssertEqual(built.first?.outputPath, "/fr/")
+        XCTAssertEqual(built.first?.explanation, found.first?.message)
+        XCTAssertEqual(CollectionTemplateBuildFindings.findings(document: document).map(\.code), [])
+        let compiled = StaticBuildCompiler.compile(document: inside, profileSelection: .init(profile: .development),
+                                                   resourceDescriptors: [:], resourceData: [:])
+        XCTAssertTrue(compiled.findings.contains { $0.code == CollectionTemplateBuildFindings.languageRouteCollisionCode },
+                      "\(compiled.findings.map(\.code))")
+        XCTAssertFalse(compiled.findings.contains { $0.code == CollectionTemplateBuildFindings.languageRouteCollisionCode && $0.severity == .error })
+
+        var atDefault = document
+        atDefault.collections[0].slug = "en"
+        XCTAssertFalse(CollectionTemplates.findings(atDefault).contains { $0.kind == .languageRouteCollision },
+                       "The default language has no address segment")
+        var unpublished = inside
+        unpublished.collections[0].items[0].status = .draft
+        XCTAssertFalse(CollectionTemplates.findings(unpublished).contains { $0.kind == .languageRouteCollision },
+                       "No item page is written")
+        var oneLanguage = inside
+        oneLanguage.localization = nil
+        XCTAssertFalse(CollectionTemplates.findings(oneLanguage).contains { $0.kind == .languageRouteCollision })
+    }
+
+    func testLanguagesSheetNamesCollectionsInsideADraftLanguageAddressWithTheFix() throws {
+        let templateID = PageID()
+        var document = ProjectCreation.blank()
+        document.pages.append(DocumentPage(id: templateID, name: "Post", route: .init(rawValue: "/post")))
+        var posts = CollectionEditing.newCollection(in: [], name: "Posts")
+        posts.items = [CollectionItem(slug: "hello", status: .published)]
+        CollectionEditing.setTemplatePage(templateID, in: &posts)
+        posts.slug = "fr"
+        document.collections = [posts]
+        let english = SiteLocale(code: "en", name: "English")
+        let french = SiteLocale(code: "fr", name: "Fran\u{00E7}ais")
+        let draft = SiteLocalization(defaultLocaleID: english.id, locales: [english, french])
+        XCTAssertNil(document.localization, "The sheet checks its unapplied draft against the saved collections")
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(french, of: draft, in: document).map(\.id), [posts.id])
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(english, of: draft, in: document), [],
+                       "The default language is written at the site root")
+        XCTAssertEqual(CollectionTemplates.languageAddressCollisionMessage([posts], segment: "fr"),
+                       "The collection \u{201C}Posts\u{201D} uses this language's address /fr/, so its item pages would be written inside this language's pages. Change the collection's Address in File > Collections\u{2026} > Settings, or use another language code.")
+        let notes = CollectionEditing.newCollection(in: [posts], name: "Notes")
+        XCTAssertTrue(CollectionTemplates.languageAddressCollisionMessage([posts, notes], segment: "fr")
+            .hasPrefix("The collections \u{201C}Posts\u{201D}, \u{201C}Notes\u{201D} use this language's address /fr/"))
+
+        var applied = document
+        applied.localization = draft
+        XCTAssertEqual(CollectionTemplates.findings(applied).filter { $0.kind == .languageRouteCollision }.map(\.collectionID),
+                       [posts.id], "Same rule as the Collections editor's finding once applied")
+
+        var unpublished = document
+        unpublished.collections[0].items[0].status = .draft
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(french, of: draft, in: unpublished), [])
+        var noTemplate = document
+        noTemplate.collections[0].template = nil
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(french, of: draft, in: noTemplate), [])
+        var elsewhere = document
+        elsewhere.collections[0].slug = "posts"
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(french, of: draft, in: elsewhere), [])
+        let invalid = SiteLocale(code: "FR", name: "Invalid")
+        let invalidDraft = SiteLocalization(defaultLocaleID: english.id, locales: [english, invalid])
+        XCTAssertEqual(CollectionTemplates.collectionsInsideLanguageAddress(invalid, of: invalidDraft, in: document), [],
+                       "An invalid code is reported by the sheet's own issues, not as an address")
+    }
+
     func testCollectionImportTabReadsAFileMapsColumnsAndAddsToTheDraftAsOneUndoableChange() throws {
         var posts = CollectionEditing.newCollection(in: [], name: "Posts")
         let title = try XCTUnwrap(posts.fields.first)
@@ -3821,6 +4196,589 @@ final class PersistedHistoryTests: XCTestCase {
         let snapshot = session.historySnapshot()
         let data = try await PersistedHistoryStore().encodeRetained(snapshot)
         return (ProjectPackage(document: session.document), snapshot, data)
+    }
+
+    /// OD-080 part A: field defaults are copy-on-create (New Item and new import
+    /// rows), strict when stored, and gated behind `CollectionFieldDefaultStorage`
+    /// until the shared document schema bump to 29 (wave E2).
+    func testCollectionFieldDefaultsAreSchemaGatedStrictAndFillOnlyNewItems() throws {
+        var authors = CollectionEditing.newCollection(in: [], name: "Authors")
+        authors.items = [CollectionItem(slug: "ada")]
+        var posts = CollectionEditing.newCollection(in: [authors], name: "Posts")
+        let title = try XCTUnwrap(posts.fields.first)
+        let price = try CollectionEditing.addField(label: "Price", type: .number, referencing: nil, to: &posts)
+        let body = try CollectionEditing.addField(label: "Body", type: .richText, referencing: nil, to: &posts)
+        let author = try CollectionEditing.addField(label: "Author", type: .reference, referencing: authors.id, to: &posts)
+        let existing = CollectionItem(slug: "existing", values: [.init(fieldID: title.id, value: .text("Kept"))])
+        posts.items = [existing]
+
+        // Schema 29 (wave E2's bump) stores defaults: setting one works; clearing is always allowed.
+        XCTAssertEqual(CollectionFieldDefaultStorage.documentSchema, 29)
+        XCTAssertTrue(CollectionFieldDefaultStorage.isAvailable, "The schema-29 bump turned field defaults on")
+        var probe = posts
+        let probeContext = [authors, posts]
+        XCTAssertNoThrow(try CollectionEditing.setDefaultValue(.number(5), of: price.id, in: &probe,
+                                                               collections: probeContext, assetIDs: []))
+        XCTAssertEqual(probe.field(price.id)?.defaultValue, .number(5))
+        XCTAssertThrowsError(try CollectionEditing.setDefaultValue(.image(AssetID()), of: price.id, in: &probe,
+                                                                   collections: probeContext, assetIDs: []), "An image value for a Number field is refused (type mismatch; review R10-F10)")
+        XCTAssertEqual(probe.field(price.id)?.defaultValue, .number(5))
+        XCTAssertNoThrow(try CollectionEditing.setDefaultValue(nil, of: price.id, in: &probe, collections: probeContext, assetIDs: []))
+        XCTAssertNil(probe.field(price.id)?.defaultValue)
+
+        // The model behind the seam (what schema 29 stores).
+        posts.fields[1].defaultValue = .number(5)
+        posts.fields[2].defaultValue = .text("Write here")
+        posts.fields[3].defaultValue = .reference(authors.items[0].id)
+        let fresh = CollectionEditing.newItem(in: posts)
+        XCTAssertEqual(fresh.value(for: price.id), .number(5))
+        XCTAssertEqual(fresh.value(for: body.id), .text("Write here"))
+        XCTAssertEqual(fresh.value(for: author.id), .reference(authors.items[0].id))
+        XCTAssertNil(fresh.value(for: title.id))
+        XCTAssertEqual(fresh.values.map(\.fieldID.description), fresh.values.map(\.fieldID.description).sorted())
+        XCTAssertNil(posts.items[0].value(for: price.id), "Existing items keep their values")
+        var duplicated = posts
+        let copy = try XCTUnwrap(CollectionEditing.duplicate(existing.id, in: &duplicated))
+        XCTAssertNil(copy.value(for: price.id), "A duplicate copies its source, not the defaults")
+
+        func kinds(_ change: (inout ContentCollection) -> Void) -> [CollectionIssue.Kind] {
+            var changed = posts
+            change(&changed)
+            return CanonicalCollections.issues([authors, changed]).map(\.kind)
+        }
+        XCTAssertEqual(kinds { _ in }, [], "Valid defaults are not issues at schema 29")
+        let wrong: [(String, (inout ContentCollection) -> Void)] = [
+            ("type", { $0.fields[1].defaultValue = .text("5") }),
+            ("empty text", { $0.fields[2].defaultValue = .text("  ") }),
+            ("NUL", { $0.fields[2].defaultValue = .text("a\u{0}b") }),
+            ("missing item", { $0.fields[3].defaultValue = .reference(CollectionItemID()) }),
+        ]
+        for (label, change) in wrong {
+            XCTAssertEqual(kinds(change), [.defaultValue], label)
+        }
+
+        // A type change clears a default that no longer fits; text and rich text keep it.
+        var retyped = posts
+        try CollectionEditing.changeType(of: body.id, to: .text, referencing: nil, in: &retyped)
+        XCTAssertEqual(retyped.field(body.id)?.defaultValue, .text("Write here"))
+        try CollectionEditing.changeType(of: price.id, to: .date, referencing: nil, in: &retyped)
+        XCTAssertNil(retyped.field(price.id)?.defaultValue)
+
+        // An image a default names counts as used.
+        let asset = ImageAsset(resourceID: ResourceID(), displayName: "Cover", originalFilename: "cover.png",
+                               format: .png, pixelWidth: 64, pixelHeight: 64, byteCount: 1,
+                               contentHash: String(repeating: "d", count: 64))
+        var gallery = posts
+        let cover = try CollectionEditing.addField(label: "Cover", type: .image, referencing: nil, to: &gallery)
+        gallery.fields[4].defaultValue = .image(asset.id)
+        XCTAssertTrue(CanonicalCollections.usesAsset(asset.id, in: [gallery]))
+        XCTAssertEqual(CollectionEditing.newItem(in: gallery).value(for: cover.id), .image(asset.id))
+
+        // Import: new rows get defaults where they have no value; updated items never do.
+        let table = try CollectionImport.parseCSV("slug,title,price\nexisting,Updated,\nnew-one,New,7\nnew-two,Other,\n")
+        let preview = try CollectionImport.preview(table, mapping: CollectionImport.suggestedMapping(table, for: posts),
+                                                   into: posts, collections: [authors, posts], assets: [])
+        XCTAssertEqual([preview.added, preview.updated, preview.skipped], [2, 1, 0])
+        let bySlug = Dictionary(uniqueKeysWithValues: preview.collection.items.map { ($0.slug, $0) })
+        XCTAssertEqual(bySlug["existing"]?.value(for: title.id), .text("Updated"))
+        XCTAssertNil(bySlug["existing"]?.value(for: price.id), "An updated item never gets a default")
+        XCTAssertNil(bySlug["existing"]?.value(for: body.id))
+        XCTAssertEqual(bySlug["new-one"]?.value(for: price.id), .number(7))
+        XCTAssertEqual(bySlug["new-two"]?.value(for: price.id), .number(5), "An empty cell of a new row takes the default")
+        XCTAssertEqual(bySlug["new-two"]?.value(for: body.id), .text("Write here"), "An unmapped column takes the default")
+
+        // Stored form: omitted when unset, present means a value, never null.
+        let plain = String(decoding: try JSONEncoder().encode(CollectionField(key: "title", label: "Title", type: .text)), as: UTF8.self)
+        XCTAssertFalse(plain.contains("defaultValue"))
+        let stored = try JSONEncoder().encode(posts.fields[1])
+        XCTAssertTrue(String(decoding: stored, as: UTF8.self).contains("\"defaultValue\""))
+        XCTAssertEqual(try JSONDecoder().decode(CollectionField.self, from: stored), posts.fields[1])
+        var nullDefault = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+        nullDefault["defaultValue"] = NSNull()
+        XCTAssertThrowsError(try JSONDecoder().decode(CollectionField.self, from: JSONSerialization.data(withJSONObject: nullDefault)))
+
+        // Schema 29 stores them: Apply is one undoable collections change that
+        // saves and reopens identically; a schema-28 file holding one is malformed.
+        let blank = ProjectCreation.blank()
+        let applied = try CollectionEditing.prepare([authors, posts], openingRevision: blank.revision, document: blank,
+                                                    isLifecycleAvailable: true)
+        let session = DocumentSession(document: blank)
+        try session.execute(applied)
+        XCTAssertEqual(session.document.collections, [authors, posts])
+        let withDefaults = try DocumentSerializer.encode(session.document)
+        XCTAssertTrue(String(decoding: withDefaults, as: UTF8.self).contains("\"defaultValue\""))
+        XCTAssertEqual(try DocumentSerializer.decode(withDefaults), session.document)
+        try session.undo()
+        XCTAssertEqual(session.document.collections, blank.collections)
+        var clean = blank
+        var plainPosts = posts
+        for index in plainPosts.fields.indices { plainPosts.fields[index].defaultValue = nil }
+        clean.collections = [authors, plainPosts]
+        let data = try DocumentSerializer.encode(clean)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("defaultValue"), "Nothing is written while no field has a default")
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var document = try XCTUnwrap(envelope["document"] as? [String: Any])
+        var collections = try XCTUnwrap(document["collections"] as? [[String: Any]])
+        var fields = try XCTUnwrap(collections[1]["fields"] as? [[String: Any]])
+        fields[1]["defaultValue"] = ["type": "number", "value": 5] as [String: Any]
+        collections[1]["fields"] = fields
+        document["collections"] = collections
+        envelope["document"] = document
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+    }
+
+    /// OD-080 part B (owner 2026-12-01 3:47 PM, schema 29): translated values of
+    /// text and rich text item fields — strict stored form, schema gate, editing
+    /// refusals, fallback resolution, language removal and default swap (one
+    /// undoable edit), report counts, and per-language export where lists keep
+    /// the default language's order and page numbers.
+    func testCollectionItemTranslationsAreStrictGatedAndListInDefaultLanguageOrder() throws {
+        func property(_ key: String, _ value: PropertyValue) -> NodeProperty {
+            .init(key: .init(rawValue: key), value: value, origin: .authored)
+        }
+        func geometry(_ width: Double, _ height: Double) -> [NodeProperty] {
+            [property("layout.x", .number(0)), property("layout.y", .number(0)),
+             property("layout.width", .number(width)), property("layout.height", .number(height))]
+        }
+        func stack() -> [NodeProperty] {
+            [property("layout.container.kind", .string("stack")), property("layout.padding", .number(8)),
+             property("layout.gap", .number(8)), property("layout.axis", .string("vertical")),
+             property("layout.align", .string("start"))]
+        }
+        var document = ProjectCreation.blank()
+        let blogID = PageID(), rootID = NodeID(), feedID = NodeID(), cardID = NodeID(), headlineID = NodeID()
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(blogID), childIDs: [feedID])
+        let feed = DocumentNode(id: feedID, kind: .stack, name: "Feed", parent: .node(rootID), childIDs: [cardID],
+                                properties: geometry(600, 400) + stack())
+        let card = DocumentNode(id: cardID, kind: .stack, name: "Card", parent: .node(feedID), childIDs: [headlineID],
+                                properties: geometry(560, 120) + stack())
+        let headline = DocumentNode(id: headlineID, kind: .text, name: "Headline", parent: .node(cardID),
+                                    properties: geometry(500, 40) + [property("content.text", .string("Placeholder"))])
+        document.pages.append(DocumentPage(id: blogID, name: "Blog", route: .init(rawValue: "/blog"), rootNodeIDs: [rootID],
+                                           nodes: [root, feed, card, headline]))
+        let postPage = DocumentPage(name: "Post", route: .init(rawValue: "/post"))
+        document.pages.append(postPage)
+        var posts = CollectionEditing.newCollection(in: [], name: "Posts")
+        let title = try XCTUnwrap(posts.fields.first)
+        let rank = try CollectionEditing.addField(label: "Rank", type: .number, referencing: nil, to: &posts)
+        func post(_ slug: String, _ name: String) -> CollectionItem {
+            var item = CollectionItem(slug: slug, status: .published)
+            item.setValue(.text(name), for: title.id)
+            item.setValue(.number(1), for: rank.id)
+            return item
+        }
+        posts.items = [post("alpha", "Alpha"), post("bravo", "Bravo")]
+        let alphaID = posts.items[0].id, bravoID = posts.items[1].id
+        CollectionEditing.setTemplatePage(postPage.id, in: &posts)
+        XCTAssertTrue(CollectionEditing.addList(page: blogID, repeating: cardID, to: &posts))
+        XCTAssertTrue(CollectionEditing.setListTextBinding("title", node: headlineID, list: cardID, in: &posts))
+        CollectionEditing.updateList(cardID, in: &posts) {
+            $0.sortFieldID = title.id
+            $0.pageSize = 1
+        }
+
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let english = localization.defaultLocaleID
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        let canadian = try SiteLocalizationEditing.addLocale(code: "fr-CA", name: "Français (Canada)", to: &localization)
+        let canadianIndex = try XCTUnwrap(localization.locales.firstIndex(where: { $0.id == canadian.id }))
+        localization.locales[canadianIndex].fallbackLocaleID = french.id
+
+        // Editing: languages needed, never the default, text and rich text only, limits.
+        XCTAssertThrowsError(try CollectionEditing.setTranslation("Zebre", field: title.id, item: alphaID, localeID: french.id,
+                                                                  in: &posts, localization: nil), "Needs site languages")
+        XCTAssertThrowsError(try CollectionEditing.setTranslation("Alpha", field: title.id, item: alphaID, localeID: english,
+                                                                  in: &posts, localization: localization), "The default's value is the item's own")
+        XCTAssertThrowsError(try CollectionEditing.setTranslation("2", field: rank.id, item: alphaID, localeID: french.id,
+                                                                  in: &posts, localization: localization), "Numbers are shared by every language")
+        XCTAssertThrowsError(try CollectionEditing.setTranslation("a\u{0}b", field: title.id, item: alphaID, localeID: french.id,
+                                                                  in: &posts, localization: localization), "NUL is refused")
+        XCTAssertTrue(posts.items.allSatisfy { $0.translations.isEmpty }, "Refusals change nothing")
+        try CollectionEditing.setTranslation("Zebre", field: title.id, item: alphaID, localeID: french.id,
+                                             in: &posts, localization: localization)
+        try CollectionEditing.setTranslation("Arbre", field: title.id, item: bravoID, localeID: french.id,
+                                             in: &posts, localization: localization)
+        XCTAssertEqual(posts.items[0].translations.map(\.localeID), [french.id])
+        XCTAssertEqual(CollectionItemTranslations.value(title.id, for: french.id, on: posts.items[0]), "Zebre")
+        var cleared = posts
+        try CollectionEditing.setTranslation(nil, field: title.id, item: alphaID, localeID: french.id,
+                                             in: &cleared, localization: localization)
+        XCTAssertEqual(cleared.items[0].translations, [], "Clearing the last value removes the language record")
+
+        // Resolution: own value, then the fallback chain, then the default language.
+        let alpha = posts.items[0]
+        XCTAssertEqual(CollectionItemTranslations.resolve(title, on: alpha, for: french.id, in: localization)?.source, .translation)
+        let viaFallback = try XCTUnwrap(CollectionItemTranslations.resolve(title, on: alpha, for: canadian.id, in: localization))
+        XCTAssertEqual(viaFallback.source, .fallback)
+        XCTAssertEqual(viaFallback.value, "Zebre")
+        XCTAssertEqual(CollectionItemTranslations.resolve(title, on: cleared.items[0], for: french.id, in: localization)?.source,
+                       .defaultValue)
+        XCTAssertNil(CollectionItemTranslations.resolve(rank, on: alpha, for: french.id, in: localization), "Numbers don't translate")
+
+        // Stored form: omitted when there is none, present means at least one, strict keys.
+        let stored = try JSONEncoder().encode(alpha)
+        XCTAssertTrue(String(decoding: stored, as: UTF8.self).contains("\"translations\""))
+        XCTAssertEqual(try JSONDecoder().decode(CollectionItem.self, from: stored), alpha)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(CollectionItem(slug: "plain")), as: UTF8.self).contains("translations"))
+        var emptyForm = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+        emptyForm["translations"] = [Any]()
+        XCTAssertThrowsError(try JSONDecoder().decode(CollectionItem.self, from: JSONSerialization.data(withJSONObject: emptyForm)),
+                             "No translations are stored by omitting the key")
+
+        // Rules.
+        func kinds(_ change: (inout ContentCollection) -> Void) -> [CollectionIssue.Kind] {
+            var changed = posts
+            change(&changed)
+            return CanonicalCollections.issues([changed]).map(\.kind)
+        }
+        XCTAssertEqual(kinds { _ in }, [])
+        XCTAssertEqual(kinds { $0.items[0].translations[0].values = [.init(fieldID: rank.id, value: .text("1"))] }, [.translation],
+                       "Only text and rich text fields translate")
+        XCTAssertEqual(kinds { $0.items[0].translations[0].values = [] }, [.translation], "A language without values is omitted")
+        XCTAssertEqual(kinds { $0.items[0].translations[0].values = [.init(fieldID: title.id, value: .text("a\u{0}b"))] },
+                       [.translation])
+        XCTAssertEqual(kinds { collection in
+            let first = collection.items[0].translations[0]
+            collection.items[0].translations.append(first)
+        }, [.translation], "One record per language")
+        var removedField = posts
+        CollectionEditing.removeField(title.id, from: &removedField)
+        XCTAssertTrue(removedField.items.allSatisfy { $0.translations.isEmpty }, "A removed field's translations go with it")
+        var retyped = posts
+        for index in retyped.items.indices { retyped.items[index].setValue(nil, for: title.id) }
+        XCTAssertThrowsError(try CollectionEditing.changeType(of: title.id, to: .number, referencing: nil, in: &retyped),
+                             "Translations are never discarded by a type change")
+        var duplicated = posts
+        let copy = try XCTUnwrap(CollectionEditing.duplicate(alphaID, in: &duplicated))
+        XCTAssertEqual(copy.translations, alpha.translations)
+
+        document.collections = [posts]
+        document.localization = localization
+        try document.validate()
+        XCTAssertEqual(CollectionLists.findings(document), [])
+        var translatesDefault = document
+        translatesDefault.collections[0].items[0] = CollectionItemTranslations.setting("Alpha", field: title.id, localeID: english,
+                                                                                         on: translatesDefault.collections[0].items[0])
+        XCTAssertThrowsError(try translatesDefault.validate(), "No translation for the default language")
+
+        // Report: counts only.
+        let report = CollectionItemTranslations.report(document)
+        XCTAssertEqual(report.translatableCount, 2)
+        XCTAssertEqual(report.missingCount(french.id), 0)
+        XCTAssertEqual(report.missingCount(canadian.id), 2, "Missing until the language has its own value")
+        XCTAssertEqual(report.orphanedCount, 0)
+        XCTAssertFalse(report.summary.contains("Zebre"))
+
+        // Export: every language lists the same items in the default order on the same pages.
+        let plan = try MultiPageStaticBuildPlanner.plan(document: document)
+        func file(_ path: String) throws -> String { try XCTUnwrap(plan.files.first(where: { $0.path == path })?.contents, path) }
+        XCTAssertTrue(try file("blog.html").contains("Alpha"))
+        XCTAssertFalse(try file("blog.html").contains("Zebre"), "The default tree is unchanged")
+        XCTAssertTrue(try file("blog/page/2.html").contains("Bravo"))
+        XCTAssertTrue(try file("fr/blog.html").contains("Zebre"), "French shows its own value")
+        XCTAssertFalse(try file("fr/blog.html").contains("Alpha"))
+        XCTAssertTrue(try file("fr/blog/page/2.html").contains("Arbre"),
+                      "Ordered by the default language's values (Alpha before Bravo), not by the shown ones")
+        XCTAssertTrue(try file("fr-ca/blog.html").contains("Zebre"), "Canadian French falls back to French")
+        XCTAssertTrue(plan.files.contains(where: { $0.path == "fr/posts/alpha.html" }), "Item pages per language")
+        XCTAssertEqual(try MultiPageStaticBuildPlanner.plan(document: document), plan, "Deterministic")
+
+        // Language changes: removal drops the values; a default swap promotes them (one undoable edit).
+        var withoutFrench = localization
+        withoutFrench.locales.removeAll { $0.id == french.id || $0.id == canadian.id }
+        XCTAssertEqual(SiteTranslationEditing.droppedTranslationCount(to: withoutFrench, in: document), 2)
+        let removal = SiteTranslationEditing.transitionCommands(from: localization, to: withoutFrench, in: document)
+        guard case .setCollections(let afterRemoval)? = removal.last else { return XCTFail("Removal rewrites the collections") }
+        XCTAssertTrue(afterRemoval.collections[0].items.allSatisfy { $0.translations.isEmpty })
+        var frenchDefault = localization
+        frenchDefault.defaultLocaleID = french.id
+        frenchDefault.locales[canadianIndex].fallbackLocaleID = nil
+        let swap = SiteTranslationEditing.transitionCommands(from: localization, to: frenchDefault, in: document)
+        guard case .setCollections(let swapped)? = swap.last else { return XCTFail("A default swap rewrites the collections") }
+        let swappedAlpha = swapped.collections[0].items[0]
+        XCTAssertEqual(swappedAlpha.value(for: title.id), .text("Zebre"))
+        XCTAssertEqual(CollectionItemTranslations.value(title.id, for: english, on: swappedAlpha), "Alpha", "No text is lost")
+        XCTAssertNil(CollectionItemTranslations.value(title.id, for: french.id, on: swappedAlpha))
+        let session = DocumentSession(document: document)
+        try session.execute(.batch(swap + [.setLocalization(SetLocalizationCommand(documentID: document.id, localization: frenchDefault))]))
+        XCTAssertEqual(session.document.collections, swapped.collections)
+        XCTAssertNoThrow(try session.document.validate())
+        try session.undo()
+        XCTAssertEqual(session.document.collections, document.collections)
+        XCTAssertEqual(session.document.localization, localization)
+
+        // Schema 29 stores them; a schema-28 file holding one is malformed.
+        let data = try DocumentSerializer.encode(document)
+        XCTAssertEqual(try DocumentSerializer.decode(data), document)
+        XCTAssertEqual(CollectionItemTranslations.documentSchema, 29)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+    }
+
+    /// OD-090 part 2 (owner 2026-12-01 3:47 PM, schema 29): page names and search
+    /// titles/descriptions per language live on the page root
+    /// (`locale.translation.v1.<id>.page.*`), are edited as one undoable step,
+    /// translate the language tree's metadata, follow language changes and
+    /// need schema 29.
+    func testPageTranslationsLiveOnThePageRootAndTranslateTitlesDescriptionsAndNames() throws {
+        var document = ProjectCreation.blank()
+        let about = DocumentPage(name: "About", route: .init(rawValue: "/about"))
+        document.pages.append(about)
+        document.websiteMetadata = WebsiteMetadata(pages: [PageWebsiteMetadata(pageID: about.id, title: "About us",
+                                                                               description: "Who we are")])
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let english = localization.defaultLocaleID
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        document.localization = localization
+        try document.validate()
+        let session = DocumentSession(document: document)
+        func prepare(_ value: String?, _ field: SitePageTranslationField, locale: SiteLocaleID) throws -> DocumentCommand {
+            try SitePageTranslationEditing.prepare(value, field: field, pageID: about.id, localeID: locale,
+                openingRevision: session.document.revision, document: session.document, isLifecycleAvailable: true)
+        }
+        XCTAssertThrowsError(try prepare("About", .name, locale: english), "The default's value is the page's own")
+        XCTAssertThrowsError(try prepare(" A propos", .name, locale: french.id)) {
+            XCTAssertEqual($0 as? SiteTranslationEditError, .invalidValue)
+        }
+        XCTAssertThrowsError(try prepare(nil, .name, locale: french.id)) { XCTAssertEqual($0 as? SiteTranslationEditError, .unchanged) }
+        try session.execute(prepare("A propos", .name, locale: french.id))
+        try session.execute(prepare("A propos de nous", .metaTitle, locale: french.id))
+        try session.execute(prepare("Qui nous sommes", .metaDescription, locale: french.id))
+        let translated = session.document
+        let page = try XCTUnwrap(translated.pages.first(where: { $0.id == about.id }))
+        let root = try XCTUnwrap(CanonicalPageTranslations.root(of: page))
+        XCTAssertEqual(CanonicalPageTranslations.value(.name, for: french.id, on: root), "A propos")
+        XCTAssertTrue(root.properties.contains { $0.key.rawValue == SitePageTranslationKey(localeID: french.id, field: .name).rawValue })
+        XCTAssertEqual(SitePageTranslationKey(rawValue: SiteTranslationKey.namespace + french.id.description + ".page.title")?.field,
+                       .metaTitle)
+        XCTAssertNil(SitePageTranslationKey(rawValue: SiteTranslationKey.namespace + french.id.description + ".page.route"),
+                     "Closed namespace: routes are not translated")
+        XCTAssertEqual(CanonicalPageTranslations.resolve(.name, on: root, for: french.id, in: localization)?.source, .translation)
+        XCTAssertEqual(CanonicalPageTranslations.resolve(.name, on: root, for: english, in: localization)?.source, .defaultValue)
+        XCTAssertThrowsError(try CanonicalPageTranslations.validate(root, isPageRoot: false), "Only the page root holds them")
+        var emptyName = root
+        let nameIndex = try XCTUnwrap(emptyName.properties.firstIndex { CanonicalPageTranslations.isPageKey($0.key.rawValue) })
+        emptyName.properties[nameIndex].value = .string("")
+        XCTAssertThrowsError(try CanonicalPageTranslations.validate(emptyName, isPageRoot: true), "Page names cannot be empty")
+        XCTAssertTrue(SiteForgeClipboardEnvelope.carriesSchema29Data([root]))
+        XCTAssertFalse(SiteTranslationEditing.pastableProperties(root.properties, into: localization)
+            .contains { CanonicalPageTranslations.isPageKey($0.key.rawValue) }, "A pasted object is never the page root")
+
+        // Output: the French tree has the French name, title and description; the root tree is unchanged.
+        let passes = SiteLanguageOutput.passes(translated)
+        let frenchDocument = try XCTUnwrap(passes.first(where: { $0.localeID == french.id })?.document)
+        XCTAssertEqual(frenchDocument.pages.first(where: { $0.id == about.id })?.name, "A propos")
+        let frenchMeta = try XCTUnwrap(frenchDocument.websiteMetadata?.pages.first(where: { $0.pageID == about.id }))
+        XCTAssertEqual([frenchMeta.title, frenchMeta.description], ["A propos de nous", "Qui nous sommes"])
+        XCTAssertFalse(frenchDocument.pages.flatMap(\.nodes).contains { node in
+            node.properties.contains { CanonicalPageTranslations.isPageKey($0.key.rawValue) }
+        })
+        let plan = try MultiPageStaticBuildPlanner.plan(document: translated)
+        let rootAbout = try XCTUnwrap(plan.files.first(where: { $0.path == "about.html" })?.contents)
+        let frenchAbout = try XCTUnwrap(plan.files.first(where: { $0.path == "fr/about.html" })?.contents)
+        XCTAssertTrue(rootAbout.contains("About us"))
+        XCTAssertFalse(rootAbout.contains("A propos de nous"))
+        XCTAssertTrue(frenchAbout.contains("A propos de nous"))
+        XCTAssertTrue(frenchAbout.contains("Qui nous sommes"))
+        XCTAssertFalse(frenchAbout.contains("Who we are"))
+
+        // Report: every page name needs a translation, title and description only where the page has its own.
+        let report = CanonicalPageTranslations.report(translated)
+        let websitePages = translated.pages.filter { CanonicalPageTranslations.root(of: $0) != nil }.count
+        XCTAssertEqual(report.translatableCount, websitePages + 2)
+        XCTAssertEqual(report.missingCount(french.id), websitePages - 1)
+        XCTAssertEqual(report.orphanedCount, 0)
+
+        // Language changes: removal drops them; a default swap promotes them in one undoable edit.
+        var withoutFrench = localization
+        withoutFrench.locales.removeAll { $0.id == french.id }
+        XCTAssertEqual(SiteTranslationEditing.droppedTranslationCount(to: withoutFrench, in: translated), 3)
+        var frenchDefault = localization
+        frenchDefault.defaultLocaleID = french.id
+        let swap = SiteTranslationEditing.transitionCommands(from: localization, to: frenchDefault, in: translated)
+        try session.execute(.batch(swap + [.setLocalization(SetLocalizationCommand(documentID: translated.id, localization: frenchDefault))]))
+        let swapped = session.document
+        let swappedPage = try XCTUnwrap(swapped.pages.first(where: { $0.id == about.id }))
+        XCTAssertEqual(swappedPage.name, "A propos")
+        XCTAssertEqual(swapped.websiteMetadata?.pages.first(where: { $0.pageID == about.id })?.title, "A propos de nous")
+        let swappedRoot = try XCTUnwrap(CanonicalPageTranslations.root(of: swappedPage))
+        XCTAssertEqual(CanonicalPageTranslations.value(.name, for: english, on: swappedRoot), "About", "No text is lost")
+        XCTAssertEqual(CanonicalPageTranslations.value(.metaDescription, for: english, on: swappedRoot), "Who we are")
+        XCTAssertNil(CanonicalPageTranslations.value(.name, for: french.id, on: swappedRoot))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, translated.pages)
+        XCTAssertEqual(session.document.websiteMetadata, translated.websiteMetadata)
+        XCTAssertEqual(session.document.localization, localization)
+
+        // Schema 29 stores them; a schema-28 file holding one is malformed.
+        let data = try DocumentSerializer.encode(translated)
+        XCTAssertEqual(try DocumentSerializer.decode(data), translated)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+    }
+
+    /// OD-080 part A2: CSV and JSON exports read back through Import's own
+    /// suggested mapping give the same items, for every field type.
+    func testCollectionExportRoundTripsThroughImportForEveryFieldType() throws {
+        var authors = CollectionEditing.newCollection(in: [], name: "Authors")
+        let authorTitle = try XCTUnwrap(authors.fields.first)
+        authors.items = [CollectionItem(slug: "ada", values: [.init(fieldID: authorTitle.id, value: .text("Ada"))])]
+        var posts = CollectionEditing.newCollection(in: [authors], name: "Posts")
+        let title = try XCTUnwrap(posts.fields.first)
+        let body = try CollectionEditing.addField(label: "Body", type: .richText, referencing: nil, to: &posts)
+        let price = try CollectionEditing.addField(label: "Price", type: .number, referencing: nil, to: &posts)
+        let day = try CollectionEditing.addField(label: "Published On", type: .date, referencing: nil, to: &posts)
+        let cover = try CollectionEditing.addField(label: "Cover", type: .image, referencing: nil, to: &posts)
+        let author = try CollectionEditing.addField(label: "Author", type: .reference, referencing: authors.id, to: &posts)
+        let cat = ImageAsset(resourceID: ResourceID(), displayName: "Cat", originalFilename: "cat.png",
+                             format: .png, pixelWidth: 8, pixelHeight: 8, byteCount: 1,
+                             contentHash: String(repeating: "a", count: 64))
+        let twin = ImageAsset(resourceID: ResourceID(), displayName: "Cat", originalFilename: "cat.png",
+                              format: .png, pixelWidth: 8, pixelHeight: 8, byteCount: 1,
+                              contentHash: String(repeating: "b", count: 64))
+        let date = try XCTUnwrap(SiteExpressionDate(iso: "2026-12-01"))
+        posts.items = [
+            CollectionItem(slug: "quotes", status: .published, values: [
+                .init(fieldID: title.id, value: .text("Say \"hi\", then go")),
+                .init(fieldID: body.id, value: .text("First line\nsecond line\n\nNew paragraph, with commas\tand a tab \u{2713}")),
+                .init(fieldID: price.id, value: .number(1e20)),
+                .init(fieldID: day.id, value: .date(date)),
+                .init(fieldID: cover.id, value: .image(cat.id)),
+                .init(fieldID: author.id, value: .reference(authors.items[0].id)),
+            ]),
+            CollectionItem(slug: "numbers", values: [
+                .init(fieldID: title.id, value: .text(" padded ")),
+                .init(fieldID: price.id, value: .number(-12.5)),
+                .init(fieldID: cover.id, value: .image(twin.id)),
+            ]),
+            CollectionItem(slug: "empty", values: [.init(fieldID: price.id, value: .number(0.1))]),
+        ]
+        let assets = [cat, twin]
+        let collections = [authors, posts]
+        for format in CollectionImportFormat.allCases {
+            let result = CollectionExport.export(posts, collections: collections, assets: assets, format: format)
+            XCTAssertEqual([result.itemCount, result.columnCount, result.imagesByIdentity, result.unresolvedValues, result.unmatchedColumns],
+                           [3, 7, 1, 0, 0], "\(format)")
+            XCTAssertFalse(result.importRefusesHeader)
+            XCTAssertEqual(result.summary,
+                           "Exports 3 items in 7 columns. 1 image is written by identity because another project image has the same file name.")
+            XCTAssertEqual(CollectionExport.export(posts, collections: collections, assets: assets, format: format), result, "Deterministic")
+            let table = try CollectionImport.parse(result.data, format: format)
+            let mapping = CollectionImport.suggestedMapping(table, for: posts)
+            var emptied = posts
+            emptied.items = []
+            let added = try CollectionImport.preview(table, mapping: mapping, into: emptied, collections: collections, assets: assets)
+            XCTAssertEqual([added.added, added.updated, added.skipped], [3, 0, 0], "\(format)")
+            XCTAssertEqual(added.collection.items.map(\.slug), posts.items.map(\.slug), "\(format)")
+            XCTAssertEqual(added.collection.items.map(\.values), posts.items.map(\.values), "\(format)")
+            let updated = try CollectionImport.preview(table, mapping: mapping, into: posts, collections: collections, assets: assets)
+            XCTAssertEqual([updated.added, updated.updated, updated.skipped], [0, 3, 0], "\(format)")
+            XCTAssertEqual(updated.collection, posts, "Re-importing an export changes nothing (\(format))")
+        }
+
+        // Exact bytes: RFC 4180 quoting and CRLF; JSON numbers stay numbers and empty fields are left out.
+        var tiny = CollectionEditing.newCollection(in: [], name: "Tiny")
+        let tinyTitle = try XCTUnwrap(tiny.fields.first)
+        let count = try CollectionEditing.addField(label: "Count", type: .number, referencing: nil, to: &tiny)
+        tiny.items = [CollectionItem(slug: "a", values: [.init(fieldID: tinyTitle.id, value: .text("x,\"y\"")),
+                                                         .init(fieldID: count.id, value: .number(3))]),
+                      CollectionItem(slug: "b")]
+        XCTAssertEqual(String(decoding: CollectionExport.export(tiny, collections: [tiny], assets: [], format: .csv).data, as: UTF8.self),
+                       "slug,title,count\r\na,\"x,\"\"y\"\"\",3\r\nb,,\r\n")
+        XCTAssertEqual(String(decoding: CollectionExport.export(tiny, collections: [tiny], assets: [], format: .json).data, as: UTF8.self),
+                       "[\n  {\"slug\": \"a\", \"title\": \"x,\\\"y\\\"\", \"count\": 3},\n  {\"slug\": \"b\"}\n]\n")
+        XCTAssertEqual(CollectionExport.suggestedFileName(for: tiny, format: .json), "tiny.json")
+
+        // Values that point nowhere are left empty and counted; names Import can't tell apart are reported.
+        var broken = posts
+        broken.items[0].setValue(.reference(CollectionItemID()), for: author.id)
+        broken.fields[1].key = "tITLE"
+        let report = CollectionExport.export(broken, collections: [authors, broken], assets: [cat], format: .csv)
+        XCTAssertEqual(report.unresolvedValues, 2)
+        XCTAssertTrue(report.importRefusesHeader)
+        XCTAssertTrue(report.summary.contains("2 values are left empty"))
+        XCTAssertThrowsError(try CollectionImport.parse(report.data, format: .csv)) {
+            XCTAssertEqual($0 as? CollectionImportError, .header)
+        }
+        let diagnostic = CollectionExport.diagnostic("export", collection: posts.id, result: report, error: nil, startedAt: Date())
+        XCTAssertEqual(diagnostic.requirementID, CollectionExport.requirementID)
+        XCTAssertEqual(diagnostic.itemCount, 3)
+        XCTAssertEqual(CollectionExport.diagnostic("export", collection: posts.id, result: nil, error: .unwritable,
+                                                   startedAt: Date()).failureCategory, "unwritable")
+
+        // 10,000 items stay linear.
+        var large = posts
+        large.items = (0..<ContentCollection.maximumItems).map { index in
+            CollectionItem(slug: "item-\(index)", values: [.init(fieldID: title.id, value: .text("Item \(index)")),
+                                                           .init(fieldID: price.id, value: .number(Double(index)))])
+        }
+        let start = Date()
+        let big = CollectionExport.export(large, collections: [authors, large], assets: assets, format: .csv)
+        XCTAssertEqual(big.itemCount, ContentCollection.maximumItems)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10, "Export stays linear in items")
+    }
+
+    /// OD-080 part A3: bound layers name their collection and fields for the
+    /// canvas chip, the Inspector row and the Layers help.
+    func testCollectionBindingDisplayNamesCollectionAndFieldsForTemplateAndListLayers() throws {
+        var document = ProjectCreation.blank()
+        let memberPage = DocumentPage(name: "Member", route: .init(rawValue: "/member"))
+        let shopPage = DocumentPage(name: "Shop", route: .init(rawValue: "/shop"))
+        document.pages += [memberPage, shopPage]
+        let teams = CollectionEditing.newCollection(in: [], name: "Teams")
+        var team = CollectionEditing.newCollection(in: [teams], name: "Team")
+        let photo = try CollectionEditing.addField(label: "Photo", type: .image, referencing: nil, to: &team)
+        _ = try CollectionEditing.addField(label: "Group", type: .reference, referencing: teams.id, to: &team)
+        let banner = try CollectionEditing.addField(label: "Banner", type: .image, referencing: nil, to: &team)
+        let heading = NodeID(), picture = NodeID(), caption = NodeID(), bannerNode = NodeID()
+        let card = NodeID(), cardTitle = NodeID(), more = NodeID()
+        CollectionEditing.setTemplatePage(memberPage.id, in: &team)
+        XCTAssertTrue(CollectionEditing.setTextBinding("title", node: heading, in: &team))
+        CollectionEditing.setImageBinding(photo.id, node: picture, in: &team)
+        XCTAssertTrue(CollectionEditing.setTextBinding("group.title + \" \u{00B7} \" + slug", node: caption, in: &team))
+        CollectionEditing.setImageBinding(banner.id, node: bannerNode, in: &team)
+        CollectionEditing.removeField(banner.id, from: &team)
+        XCTAssertTrue(CollectionEditing.addList(page: shopPage.id, repeating: card, to: &team))
+        XCTAssertTrue(CollectionEditing.setListTextBinding("title", node: cardTitle, list: card, in: &team))
+        CollectionEditing.setListLinkBinding(true, node: more, list: card, in: &team)
+        document.collections = [teams, team]
+
+        let member = CollectionBindingDisplays.displays(onPage: memberPage.id, in: document)
+        XCTAssertEqual(Set(member.keys), [heading, picture, caption, bannerNode])
+        let headingDisplay = try XCTUnwrap(member[heading]?.first)
+        XCTAssertEqual(headingDisplay.kind, .text)
+        XCTAssertNil(headingDisplay.listID)
+        XCTAssertEqual(headingDisplay.fieldLabels, ["Title"])
+        XCTAssertEqual(headingDisplay.chipText, "Title")
+        XCTAssertEqual(headingDisplay.sourceText, "Team \u{203A} Title")
+        XCTAssertEqual(headingDisplay.help, "Shows the field Title from the collection Team on each item page.")
+        XCTAssertEqual(member[picture]?.map(\.chipText), ["Photo"])
+        XCTAssertEqual(member[caption]?.first?.fieldLabels, ["Group \u{203A} Title", "Address"])
+        XCTAssertEqual(member[caption]?.first?.help,
+                       "Shows the fields Group \u{203A} Title, Address from the collection Team on each item page.")
+        let unusable = try XCTUnwrap(member[bannerNode]?.first)
+        XCTAssertFalse(unusable.isUsable, "A binding to a removed field is kept but can't be used")
+        XCTAssertEqual(unusable.chipText, "Unused binding")
+
+        let shop = CollectionBindingDisplays.displays(onPage: shopPage.id, in: document)
+        XCTAssertEqual(shop[card]?.map(\.kind), [.listRepeat])
+        XCTAssertEqual(shop[cardTitle]?.first?.listID, card)
+        XCTAssertEqual(shop[cardTitle]?.first?.help, "Shows the field Title from the collection Team for each item in the list.")
+        XCTAssertEqual(shop[more]?.first?.kind, .itemLink)
+        XCTAssertEqual(CollectionBindingDisplays.chipTexts(onPage: shopPage.id, in: document),
+                       [card: "List: Team", cardTitle: "Title", more: "Item link"])
+        XCTAssertEqual(CollectionBindingDisplays.displays(for: heading, onPage: shopPage.id, in: document), [],
+                       "Bindings belong to their page")
+        XCTAssertTrue(CollectionBindingDisplays.displays(onPage: document.pages[0].id, in: document).isEmpty)
     }
 
     private func package(_ package: ProjectPackage, historyData: Data) -> ProjectPackage {

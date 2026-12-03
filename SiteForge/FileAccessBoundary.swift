@@ -241,7 +241,13 @@ struct FoundationProjectFileCoordinator: ProjectFileCoordinating {
                                 try Task.checkCancellation()
                                 let sourceURL = Self.preserveCanonicalSystemPath(requested: url, coordinated: coordinatedURL)
                                 let value = try await operation(sourceURL)
-                                try Task.checkCancellation()
+                                // A writing operation that returned has already
+                                // committed its bytes; a late cancellation cannot
+                                // undo that. Deliver its result, the caller's
+                                // ownership proof for the next conditional write,
+                                // instead of reporting a durable commit as
+                                // cancelled. A completed read stays cancellable.
+                                if !intent.isWriting { try Task.checkCancellation() }
                                 result.set(.success(value))
                             } catch {
                                 result.set(.failure(error))

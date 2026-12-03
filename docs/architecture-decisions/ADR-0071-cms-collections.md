@@ -78,3 +78,10 @@ server; content lives in the project package.
 
 Hide File > Collections… and stop writing the key; keep reading schema 27
 documents that contain collections.
+
+## Amendments (2026-12-01, AWS Quick lanes; unverified)
+
+- `CollectionField.defaultValue` (OD-080 part A): optional, copied when an item is created, stored from document schema 29
+  (lanes E1D, E2M).
+- Per-item translations `CollectionItem.translations` (OD-080 part B, text and rich text only, schema 29): see ADR-0087's
+  amendments (lane E3M).

@@ -9,7 +9,7 @@ import ImageIO
 /// undoable transaction, Cancel discards it.
 private struct CollectionsEditorView: View {
     private enum Pane: String, CaseIterable, Identifiable {
-        case items = "Items", fields = "Fields", template = "Template", lists = "Lists", fileImport = "Import", settings = "Settings"
+        case items = "Items", fields = "Fields", template = "Template", lists = "Lists", fileImport = "Import & Export", settings = "Settings"
         var id: String { rawValue }
     }
 
@@ -77,6 +77,13 @@ private struct CollectionsEditorView: View {
     /// Bumped by every new file, Cancel Import and Add to Draft, so a late background result is ignored.
     @State private var importGeneration = 0
     @State private var importStartedAt = Date()
+    // OD-080 part A2 export (lane E1D): editor UI state only; nothing about the file is stored.
+    @State private var exportFormat: CollectionImportFormat = .csv
+    @State private var exportSummary = ""
+    @State private var isExportWorking = false
+    /// OD-080 part B (lane E3U): the language the Items pane edits; nil = the default language.
+    @State private var itemLocaleID: SiteLocaleID?
+    @ObservedObject private var features: FeatureFlagStore = .shared
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -84,14 +91,66 @@ private struct CollectionsEditorView: View {
         self.state = state
         let collections = state.documentSession.document.collections
         _draft = State(initialValue: collections)
-        _selectedCollectionID = State(initialValue: collections.first?.id)
+        // SF-0807-003: Reveal Usage of a collection item's image opens on that item.
+        var initialCollectionID = collections.first?.id
+        var initialItemID: CollectionItemID?
+        // SF-1003-004: a collection build finding opens on its collection; the
+        // item is selected only when the target names one that exists.
+        if let target = state.collectionsEditorRevealTarget,
+           let revealed = collections.first(where: { $0.id == target.collectionID }) {
+            let itemID: CollectionItemID? = target.itemID
+            initialCollectionID = revealed.id
+            if let itemID, revealed.items.contains(where: { $0.id == itemID }) { initialItemID = itemID }
+        }
+        _selectedCollectionID = State(initialValue: initialCollectionID)
+        _selectedItemID = State(initialValue: initialItemID)
         _issues = State(initialValue: CanonicalCollections.issues(collections))
+        // Lane E2U (OD-080 part A3): Edit in Collections… from a bound layer.
+        switch state.collectionsEditorRevealPane {
+        case .template?: _pane = State(initialValue: .template)
+        case .lists?: _pane = State(initialValue: .lists)
+        case .fields?: _pane = State(initialValue: .fields)
+        case nil: break
+        }
     }
 
     private var palette: SiteForgeChromePalette { .init(scheme: scheme, contrast: contrast) }
     private var collectionIndex: Int? { draft.firstIndex { $0.id == selectedCollectionID } }
     private var collection: ContentCollection? { collectionIndex.map { draft[$0] } }
     private var assets: [ImageAsset] { state.documentSession.document.imageAssets }
+
+    /// OD-080 part B: the site's languages while it has one besides the
+    /// default and Site languages is on; otherwise the Items pane has no picker.
+    private var itemLanguages: SiteLocalization? {
+        guard features.isEnabled(.siteLanguages), let localization = state.documentSession.document.localization,
+              !SiteTranslationInspection.translatableLocales(localization).isEmpty else { return nil }
+        return localization
+    }
+
+    /// The non-default language the Items pane edits, or nil for the default.
+    private var shownItemLocaleID: SiteLocaleID? {
+        guard let localization = itemLanguages, let id = itemLocaleID,
+              SiteTranslationInspection.translatableLocales(localization).contains(where: { $0.id == id }) else { return nil }
+        return id
+    }
+
+    /// The model's missing-translation count, for the draft as it is now.
+    private func missingItemTranslations(_ localeID: SiteLocaleID) -> Int {
+        var preview = state.documentSession.document
+        preview.collections = draft
+        return CollectionItemTranslations.report(preview).missingCount(localeID)
+    }
+
+    /// Changes the draft only; Apply saves it as one undoable change.
+    private func setItemTranslation(_ value: String?, field: CollectionFieldID, item: CollectionItemID, localeID: SiteLocaleID) {
+        guard let index = collectionIndex else { return }
+        do {
+            try CollectionEditing.setTranslation(value, field: field, item: item, localeID: localeID, in: &draft[index],
+                                                 localization: state.documentSession.document.localization)
+        } catch {
+            announce(error.localizedDescription)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -233,6 +292,11 @@ private struct CollectionsEditorView: View {
                     ForEach(CollectionItemStatus.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
                 }
                 .accessibilityIdentifier("collections.items.status")
+                if let localization = itemLanguages {
+                    CollectionItemLanguagePicker(localeID: $itemLocaleID, localization: localization,
+                                                 missingCount: shownItemLocaleID.map { missingItemTranslations($0) },
+                                                 palette: palette)
+                }
                 List(visible, id: \.id, selection: $selectedItemID) { item in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(CollectionEditing.displayTitle(item, in: collection)).lineLimit(1)
@@ -258,7 +322,15 @@ private struct CollectionsEditorView: View {
             Rectangle().fill(palette.line).frame(width: 1).accessibilityHidden(true)
             ScrollView {
                 if let itemID = selectedItemID, let item = collection.items.first(where: { $0.id == itemID }) {
-                    itemForm(item, in: collection)
+                    if let localeID = shownItemLocaleID, let localization = itemLanguages {
+                        CollectionItemTranslationForm(collection: collection, item: item, localization: localization,
+                                                      localeID: localeID, assets: assets, palette: palette) { value, field in
+                            setItemTranslation(value, field: field, item: itemID, localeID: localeID)
+                        }
+                        .id("translation:\(itemID.description):\(localeID.description)")
+                    } else {
+                        itemForm(item, in: collection)
+                    }
                 } else {
                     Text(collection.items.isEmpty ? "No items yet. Choose New Item to add the first one." : "Select an item to edit it.")
                         .foregroundStyle(palette.quiet)
@@ -375,6 +447,13 @@ private struct CollectionsEditorView: View {
                 ForEach(Array(collection.fields.enumerated()), id: \.element.id) { offset, field in
                     fieldRow(field, offset: offset, count: collection.fields.count,
                              issue: fieldIssues.first(where: { $0.fieldID == field.id }))
+                    // OD-080 part A (lane E2U): shown only once the project
+                    // format stores field defaults (schema 29).
+                    if CollectionFieldDefaultStorage.isAvailable {
+                        CollectionFieldDefaultRow(field: field,
+                                                  referenceTarget: draft.first { $0.id == field.referencedCollectionID },
+                                                  assets: assets) { value in setFieldDefault(value, of: field.id) }
+                    }
                 }
                 Divider().padding(.vertical, 6)
                 Text("Add a field").font(.subheadline.weight(.semibold))
@@ -609,6 +688,9 @@ private struct CollectionsEditorView: View {
                     Text(line).font(.caption).foregroundStyle(palette.quiet).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            ExpressionFormattingNote(source: text, isLocalized: state.documentSession.document.localization != nil,
+                                     color: palette.quiet)
+                .accessibilityIdentifier(identifier + ".formatting")
         }
     }
 
@@ -893,12 +975,93 @@ private struct CollectionsEditorView: View {
                     importOptions
                     importResult
                 }
+                exportSection(collection)
             }
             .padding(18)
             .frame(maxWidth: 620, alignment: .leading)
         }
         .accessibilityIdentifier("collections.import")
         .task(id: request) { await refreshImportPreview(request) }
+    }
+
+    // MARK: Export (OD-080 part A2, lane E1D: CollectionExport.swift)
+
+    private func exportSection(_ collection: ContentCollection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            rule
+            Text("Export")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            Text("Saves this collection's items, including changes not applied yet, as a file that Import can read back. Item status isn't saved.")
+                .font(.caption).foregroundStyle(palette.quiet).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Picker("Export format", selection: $exportFormat) {
+                    Text("CSV").tag(CollectionImportFormat.csv)
+                    Text("JSON").tag(CollectionImportFormat.json)
+                }
+                .labelsHidden()
+                .frame(width: 120)
+                .accessibilityLabel("Export format")
+                .accessibilityIdentifier("collections.export.format")
+                Button("Export\u{2026}") { chooseExportDestination(collection) }
+                    .buttonStyle(SiteForgeChromeButtonStyle(palette: palette))
+                    .disabled(isExportWorking)
+                    .accessibilityIdentifier("collections.export.button")
+            }
+            // OD-190 (owner 2026-12-01, lane QZ): the CSV round trip stays exact.
+            if exportFormat == .csv {
+                Text("Cells that start with =, +, - or @ are written as authored, and spreadsheet apps may treat them as formulas.")
+                    .font(.caption).foregroundStyle(palette.quiet).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("collections.export.formulaNote")
+            }
+            if !exportSummary.isEmpty {
+                Text(exportSummary)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("collections.export.summary")
+            }
+        }
+    }
+
+    private func chooseExportDestination(_ collection: ContentCollection) {
+        let format = exportFormat
+        guard let url = NativeCollectionExportSavePanel.chooseDestination(
+            suggestedName: CollectionExport.suggestedFileName(for: collection, format: format), format: format) else { return }
+        let applied = state.documentSession.document.collections.first { $0.id == collection.id }
+        isExportWorking = true
+        exportSummary = ""
+        Task { @MainActor in
+            await writeExport(collection, collections: draft, format: format, to: url,
+                              includesUnappliedChanges: applied != collection)
+        }
+    }
+
+    /// Builds and writes the file off the main actor (atomic write); the
+    /// summary and announcement name counts only, never values.
+    @MainActor
+    private func writeExport(_ collection: ContentCollection, collections: [ContentCollection], format: CollectionImportFormat,
+                             to url: URL, includesUnappliedChanges: Bool) async {
+        let images = assets
+        let startedAt = Date()
+        let outcome = await Task.detached(priority: .userInitiated) { () -> Result<CollectionExportResult, CollectionExportError> in
+            let result = CollectionExport.export(collection, collections: collections, assets: images, format: format,
+                                                 includesUnappliedChanges: includesUnappliedChanges)
+            do { try CollectionExport.write(result, to: url) } catch { return .failure(.unwritable) }
+            return .success(result)
+        }.value
+        isExportWorking = false
+        switch outcome {
+        case .success(let result):
+            exportSummary = result.summary
+            state.recordCollectionsDiagnostic(CollectionExport.diagnostic("export", collection: collection.id, result: result,
+                                                                          error: nil, startedAt: startedAt))
+            announce("Exported. " + result.summary)
+        case .failure(let failure):
+            exportSummary = failure.localizedDescription
+            state.recordCollectionsDiagnostic(CollectionExport.diagnostic("export", collection: collection.id, result: nil,
+                                                                          error: failure, startedAt: startedAt))
+            announce(failure.localizedDescription)
+        }
     }
 
     private func importColumns(_ table: CollectionImportTable, collection: ContentCollection) -> some View {
@@ -1227,6 +1390,22 @@ private struct CollectionsEditorView: View {
         updateCollection { CollectionEditing.moveField(field, by: offset, in: &$0) }
     }
 
+    /// OD-080 part A (lane E2U): a field's default goes into the draft; Apply
+    /// commits it with the rest of the draft as one undoable change.
+    private func setFieldDefault(_ value: CollectionFieldValue?, of field: CollectionFieldID) {
+        guard let index = collectionIndex else { return }
+        let all = draft
+        var edited = draft[index]
+        do {
+            try CollectionEditing.setDefaultValue(value, of: field, in: &edited, collections: all,
+                                                  assetIDs: Set(assets.map(\.id)))
+            draft[index] = edited
+            announce(value == nil ? "Cleared the default. Apply to save it." : "Set the default for new and imported items. Apply to save it.")
+        } catch {
+            announce(error.localizedDescription)
+        }
+    }
+
     private func addItem() {
         guard let current = collection else { return }
         let item = CollectionEditing.newItem(in: current)
@@ -1296,6 +1475,290 @@ private struct CollectionsEditorView: View {
     }
 }
 
+/// OD-080 part B (lane E3U, LANE-PE-E3M): the Items pane's language. The
+/// default language edits the items themselves; another language edits their
+/// text and rich text translations. Shows the draft's missing count.
+private struct CollectionItemLanguagePicker: View {
+    @Binding var localeID: SiteLocaleID?
+    let localization: SiteLocalization
+    /// For the chosen non-default language; nil while the default is shown.
+    let missingCount: Int?
+    let palette: SiteForgeChromePalette
+
+    private var defaultName: String { localization.locale(localization.defaultLocaleID)?.name ?? "Default language" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Language", selection: $localeID) {
+                Text(defaultName + " (default)").tag(SiteLocaleID?.none)
+                ForEach(SiteTranslationInspection.translatableLocales(localization)) { locale in
+                    Text(locale.name).tag(Optional(locale.id))
+                }
+            }
+            .accessibilityHint("Chooses the language whose item text is shown and edited")
+            .accessibilityIdentifier("collections.items.language")
+            if let missingCount, let id = localeID, let locale = localization.locale(id) {
+                Text(missingCount == 1 ? "1 translation missing in \(locale.name)" : "\(missingCount) translations missing in \(locale.name)")
+                    .font(.caption)
+                    .foregroundStyle(missingCount == 0 ? palette.quiet : palette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("collections.items.language.missing")
+            }
+        }
+    }
+}
+
+/// OD-080 part B (lane E3U): one item in a language other than the default.
+/// Text and rich text fields edit this language's translation (the shown
+/// value is the placeholder, the line below says which rule chose it, and
+/// "Missing" marks a value the item has without a translation); every other
+/// value is the same in every language and read-only here. Edits change the
+/// draft; the sheet's Apply saves everything as one undoable change.
+private struct CollectionItemTranslationForm: View {
+    let collection: ContentCollection
+    let item: CollectionItem
+    let localization: SiteLocalization
+    let localeID: SiteLocaleID
+    let assets: [ImageAsset]
+    let palette: SiteForgeChromePalette
+    let setTranslation: (String?, CollectionFieldID) -> Void
+
+    private var localeName: String { localization.locale(localeID)?.name ?? "this language" }
+    private var typingDirection: LayoutDirection {
+        SiteTranslationInspection.isRightToLeft(localeID, in: localization) ? .rightToLeft : .leftToRight
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Editing \(localeName). Text and rich text are translated; other values are the same in every language.")
+                .font(.caption).foregroundStyle(palette.quiet).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("collections.item.translation.note")
+            sharedRow("Address", value: item.slug, identifier: "collections.item.translation.slug")
+            sharedRow("Status", value: item.status.title, identifier: "collections.item.translation.status")
+            ForEach(collection.fields) { field in
+                if CollectionItemTranslations.isTranslatable(field.type) {
+                    translationRow(field)
+                } else {
+                    sharedRow(field.label, value: sharedText(field), identifier: "collections.item.translation.\(field.key)")
+                }
+            }
+        }
+        .padding(18)
+    }
+
+    private func baseText(_ field: CollectionField) -> String? {
+        guard case .text(let text)? = item.value(for: field.id) else { return nil }
+        return text
+    }
+
+    private func translationRow(_ field: CollectionField) -> some View {
+        let identifier = "collections.item.translation.\(field.key)"
+        let translation = CollectionItemTranslations.value(field.id, for: localeID, on: item)
+        let base = baseText(field)
+        let hasBase = !(base?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let missing = translation == nil && hasBase
+        let resolution = CollectionItemTranslations.resolve(field, on: item, for: localeID, in: localization)
+        let text = Binding<String>(get: { CollectionItemTranslations.value(field.id, for: localeID, on: item) ?? "" },
+                                   set: { setTranslation($0.isEmpty ? nil : $0, field.id) })
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(field.label + (field.isRequired ? " (required)" : ""))
+                    .font(.caption.weight(.semibold)).foregroundStyle(palette.quiet)
+                if missing {
+                    Label("Missing", systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(palette.danger)
+                        .accessibilityLabel("Missing in \(localeName)")
+                        .accessibilityIdentifier(identifier + ".missingMarker")
+                }
+            }
+            if field.type == .richText {
+                TextEditor(text: text)
+                    .font(.body)
+                    .frame(minHeight: 90)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(palette.line))
+                    .environment(\.layoutDirection, typingDirection)
+                    .accessibilityLabel("\(field.label) in \(localeName)")
+                    .accessibilityIdentifier(identifier)
+                if translation == nil, let shown = resolution?.value ?? base {
+                    Text(shown).font(.caption).foregroundStyle(palette.quiet).lineLimit(2)
+                        .accessibilityLabel("Shown until translated: \(shown)")
+                        .accessibilityIdentifier(identifier + ".shown")
+                }
+            } else {
+                TextField(resolution?.value ?? base ?? field.label, text: text)
+                    .textFieldStyle(.roundedBorder)
+                    .environment(\.layoutDirection, typingDirection)
+                    .accessibilityLabel("\(field.label) in \(localeName)")
+                    .accessibilityIdentifier(identifier)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(resolution?.explanation ?? "")
+                    .font(.caption).foregroundStyle(missing ? palette.danger : palette.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(identifier + ".explanation")
+                Spacer(minLength: 0)
+                Button("Clear Translation") { setTranslation(nil, field.id) }
+                    .controlSize(.small)
+                    .disabled(translation == nil)
+                    .help("Remove this language's translation so the fallback value is shown again")
+                    .accessibilityIdentifier(identifier + ".clear")
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func sharedText(_ field: CollectionField) -> String {
+        switch item.value(for: field.id) {
+        case .text(let text)?: return text
+        case .number(let number)?: return SiteExpressionEngine.numberText(number)
+        case .date(let date)?: return date.iso
+        case .image(let id)?: return assets.first { $0.id == id }?.displayName ?? "Missing image"
+        case .reference?: return "Linked item"
+        case nil: return "Empty"
+        }
+    }
+
+    private func sharedRow(_ title: String, value: String, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(palette.quiet)
+            Text(value.isEmpty ? "Empty" : value).lineLimit(2)
+            Text("Same in every language").font(.caption2).foregroundStyle(palette.quiet)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// OD-080 part A (lane E2U): one field's default for new and imported items
+/// (copy-on-create; existing items keep their values). Text, number and date
+/// commit on Return or focus loss; image and reference commit on choice.
+private struct CollectionFieldDefaultRow: View {
+    let field: CollectionField
+    let referenceTarget: ContentCollection?
+    let assets: [ImageAsset]
+    let commit: (CollectionFieldValue?) -> Void
+    @State private var text: String
+    @State private var isInvalid = false
+    @FocusState private var focused: Bool
+
+    init(field: CollectionField, referenceTarget: ContentCollection?, assets: [ImageAsset],
+         commit: @escaping (CollectionFieldValue?) -> Void) {
+        self.field = field
+        self.referenceTarget = referenceTarget
+        self.assets = assets
+        self.commit = commit
+        _text = State(initialValue: Self.text(for: field.defaultValue))
+    }
+
+    static func text(for value: CollectionFieldValue?) -> String {
+        switch value {
+        case .text(let text)?: return text
+        case .number(let number)?: return SiteExpressionEngine.numberText(number)
+        case .date(let date)?: return date.iso
+        default: return ""
+        }
+    }
+
+    private var identifier: String { "collections.field.\(field.id.description).default" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Default").font(.caption).foregroundStyle(.secondary)
+                    .frame(width: 56, alignment: .leading)
+                editor.frame(maxWidth: 260)
+                if field.defaultValue != nil {
+                    Button("Clear") {
+                        text = ""
+                        isInvalid = false
+                        commit(nil)
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel("Clear the default of \(field.label)")
+                    .accessibilityIdentifier(identifier + ".clear")
+                }
+            }
+            Text(isInvalid ? invalidText : "Used for new and imported items; existing items keep their values.")
+                .font(.caption2)
+                .foregroundStyle(isInvalid ? Color.red : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(identifier + ".note")
+        }
+        .padding(.leading, 4)
+        .onChange(of: field.defaultValue) { _, value in
+            text = Self.text(for: value)
+            isInvalid = false
+        }
+    }
+
+    private var invalidText: String {
+        field.type == .number ? "Enter a number such as 12 or 4.5. The default is unchanged."
+            : "Enter a date as YYYY-MM-DD. The default is unchanged."
+    }
+
+    @ViewBuilder private var editor: some View {
+        switch field.type {
+        case .text, .richText, .number, .date:
+            TextField(field.type == .number ? "Number" : field.type == .date ? "YYYY-MM-DD" : "No default", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .onSubmit(commitText)
+                .onChange(of: focused) { old, current in if old && !current { commitText() } }
+                .accessibilityLabel("\(field.label) default")
+                .accessibilityHint("Used for new and imported items. Press Return to set it.")
+                .accessibilityIdentifier(identifier)
+        case .image:
+            Picker("Default", selection: Binding(get: { () -> AssetID? in
+                if case .image(let id)? = field.defaultValue { return id }
+                return nil
+            }, set: { (id: AssetID?) in commit(id.map { CollectionFieldValue.image($0) }) })) {
+                Text("None").tag(AssetID?.none)
+                ForEach(assets) { asset in Text(asset.displayName).tag(Optional(asset.id)) }
+            }
+            .labelsHidden()
+            .accessibilityLabel("\(field.label) default")
+            .accessibilityIdentifier(identifier)
+        case .reference:
+            Picker("Default", selection: Binding(get: { () -> CollectionItemID? in
+                if case .reference(let id)? = field.defaultValue { return id }
+                return nil
+            }, set: { (id: CollectionItemID?) in commit(id.map { CollectionFieldValue.reference($0) }) })) {
+                Text("None").tag(CollectionItemID?.none)
+                ForEach(referenceTarget?.items ?? []) { candidate in
+                    Text(referenceTarget.map { CollectionEditing.displayTitle(candidate, in: $0) } ?? candidate.slug)
+                        .tag(Optional(candidate.id))
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("\(field.label) default")
+            .accessibilityIdentifier(identifier)
+        }
+    }
+
+    private func commitText() {
+        guard text != Self.text(for: field.defaultValue) else { isInvalid = false; return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            isInvalid = false
+            commit(nil)
+            return
+        }
+        switch field.type {
+        case .number:
+            guard let number = CollectionImport.parseNumber(trimmed) else { isInvalid = true; return }
+            isInvalid = false
+            commit(.number(number))
+        case .date:
+            guard let date = SiteExpressionDate(iso: trimmed) else { isInvalid = true; return }
+            isInvalid = false
+            commit(.date(date))
+        case .text, .richText, .image, .reference:
+            isInvalid = false
+            commit(.text(text))
+        }
+    }
+}
+
 /// Project content, deliberately separate from application appearance settings.
 /// The opening identity remains fixed for the entire draft; a changed document
 /// is rejected by the registry instead of silently rebasing an old form.
@@ -1354,7 +1817,7 @@ private struct WebsiteSettingsView: View {
     }
 
     private var palette: SiteForgeChromePalette { .init(scheme: scheme, contrast: contrast) }
-    private var pages: [DocumentPage] { openingDocument.pages.filter { $0.role != .componentDefinition } }
+    private var pages: [DocumentPage] { openingDocument.pages.filter { $0.role.isWebsiteRoute } }
     private var destinations: [Destination] { [.website] + pages.map { .page($0.id) } }
     private var sheetWidth: CGFloat { min(860, max(620, (NSScreen.main?.visibleFrame.width ?? 876) - 16)) }
     private var sheetHeight: CGFloat { min(480, max(360, (NSScreen.main?.visibleFrame.height ?? 500) - 20)) }
@@ -1435,7 +1898,7 @@ private struct WebsiteSettingsView: View {
                 Spacer()
                 Button("Cancel") { state.isWebsiteSettingsPresented = false }
                     .buttonStyle(SiteForgeChromeButtonStyle(palette: palette))
-                    .keyboardShortcut(.cancelAction)
+                    .keyboardShortcut(sheetCancelShortcut)
                 Button("Apply") {
                     let metadata = draft
                     if state.commitWebsiteSettings(metadata.isEmpty ? nil : metadata, identity: identity) {
@@ -1443,7 +1906,7 @@ private struct WebsiteSettingsView: View {
                     }
                 }
                 .buttonStyle(SiteForgeChromeButtonStyle(palette: palette, primary: true))
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(sheetDefaultShortcut)
                 .accessibilityIdentifier("siteSettings.apply")
             }
             .padding(.horizontal, 18)
@@ -1453,6 +1916,17 @@ private struct WebsiteSettingsView: View {
         }
         .frame(width: sheetWidth, height: sheetHeight)
         .background(palette.base)
+    }
+
+    /// R18-F3 (OD-189): while a page translation field has focus, Return applies
+    /// that translation and Escape discards only its draft, so Apply and Cancel
+    /// give up Return/Escape until the field loses focus.
+    private var sheetDefaultShortcut: KeyboardShortcut? {
+        state.pageTranslationFieldIsFocused ? nil : .defaultAction
+    }
+
+    private var sheetCancelShortcut: KeyboardShortcut? {
+        state.pageTranslationFieldIsFocused ? nil : .cancelAction
     }
 
     private var sidebar: some View {
@@ -1648,6 +2122,7 @@ private struct WebsiteSettingsView: View {
                 .accessibilityIdentifier("siteSettings.pageIndexing")
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            WebsiteSettingsPageTranslations(state: state, page: page, palette: palette)
             HStack {
                 Text("Local Snippet Preview").font(.headline)
                 Spacer(minLength: 8)
@@ -1735,6 +2210,35 @@ private struct WebsiteSettingsView: View {
             .labelsHidden()
             .accessibilityLabel(label)
             .modifier(WebsiteSettingsFieldStyle(palette: palette, identifier: identifier))
+    }
+}
+
+/// OD-189 (owner 2026-12-01, lane QZ): the page title and description in each
+/// language besides the default, below the default-language fields they
+/// translate. The editor and its identifiers moved here from the Inspector's
+/// Page scope › Search & Sharing (lane E3U, `PageTranslationFields`); each
+/// Apply / Use Fallback is one undoable edit saved at once through
+/// `commitPageTranslation`, so the sheet's Cancel doesn't undo it.
+private struct WebsiteSettingsPageTranslations: View {
+    @ObservedObject var state: WorkspaceShellState
+    @ObservedObject var features: FeatureFlagStore = .shared
+    let page: DocumentPage
+    let palette: SiteForgeChromePalette
+
+    var body: some View {
+        let locales = SiteTranslationInspection.translatableLocales(state.documentSession.document.localization)
+        if features.isEnabled(.siteLanguages), !locales.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                PageTranslationFields(state: state, page: page, fields: [.metaTitle, .metaDescription], group: "search")
+                Text("Each translation is saved when you click Apply or Use Fallback beside it, as its own undo step; Cancel keeps it. Missing markers compare with the page title and description as last applied.")
+                    .font(.caption).foregroundStyle(palette.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("siteSettings.pageTranslations.note")
+            }
+            .padding(.top, 18)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("siteSettings.pageTranslations")
+        }
     }
 }
 
@@ -1936,9 +2440,7 @@ struct WorkspaceShellView: View {
                 return
             }
             focusedControl = switch request.inspectorTab {
-            case .design: .inspectorDesign
-            case .layout: .inspectorLayout
-            case .content: .inspectorContent
+            case .design, .layout, .content: .inspectorDesign
             case .interactions: .inspectorInteractions
             case .accessibility: .inspectorAccessibility
             }
@@ -1952,6 +2454,8 @@ struct ProjectComparisonRequest: Identifiable, Equatable {
     let id = UUID()
     let baseline: ProjectSnapshotID?
     let target: ProjectSnapshotID?
+    /// OD-050b: open the Visual view (flag `versions.rendered-compare`).
+    var startsVisual = false
 }
 
 /// SF-1306: runs one comparison at a time off the main actor. Each run carries
@@ -1968,10 +2472,18 @@ final class ProjectComparisonModel: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var snapshots: [ProjectSnapshotEntry] = []
+    /// OD-050a (ADR-0169): automatic snapshots, listed in their own section.
+    @Published private(set) var automaticSnapshots: [ProjectSnapshotEntry] = []
     @Published private(set) var snapshotListFailure: String? = nil
     @Published private(set) var status = ""
-    @Published var baselineID: ProjectSnapshotID? = nil
-    @Published var targetID: ProjectSnapshotID? = nil
+    /// SF-1306-004/005: choosing another version discards the result shown
+    /// for the previous pair and cancels a run still comparing it.
+    @Published var baselineID: ProjectSnapshotID? = nil {
+        didSet { discardResult(ifChangedFrom: oldValue, to: baselineID) }
+    }
+    @Published var targetID: ProjectSnapshotID? = nil {
+        didSet { discardResult(ifChangedFrom: oldValue, to: targetID) }
+    }
 
     let lifecycle: DocumentLifecycleController
     private let announcer: AccessibilityAnnouncementPoster
@@ -1994,7 +2506,7 @@ final class ProjectComparisonModel: ObservableObject {
         targetID = target
         reloadSnapshots()
         // Default: the newest snapshot against the current document.
-        baselineID = baseline ?? (target == nil ? snapshots.last?.id : nil)
+        baselineID = baseline ?? (target == nil ? (snapshots.last?.id ?? automaticSnapshots.last?.id) : nil)
     }
 
     var readyComparison: ProjectComparison? {
@@ -2010,8 +2522,10 @@ final class ProjectComparisonModel: ObservableObject {
             snapshots = []
             snapshotListFailure = error.localizedDescription
         }
-        if let id = baselineID, !snapshots.contains(where: { $0.id == id }) { baselineID = nil }
-        if let id = targetID, !snapshots.contains(where: { $0.id == id }) { targetID = nil }
+        automaticSnapshots = (try? lifecycle.automaticProjectSnapshots()) ?? []
+        let known = Set((snapshots + automaticSnapshots).map(\.id))
+        if let id = baselineID, !known.contains(id) { baselineID = nil }
+        if let id = targetID, !known.contains(id) { targetID = nil }
     }
 
     /// The empty state's direct action: keep the current document as a snapshot.
@@ -2089,6 +2603,23 @@ final class ProjectComparisonModel: ObservableObject {
     }
 
     func cancel() { cancel(silently: false) }
+
+    /// A shown or running result belongs to the pair it was started with.
+    private func discardResult(ifChangedFrom old: ProjectSnapshotID?, to new: ProjectSnapshotID?) {
+        guard old != new else { return }
+        // SF-1306-006 (R1): VoiceOver hears that a shown or running comparison
+        // went away; the visible status returns to the idle hint as before.
+        let clearsResult = phase == .comparing || readyComparison != nil
+        cancel(silently: true)
+        if phase != .idle {
+            phase = .idle
+            status = ""
+        }
+        if clearsResult { announcer.post(Self.clearedForOtherVersionsAnnouncement) }
+    }
+
+    static let clearedForOtherVersionsAnnouncement =
+        "The comparison was cleared because you chose other versions. Choose Compare to compare them."
 
     /// A result read from the head is stale once the head has a new revision.
     func isStale(headRevision: UInt64) -> Bool {
@@ -2172,12 +2703,15 @@ private struct ProjectComparisonSheet: View {
     @State private var query = ""
     @State private var snapshotName = ""
     @State private var isConfirmingDeleteAll = false
+    /// OD-050b: Changes (structural) or Visual (rendered) view.
+    @State private var showsVisual: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     init(state: WorkspaceShellState, request: ProjectComparisonRequest) {
         self.state = state
         self.session = state.documentSession
+        _showsVisual = State(initialValue: request.startsVisual)
         _model = StateObject(wrappedValue: ProjectComparisonModel(
             lifecycle: state.lifecycle, baseline: request.baseline, target: request.target))
     }
@@ -2223,12 +2757,34 @@ private struct ProjectComparisonSheet: View {
             } message: {
                 Text("The current document is kept. Every snapshot is removed from the project when you next save.")
             }
-        } else if model.snapshots.isEmpty {
+        } else if model.snapshots.isEmpty && model.automaticSnapshots.isEmpty {
             emptyState
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                sourcePickers
-                results
+                if FeatureFlagStore.shared.isEnabled(.renderedComparison) {
+                    Picker("View", selection: $showsVisual) {
+                        Text("Changes").tag(false)
+                        Text("Visual").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 240)
+                    .accessibilityIdentifier("comparison.mode")
+                }
+                if showsVisual && FeatureFlagStore.shared.isEnabled(.renderedComparison) {
+                    // OD-050b (ADR-0169): lane E1S's Visual pane; same version pickers.
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        sourcePicker("Baseline", selection: $model.baselineID, identifier: "comparison.baseline")
+                        Image(systemName: "arrow.right").accessibilityHidden(true)
+                        sourcePicker("Compared with", selection: $model.targetID, identifier: "comparison.target")
+                    }
+                    RenderedComparisonPane(lifecycle: state.lifecycle, baseline: model.baselineID, target: model.targetID,
+                                           initialPageID: state.effectiveSelectedPageID,
+                                           initialBreakpoint: state.viewportPreset.responsiveBreakpoint)
+                } else {
+                    sourcePickers
+                    results
+                }
             }
         }
     }
@@ -2282,6 +2838,13 @@ private struct ProjectComparisonSheet: View {
             Text(ProjectComparisonSource.currentDocumentName).tag(ProjectSnapshotID?.none)
             ForEach(model.snapshots) { entry in
                 Text(entry.name).tag(ProjectSnapshotID?.some(entry.id))
+            }
+            if !model.automaticSnapshots.isEmpty {
+                Section("Automatic") {
+                    ForEach(model.automaticSnapshots) { entry in
+                        Text(ProjectAutoSnapshots.displayName(entry)).tag(ProjectSnapshotID?.some(entry.id))
+                    }
+                }
             }
         }
         .frame(maxWidth: 250)
@@ -2418,10 +2981,10 @@ private struct ProjectComparisonSheet: View {
 
     private func tint(for kind: ProjectComparisonChangeKind) -> Color {
         switch kind {
-        case .added: .green
-        case .removed: .red
-        case .changed: .orange
-        case .moved: .blue
+        case .added: SiteForgeVisualSystem.success
+        case .removed: SiteForgeVisualSystem.danger
+        case .changed: SiteForgeVisualSystem.warning
+        case .moved: Color.accentColor
         }
     }
 
@@ -2485,6 +3048,10 @@ private struct ComponentLibrariesSheet: View {
     @State private var pendingUpdate: PendingUpdate?
     @State private var detachCandidate: ComponentLibraryRow?
     @State private var isConfirmingRemoveAll = false
+    /// OD-050c (lane E3U): the images and fonts the last imported file, and
+    /// the update under review, carry (read from the file; nil for none).
+    @State private var importedResources: ComponentLibraryContent?
+    @State private var updateResources: ComponentLibraryContent?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     private let announcer = AccessibilityAnnouncementPoster.native
@@ -2591,6 +3158,9 @@ private struct ComponentLibrariesSheet: View {
                     Divider()
                 }
             }
+            if let importedResources, ComponentLibraryResourceSummary.carriesResources(importedResources) {
+                ComponentLibraryResourceSummary(content: importedResources, identifier: "libraries.import.resources")
+            }
             if !state.canReplaceProjectContent {
                 Text(WorkspaceShellState.variantOpenReplacementMessage)
                     .font(.caption)
@@ -2622,6 +3192,9 @@ private struct ComponentLibrariesSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("libraries.review.removed")
             }
+            if let updateResources, ComponentLibraryResourceSummary.carriesResources(updateResources) {
+                ComponentLibraryResourceSummary(content: updateResources, identifier: "libraries.review.resources")
+            }
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(comparison.changes.prefix(200)) { change in
                     Text(change.summary)
@@ -2640,6 +3213,7 @@ private struct ComponentLibrariesSheet: View {
                     .accessibilityIdentifier("libraries.review.apply")
                 Button("Cancel") {
                     pendingUpdate = nil
+                    updateResources = nil
                     post("Update cancelled. Nothing changed.")
                 }
                 .accessibilityIdentifier("libraries.review.cancel")
@@ -2660,6 +3234,11 @@ private struct ComponentLibrariesSheet: View {
                  ?? "Exports every component made in this project, with the color tokens they use, as a library file other projects can import.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Text(ComponentLibraryResourceSummary.exportNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("libraries.export.resourcesNote")
             HStack(spacing: 8) {
                 TextField("Library name", text: $exportName)
                     .textFieldStyle(.roundedBorder)
@@ -2742,9 +3321,13 @@ private struct ComponentLibrariesSheet: View {
         guard canReplaceContent(),
               let data = chooseFile(message: "Choose a SiteForge component library file to import.") else { return }
         do {
+            let carried = try? ComponentLibraries.reading(data).content
             let record = try lifecycle.importComponentLibrary(data)
-            post("Imported \u{201C}\(record.name)\u{201D} version \(record.version) as a read-only copy. Undo removes it; save to keep it.")
+            importedResources = carried
+            post("Imported \u{201C}\(record.name)\u{201D} version \(record.version) as a read-only copy. Undo removes it; save to keep it."
+                 + ComponentLibraryResourceSummary.sentence(carried))
         } catch {
+            importedResources = nil
             post(error.localizedDescription)
         }
         reload()
@@ -2760,6 +3343,7 @@ private struct ComponentLibrariesSheet: View {
                 return
             }
             pendingUpdate = PendingUpdate(data: data, preview: preview)
+            updateResources = try? ComponentLibraries.reading(data).content
             post("Review the changes, then choose Apply Update or Cancel.")
         } catch {
             post(error.localizedDescription)
@@ -2771,6 +3355,7 @@ private struct ComponentLibrariesSheet: View {
         do {
             try lifecycle.updateComponentLibrary(pending.data)
             pendingUpdate = nil
+            updateResources = nil
             post("\u{201C}\(pending.preview.name)\u{201D} is now version \(pending.preview.toVersion). Undo restores version \(pending.preview.fromVersion).")
         } catch {
             post(error.localizedDescription)
@@ -2819,11 +3404,14 @@ private struct ComponentLibrariesSheet: View {
         panel.message = "Export this project\u{2019}s components as a library file."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
+            var carried: ComponentLibraryContent?
             let file = try lifecycle.exportComponentLibrary(named: name, version: version) { data in
                 try data.write(to: url, options: .atomic)
+                carried = try? ComponentLibraries.reading(data).content
             }
             exportVersion = file.libraryVersion.nextMinor.description
-            post("Exported \u{201C}\(file.name)\u{201D} version \(file.libraryVersion). Save the project to remember this version.")
+            post("Exported \u{201C}\(file.name)\u{201D} version \(file.libraryVersion). Save the project to remember this version."
+                 + ComponentLibraryResourceSummary.sentence(carried))
         } catch {
             post(error.localizedDescription)
         }
@@ -2833,6 +3421,56 @@ private struct ComponentLibrariesSheet: View {
     private func post(_ message: String) {
         status = message
         announcer.post(message)
+    }
+}
+
+/// OD-050c (lane E3U, LANE-PE-E3M): the images and font faces a library file
+/// carries (file version 2), each font with its license. They arrive as
+/// ordinary project images and fonts; identical ones the project has are reused.
+private struct ComponentLibraryResourceSummary: View {
+    static let shownLimit = 50
+    static let exportNote = "Images and project fonts the components use travel in the library file. A font whose license is "
+        + "marked Editing only can\u{2019}t be exported, and an import is refused when this project already has a face of the "
+        + "same family, weight and style from a different file."
+
+    let content: ComponentLibraryContent
+    let identifier: String
+
+    static func carriesResources(_ content: ComponentLibraryContent) -> Bool {
+        !content.imageAssets.isEmpty || !content.fontAssets.isEmpty
+    }
+
+    static func countText(images: Int, fonts: Int) -> String {
+        let imageText: String = images == 1 ? "1 image" : "\(images) images"
+        let fontText: String = fonts == 1 ? "1 font face" : "\(fonts) font faces"
+        return "Includes \(imageText), \(fontText)"
+    }
+
+    /// " Includes N images, M font faces." for a file that carries any; "" otherwise.
+    static func sentence(_ content: ComponentLibraryContent?) -> String {
+        guard let content, carriesResources(content) else { return "" }
+        return " " + countText(images: content.imageAssets.count, fonts: content.fontAssets.count) + "."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(Self.countText(images: content.imageAssets.count, fonts: content.fontAssets.count))
+                .font(.callout.weight(.medium))
+            ForEach(content.imageAssets.prefix(Self.shownLimit), id: \.id) { asset in
+                Text(asset.displayName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            ForEach(content.fontAssets.prefix(Self.shownLimit), id: \.id) { font in
+                Text("\(font.family) \(font.weight) \(font.style.rawValue) \u{00B7} \(font.rights.title)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if content.imageAssets.count > Self.shownLimit || content.fontAssets.count > Self.shownLimit {
+                Text("\u{2026} and more").font(.caption).foregroundStyle(.secondary)
+            }
+            Text("They arrive as ordinary project images and fonts; identical ones this project already has are reused.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(identifier)
     }
 }
 
@@ -2929,9 +3567,6 @@ private struct WorkspaceDocumentTitle: ViewModifier {
 private struct WorkspaceToolbar: ToolbarContent {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var state: WorkspaceShellState
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    private var palette: SiteForgeChromePalette { .init(scheme: scheme, contrast: contrast) }
 
     var body: some ToolbarContent {
         if state.isFocusModeEnabled {
@@ -2943,10 +3578,15 @@ private struct WorkspaceToolbar: ToolbarContent {
                 .accessibilityIdentifier("toolbar.focus.exit")
             }
         } else {
+            // Every item is a native toolbar control, so the system owns bezel,
+            // height, glass and color in light, dark and Increase Contrast.
+            // Only Preview's prominent accent bezel is its own background, so
+            // only it opts out of the shared toolbar glass (macOS 26 and later).
+            editorToolbar
             if #available(macOS 26.0, *) {
-                editorToolbar.sharedBackgroundVisibility(.hidden)
+                previewItem.sharedBackgroundVisibility(.hidden)
             } else {
-                editorToolbar
+                previewItem
             }
         }
     }
@@ -2978,21 +3618,27 @@ private struct WorkspaceToolbar: ToolbarContent {
                 .accessibilityHint(state.redoDisabledReason ?? "Redo the last undone document command")
         }
 
-        ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItem(placement: .primaryAction) {
             Button { state.presentWebsiteSettings() } label: {
                 Label("Website Settings", systemImage: "globe").labelStyle(.titleAndIcon).fixedSize()
             }
-            .buttonStyle(SiteForgeChromeButtonStyle(palette: palette))
             .disabled(state.websiteSettingsIdentity == nil)
             .help("Edit website defaults and page metadata")
             .accessibilityIdentifier("navigator.pages.siteSettings")
+        }
+    }
 
+    @ToolbarContentBuilder private var previewItem: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
             Button {
                 state.openBrowserPreview()
             } label: {
                 Label("Preview", systemImage: "play.fill").labelStyle(.titleAndIcon).fixedSize()
             }
-            .buttonStyle(SiteForgeChromeButtonStyle(palette: palette, primary: true))
+            // Native prominent toolbar action: the system accent (owner
+            // decision 2026-12-01), native height, corner and pressed/disabled
+            // states, matching Undo/Redo and the other toolbar items.
+            .buttonStyle(.borderedProminent)
             .help("Build the website and open it locally in Safari")
             .accessibilityIdentifier("toolbar.preview")
         }
@@ -3016,6 +3662,7 @@ private struct WorkspaceToolRail: View {
 
     var body: some View {
         let palette = SiteForgeChromePalette(scheme: scheme, contrast: contrast)
+        let additionalToolSelected = CanvasTool.additionalToolbarTools.contains(state.selectedTool)
         VStack(spacing: 6) {
             ForEach(CanvasTool.primaryToolbarTools) { tool in
                 Button {
@@ -3048,11 +3695,19 @@ private struct WorkspaceToolRail: View {
                     .accessibilityValue(state.selectedTool == tool ? "Selected" : "Not selected")
                 }
             } label: {
-                Image(systemName: "plus").frame(width: 34, height: 34)
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
             .menuIndicator(.hidden)
             .menuStyle(.borderlessButton)
             .fixedSize()
+            // U1b: same glyph size, color, selected surface and focus rule as the
+            // primary rail tools, so the menu visibly reports the selected tool.
+            .focusEffectDisabled(!keyboardFocusVisible)
+            .foregroundStyle(additionalToolSelected ? palette.accent : palette.quiet)
+            .background(additionalToolSelected ? palette.selected : .clear, in: RoundedRectangle(cornerRadius: 7))
             .help("More authoring tools")
             .accessibilityLabel("More authoring tools")
             .accessibilityValue(CanvasTool.additionalToolbarTools.contains(state.selectedTool)
@@ -3365,7 +4020,9 @@ private struct NavigatorView: View {
                                 Button("Show Selected Page") { state.clearPageSearch() }
                                     .accessibilityIdentifier("navigator.pages.search.showSelected")
                             }
-                            ForEach(state.filteredPages) { page in
+                            // Lane C2 (S1 D1=a, D2=b): Website section, grouped pages with route
+                            // folders, the active page's inline outline; flat while searching.
+                            NavigatorPagesSourceList(state: state, store: state.navigatorOutline) { page in
                                 NavigatorPageRow(
                                     page: page,
                                     isSelected: state.effectiveSelectedPageID == page.id,
@@ -3416,43 +4073,13 @@ private struct NavigatorView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityIdentifier("navigator.empty")
                     } else {
-                        ScrollView {
-                            LazyVStack(spacing: SiteForgeVisualSystem.microSpacing) {
-                                if state.filteredLayerTargets.isEmpty {
-                                    ContentUnavailableView.search(text: state.layerSearchText)
-                                        .accessibilityIdentifier("navigator.layers.search.empty")
-                                }
-                                if let selectedID = state.selectionState.primaryID,
-                                   state.layerTargets.contains(where: { $0.id == selectedID }),
-                                   !state.filteredLayerTargets.contains(where: { $0.id == selectedID }) {
-                                    Button("Show Selected Layer") { state.clearLayerFilters() }
-                                        .accessibilityIdentifier("navigator.layers.search.showSelected")
-                                }
-                                ForEach(state.filteredLayerTargets, id: \.id) { target in
-                                    NavigatorLayerRow(target: target, state: state, focus: focus)
-                                }
-                                if let instance = state.selectedComponent {
-                                    ForEach(state.componentVisibilityProperties) { property in
-                                        let authored = CanonicalComponentVisibility.overrides(on: instance)[property.id]
-                                        HStack {
-                                            Image(systemName: (authored ?? property.defaultValue) ? "eye" : "eye.slash")
-                                            Text(property.label).lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            Text((authored ?? property.defaultValue) ? "Visible" : "Hidden in instance")
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                        .padding(.horizontal, SiteForgeVisualSystem.controlInset).padding(.vertical, 5)
-                                        .accessibilityElement(children: .combine)
-                                        .accessibilityLabel("Component child \(property.label)")
-                                        .accessibilityValue("\((authored ?? property.defaultValue) ? "Visible" : "Hidden"); \(authored == nil ? "definition default" : "instance override")")
-                                        .accessibilityHint("Select the instance and use Content to show, hide, or reset this child.")
-                                        .accessibilityIdentifier("navigator.componentVisibility.\(property.id)")
-                                    }
-                                }
-                            }
+                        // Lane C2 (S1 steps 4-7): one tree (bands, kind icons, badges, disclosure,
+                        // component child rows under their instance, reveal + scroll to the
+                        // selection); flat with parent paths while searching or filtering.
+                        // Ids, labels and row order are unchanged (NavigatorOutlineTests).
+                        NavigatorLayersOutlineList(state: state, store: state.navigatorOutline) { context in
+                            NavigatorLayerRow(target: context.row.target, state: state, focus: focus, outline: context)
                         }
-                        .accessibilityLabel("Layers navigator")
-                        .accessibilityIdentifier("navigator.layers.list")
                     }
                 } else if state.navigatorTab == .elements {
                     ElementsCatalogView(state: state)
@@ -3490,6 +4117,11 @@ private struct QuickOpenSheet: View {
         )
     }
 
+    /// ADR-0166: every registry command marked for Quick Open (Actions scope).
+    private var commands: [WorkspaceCommandDescriptor] {
+        scope.includesActions ? WorkspaceCommandRegistry.quickOpenCommands(query) : []
+    }
+
     private func queueNewPageEditor() {
         guard state.queueQuickOpenNewPage() else { return }
         dismiss()
@@ -3516,6 +4148,9 @@ private struct QuickOpenSheet: View {
         else if let component = results.components.first {
             guard state.revealComponentDefinition(component.id) else { return }
         }
+        else if let command = commands.first(where: { WorkspaceCommandRegistry.availability($0.id, in: state).isEnabled }) {
+            guard state.queueQuickOpenCommand(command.id) else { return }
+        }
         else { return }
         dismiss()
     }
@@ -3534,7 +4169,7 @@ private struct QuickOpenSheet: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("quickOpen.scope")
-            Text("\(results.pages.count) pages · \(results.layers.count) layers · \(results.assets.count) assets · \(results.components.count) components · \(results.actions.count + results.insertions.count + results.pageActions.count) actions")
+            Text("\(results.pages.count) pages · \(results.layers.count) layers · \(results.assets.count) assets · \(results.components.count) components · \(results.actions.count + results.insertions.count + results.pageActions.count + commands.count) actions")
                 .font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("quickOpen.status")
             ScrollView {
@@ -3574,7 +4209,7 @@ private struct QuickOpenSheet: View {
                             .accessibilityIdentifier("quickOpen.recentLayer.\(layer.id.description)")
                         }
                     }
-                    if results.pages.isEmpty && results.layers.isEmpty && results.actions.isEmpty && results.insertions.isEmpty && results.pageActions.isEmpty && results.assets.isEmpty && results.components.isEmpty {
+                    if results.pages.isEmpty && results.layers.isEmpty && results.actions.isEmpty && results.insertions.isEmpty && results.pageActions.isEmpty && results.assets.isEmpty && results.components.isEmpty && commands.isEmpty {
                         ContentUnavailableView.search(text: query)
                             .accessibilityIdentifier("quickOpen.empty")
                     }
@@ -3709,6 +4344,7 @@ private struct QuickOpenSheet: View {
                             .accessibilityHint("Uses the active page and current insertion destination")
                         }
                     }
+                    QuickOpenRegistryCommandRows(state: state, commands: commands, onChoose: { dismiss() })
                 }
             }
             HStack {
@@ -3795,8 +4431,10 @@ private struct PageStructureInspectorView: View {
         })
     }
     private var paddingProvenance: String {
-        if DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding != nil {
-            return "Uses inner spacing from Design. Edit that value in Design; this Layout value is retained as its fallback."
+        // OD-167 (lane E2U): one Inner spacing value; a content box (the
+        // former Design padding) keeps it the same at every screen size.
+        if CanonicalInnerSpacing.isContentBox(node) {
+            return "\(state.viewportPreset.title) · " + CanonicalInnerSpacing.oneValueNote
         }
         let preset = state.viewportPreset
         let resolved = ResponsiveContainerLayoutResolver.value(for: .padding, node: node,
@@ -3855,7 +4493,6 @@ private struct PageStructureInspectorView: View {
                     TextField(AuthoringLanguage.innerSpacing, text: paddingBinding)
                         .onSubmit { commitPadding(displayedScope: paddingScope) }
                         .focusedValue(\.siteforgeNativeTextEditor, true)
-                        .disabled(DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding != nil)
                         .accessibilityIdentifier("inspector.flow.padding")
                     }
                     Text(paddingProvenance).font(.caption)
@@ -3866,7 +4503,6 @@ private struct PageStructureInspectorView: View {
                         Button("Cancel", action: resetDrafts).accessibilityIdentifier("inspector.flow.cancel")
                     }
                     Button("Apply Inner Spacing") { commitPadding(displayedScope: paddingScope) }
-                        .disabled(DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding != nil)
                         .accessibilityIdentifier("inspector.flow.padding.apply")
                     if role == .body {
                         HStack {
@@ -3927,7 +4563,7 @@ private struct PageStructureInspectorView: View {
                     }
                     Text("Background and border use the shared Design Inspector; accessibility remains in Accessibility.").font(.caption)
                 }
-                if let validation = paddingValidation ?? validation { Text(validation).font(.caption).foregroundStyle(.red)
+                if let validation = paddingValidation ?? validation { Text(validation).font(.caption).foregroundStyle(SiteForgeVisualSystem.danger)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("inspector.flow.validation") }
                 ComponentFeedbackText(announcement: state.componentAnnouncement).font(.caption).accessibilityValue(state.componentAnnouncement)
                     .accessibilityIdentifier("inspector.flow.status")
@@ -4023,7 +4659,7 @@ private struct PageChromeContentsControls: View {
     @State private var navigationGapValidation: String?
     @State private var layoutValidation: String?
     @State private var customizationExpanded = false
-    private var page: DocumentPage? { state.pages.first { $0.id == state.effectiveSelectedPageID } }
+    private var page: DocumentPage? { state.activeAuthoringPage }
     private func referenced(_ key: String) -> DocumentNode? {
         guard let id = CanonicalPageChrome.reference(key, on: owner) else { return nil }
         return page?.nodes.first { $0.id == id }
@@ -4117,7 +4753,7 @@ private struct PageChromeContentsControls: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("inspector.navigation.linkGap.provenance")
                     if fluidBase {
-                        Text("Smooth scaling is managed in Layout. Screen-size overrides are retained.")
+                        Text("Smooth scaling is managed in Properties › Responsive. Screen-size overrides are retained.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Text("Inline links share this gap, bounded to the available width. The native mobile menu keeps its standard spacing.")
@@ -4185,7 +4821,7 @@ private struct PageChromeContentsControls: View {
                         .accessibilityIdentifier("inspector.navigation.content.provenance")
                 }.disclosureGroupStyle(SiteForgeInspectorDisclosureStyle(identifier: "inspector.navigation.customize"))
                 if let layoutValidation = navigationGapValidation ?? layoutValidation {
-                    Text(layoutValidation).font(.caption).foregroundStyle(.red)
+                    Text(layoutValidation).font(.caption).foregroundStyle(SiteForgeVisualSystem.danger)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("inspector.navigation.content.validation")
                 }
@@ -4194,7 +4830,7 @@ private struct PageChromeContentsControls: View {
                     Button("Include All Pages") { commit(.includeAllPages(owner.id)) }
                         .help("Includes normal pages in this Header or Footer only. Existing labels and order are preserved. Undo reverses the whole change.")
                         .accessibilityIdentifier("inspector.navigation.includeAll")
-                    ForEach(state.pages.filter { $0.role != .notFound && $0.role != .componentDefinition }) { destination in
+                    ForEach(state.pages.filter { $0.role != .notFound && $0.role.isWebsiteRoute }) { destination in
                         Toggle(destination.name, isOn: Binding(get: {
                             CanonicalPageChrome.links(owner: owner, page: page).contains {
                                 $0.insertionStringProperty(CanonicalLinkTarget.namespace + "pageID") == destination.id.description && !$0.selectionBooleanProperty("hidden")
@@ -4373,6 +5009,253 @@ private struct ComponentOrganizationFields: View {
     }
 }
 
+/// OD-141 (lane E2U, ADR-0168; Inspector breadcrumb, D-141-4 A): values for
+/// the components nested inside the selected copy. The breadcrumb (this copy ›
+/// inner › …) chooses the inner copy whose text and visibility values are
+/// edited; they are stored on THIS copy as override paths, so only this copy
+/// changes. Selection never changes (inner copies are virtual, ADR-0018);
+/// Escape or the first breadcrumb item returns to the copy itself.
+private struct ComponentInnerInstancesSection: View {
+    @ObservedObject var state: WorkspaceShellState
+    let instance: DocumentNode
+    @State private var drafts: [String: String] = [:]
+    @FocusState private var focusedTyped: String?
+
+    /// Shared with Layers' inner component rows (WSM view state).
+    private var scope: [NodeID] { state.componentOverrideSteps(for: instance.id) }
+
+    private var definitions: [PageID: DocumentPage] {
+        Dictionary(state.componentDefinitions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The copy `steps` names, with the values expansion gives it.
+    private func copy(at steps: [NodeID], in defs: [PageID: DocumentPage]) -> DocumentNode? {
+        steps.isEmpty ? instance : CanonicalComponentPaths.innerInstance(at: steps, from: instance, definitions: defs)
+    }
+
+    private func definition(of copy: DocumentNode, in defs: [PageID: DocumentPage]) -> DocumentPage? {
+        CanonicalComponentReference.definitionID(for: copy).flatMap { defs[$0] }
+    }
+
+    private func innerCopies(of copy: DocumentNode, in defs: [PageID: DocumentPage]) -> [DocumentNode] {
+        definition(of: copy, in: defs)?.nodes.filter { $0.kind == .component } ?? []
+    }
+
+    private func valuesSet(at steps: [NodeID]) -> Int {
+        CanonicalComponentPaths.entries(on: instance).filter { $0.key.steps == steps }.count
+    }
+
+    private static func pathText(_ steps: [NodeID]) -> String { steps.map(\.description).joined(separator: "/") }
+
+    var body: some View {
+        let defs = definitions
+        if !innerCopies(of: instance, in: defs).isEmpty || !CanonicalComponentPaths.entries(on: instance).isEmpty {
+            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
+                Text("Inner Components").font(.headline)
+                breadcrumb(defs)
+                if let current = copy(at: scope, in: defs) {
+                    if !scope.isEmpty { valueRows(current, defs: defs) }
+                    let inner = innerCopies(of: current, in: defs)
+                    if !inner.isEmpty, scope.count < CanonicalComponentPaths.maximumSteps {
+                        innerList(inner, of: current)
+                    }
+                } else {
+                    Text("This inner component is no longer available. Values set on it are kept until you reset them.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Button("Back to This Copy") { choose([], defs: defs) }
+                        .accessibilityIdentifier("inspector.component.scope.back")
+                }
+                conflictRows(defs)
+            }
+            .modifier(SiteForgeInspectorSectionSurface())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Inner components")
+            .accessibilityIdentifier("inspector.component.inner")
+            .onExitCommand { if !scope.isEmpty { choose([], defs: defs) } }
+            .onChange(of: focusedTyped) { old, _ in if let old, drafts[old] != nil { commitText(typed: old) } }
+            .onChange(of: state.componentOverrideScope) { _, _ in drafts.removeAll() }
+        }
+    }
+
+    private func breadcrumb(_ defs: [PageID: DocumentPage]) -> some View {
+        HStack(spacing: SiteForgeVisualSystem.microSpacing) {
+            Button(instance.name) { choose([], defs: defs) }
+                .buttonStyle(.link)
+                .accessibilityLabel("This copy, \(instance.name)")
+            ForEach(Array(scope.enumerated()), id: \.offset) { index, _ in
+                let steps = Array(scope.prefix(index + 1))
+                Text("\u{203A}").foregroundStyle(.secondary).accessibilityHidden(true)
+                Button(copy(at: steps, in: defs)?.name ?? "Unavailable") { choose(steps, defs: defs) }
+                    .buttonStyle(.link)
+            }
+        }
+        .font(.caption)
+        .lineLimit(1)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Editing scope")
+        .accessibilityIdentifier("inspector.component.scope.breadcrumb")
+    }
+
+    private func innerList(_ inner: [DocumentNode], of current: DocumentNode) -> some View {
+        let defs = definitions
+        return VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+            Text(scope.isEmpty ? "Components inside this copy (\(inner.count))" : "Components inside \(current.name) (\(inner.count))")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(inner, id: \.id) { node in
+                let steps = scope + [node.id]
+                let count = valuesSet(at: steps)
+                let definitionName = definition(of: node, in: defs)?.name ?? "Missing component"
+                Button { choose(steps, defs: defs) } label: {
+                    HStack(spacing: SiteForgeVisualSystem.microSpacing) {
+                        Image(systemName: "square.on.square").accessibilityHidden(true)
+                        Text(node.name).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(count == 0 ? definitionName : "\(definitionName) · \(count) set here")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .accessibilityLabel("\(node.name), \(definitionName)")
+                .accessibilityValue(count == 0 ? "No values set on this copy" : "\(count) value\(count == 1 ? "" : "s") set on this copy")
+                .accessibilityHint("Edits this inner component's values for this copy only.")
+                .accessibilityIdentifier("inspector.component.inner.\(Self.pathText(steps))")
+            }
+        }
+    }
+
+    @ViewBuilder private func valueRows(_ current: DocumentNode, defs: [PageID: DocumentPage]) -> some View {
+        if let innerDefinition = definition(of: current, in: defs) {
+            let texts = CanonicalComponentText.properties(in: innerDefinition)
+            let visibilities = CanonicalComponentVisibility.properties(in: innerDefinition)
+            let outerName = copy(at: Array(scope.dropLast()), in: defs).flatMap { definition(of: $0, in: defs)?.name } ?? "the component"
+            if texts.isEmpty && visibilities.isEmpty {
+                Text("\(current.name) has no text or visibility values to change here. Edit its original for other values.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(texts) { property in textRow(property, current: current, outerName: outerName) }
+            ForEach(visibilities) { property in visibilityRow(property, current: current, outerName: outerName) }
+            Button("Reset All on \(current.name)") {
+                commit(.resetAllPathOverrides(instanceID: instance.id, steps: scope))
+                drafts.removeAll()
+            }
+            .controlSize(.small)
+            .disabled(valuesSet(at: scope) == 0 || !state.componentTextEditingAvailable)
+            .help("Removes the values this copy sets on \(current.name). Other copies are unchanged; Undo restores them.")
+            .accessibilityIdentifier("inspector.component.inner.resetAll")
+        }
+    }
+
+    /// "Set on this copy", "From <outer component>" or "Default".
+    private func source(setHere: Bool, authoredInOuter: Bool, outerName: String) -> String {
+        setHere ? "Set on this copy" : authoredInOuter ? "From \(outerName)" : "Default"
+    }
+
+    private func textRow(_ property: ExposedComponentTextProperty, current: DocumentNode, outerName: String) -> some View {
+        let typed = "text." + property.id.description
+        let setHere = instance.properties.contains { $0.key.rawValue == CanonicalComponentPaths.key(steps: scope, typed: typed) }
+        let shown = CanonicalComponentText.overrides(on: current)[property.id]
+        let identifier = "inspector.component.inner.text.\(property.id.description)"
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(property.label).font(.caption)
+                Spacer()
+                Text(source(setHere: setHere, authoredInOuter: shown != nil, outerName: outerName))
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .accessibilityIdentifier(identifier + ".source")
+            }
+            HStack(spacing: SiteForgeVisualSystem.microSpacing) {
+                TextField(property.label, text: Binding(get: { drafts[typed] ?? shown ?? property.defaultValue },
+                                                        set: { drafts[typed] = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedTyped, equals: typed)
+                    .focusedValue(\.siteforgeNativeTextEditor, true)
+                    .disabled(!state.componentTextEditingAvailable)
+                    .onSubmit { commitText(typed: typed) }
+                    .accessibilityLabel("\(property.label) in \(current.name)")
+                    .accessibilityIdentifier(identifier)
+                Button("Reset") {
+                    drafts[typed] = nil
+                    commit(.resetPathOverride(instanceID: instance.id, steps: scope, typed: typed))
+                }
+                .buttonStyle(.borderless).fixedSize()
+                .disabled(!setHere || !state.componentTextEditingAvailable)
+                .accessibilityLabel("Reset \(property.label) in \(current.name)")
+                .accessibilityIdentifier(identifier + ".reset")
+            }
+        }
+    }
+
+    private func visibilityRow(_ property: ExposedComponentVisibilityProperty, current: DocumentNode, outerName: String) -> some View {
+        let typed = "visibility." + property.id.description
+        let setHere = instance.properties.contains { $0.key.rawValue == CanonicalComponentPaths.key(steps: scope, typed: typed) }
+        let authored: Bool? = current.properties.first { $0.key.rawValue == CanonicalComponentVisibility.overrideKey(property.id) }
+            .flatMap { if case .boolean(let value) = $0.value { value } else { nil } }
+        let identifier = "inspector.component.inner.visibility.\(property.id.description)"
+        return HStack {
+            Toggle(property.label, isOn: Binding(get: { authored ?? property.defaultValue }, set: { value in
+                commit(.setPathOverride(instanceID: instance.id, steps: scope, typed: typed, value: .boolean(value)))
+            }))
+            .toggleStyle(.checkbox)
+            .disabled(!state.componentVisibilityEditingAvailable)
+            .accessibilityIdentifier(identifier)
+            Spacer()
+            Text(source(setHere: setHere, authoredInOuter: authored != nil, outerName: outerName))
+                .font(.caption2).foregroundStyle(.secondary)
+            Button("Reset") { commit(.resetPathOverride(instanceID: instance.id, steps: scope, typed: typed)) }
+                .buttonStyle(.borderless).fixedSize()
+                .disabled(!setHere || !state.componentVisibilityEditingAvailable)
+                .accessibilityIdentifier(identifier + ".reset")
+        }
+        .font(.caption)
+    }
+
+    @ViewBuilder private func conflictRows(_ defs: [PageID: DocumentPage]) -> some View {
+        let conflicts = CanonicalComponentPaths.conflicts(on: instance, definitions: defs)
+        if !conflicts.isEmpty {
+            Text(CanonicalComponentPaths.Conflict.explanation)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("inspector.component.inner.conflicts")
+            ForEach(Array(conflicts.enumerated()), id: \.offset) { index, conflict in
+                HStack {
+                    Text("Unavailable inner value (\(conflict.key.typed.split(separator: ".").first.map(String.init) ?? "value"))")
+                        .font(.caption)
+                    Spacer()
+                    Button("Reset") {
+                        commit(.resetPathOverride(instanceID: instance.id, steps: conflict.key.steps, typed: conflict.key.typed))
+                    }
+                    .buttonStyle(.borderless).fixedSize()
+                    .disabled(!state.componentTextEditingAvailable)
+                    .accessibilityIdentifier("inspector.component.inner.conflict.\(index).reset")
+                }
+            }
+        }
+    }
+
+    private func choose(_ steps: [NodeID], defs: [PageID: DocumentPage]) {
+        drafts.removeAll()
+        state.componentOverrideScope = .init(instanceID: instance.id, steps: steps)
+        let text = steps.isEmpty ? "Editing \(instance.name)"
+            : "Editing \(copy(at: steps, in: defs)?.name ?? "an inner component") inside \(instance.name)"
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    private func commitText(typed: String) {
+        guard let draft = drafts[typed] else { return }
+        if commit(.setPathOverride(instanceID: instance.id, steps: scope, typed: typed, value: .string(draft))) {
+            drafts[typed] = nil
+        }
+    }
+
+    @discardableResult
+    private func commit(_ edit: ComponentEdit) -> Bool {
+        guard let identity = state.componentTextDraftIdentity else { return false }
+        return state.commitComponentText(edit, identity: identity)
+    }
+}
+
 private struct OrganizedComponentInstanceInspectorView: View {
     @ObservedObject var state: WorkspaceShellState
     let instance: DocumentNode
@@ -4421,6 +5304,8 @@ private struct OrganizedComponentInstanceInspectorView: View {
             }
             }.modifier(SiteForgeInspectorSectionSurface())
             ComponentVariantChoiceFields(state: state, instance: instance)
+            // OD-141 (lane E2U): values for components nested in this copy.
+            ComponentInnerInstancesSection(state: state, instance: instance)
             if !state.componentOrganizationEntries.isEmpty {
             // Native text-field bezels extend beyond their layout rect. Keep
             // discovery controls in the same inset section as other Inspector
@@ -4504,6 +5389,8 @@ private struct OrganizedComponentInstanceInspectorView: View {
                     && CanonicalComponentSlot.overrideID($0.key.rawValue) == nil
                     // Variant choices have their own Use Default Variant (OD-033).
                     && !CanonicalComponentVariants.isChoiceKey($0.key.rawValue)
+                    // R11-F2: inner-copy path values are reset by Reset All too (OD-141).
+                    || ComponentCommandRegistry.isEditablePathKey($0.key.rawValue)
             })
                 .accessibilityIdentifier("component.text.resetAll").help("Removes this copy’s custom values in the named scope, including values outside search results. Missing originals stay missing. Undo restores exact values.")
             Button {
@@ -4701,7 +5588,7 @@ private struct ComponentOverrideRecoveryView: View {
                             state.revealComponentRecoverySource(instanceID: instance.id, property: nil, identity: identity)
                         }
                     }.disabled(!definitionAvailable).accessibilityIdentifier("component.recovery.definition.reveal")
-                        .help("Open the original's Content Inspector to inspect available properties. This does not restore missing data or choose replacements.")
+                        .help("Open the original's Properties to inspect available properties. This does not restore missing data or choose replacements.")
                     ForEach(conflicts) { conflict in
                         VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
                             Text(conflict.label ?? AuthoringLanguage.componentValueName(kind: conflict.property.organizationKind))
@@ -6045,6 +6932,32 @@ private struct ComponentTextInstanceFields: View {
     }
 }
 
+/// SF-0906-004/005 (LANE-Q04 follow-up): retained component library damage,
+/// shown in the Components area with its explicit recovery action. The
+/// announcement is posted by `WorkspaceShellState` when the project opens.
+private struct ComponentLibraryDamageNotice: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    var body: some View {
+        if let message = state.componentLibraryDamageMessage {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("components.libraryDamage.message")
+                if FeatureFlagStore.shared.isEnabled(.componentLibraries) {
+                    Button("Component Libraries\u{2026}") { state.presentComponentLibraries() }
+                        .help("Open Component Libraries, then choose Remove All Library Records to edit components and color tokens again.")
+                        .accessibilityIdentifier("components.libraryDamage.open")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Component library records need repair")
+            .accessibilityIdentifier("components.libraryDamage")
+        }
+    }
+}
+
 private struct ComponentsNavigatorView: View {
     @ObservedObject var state: WorkspaceShellState
     @State private var deleting: PageID?
@@ -6061,6 +6974,7 @@ private struct ComponentsNavigatorView: View {
                 .disabled(!state.canCreateComponent)
                 .help(state.componentCreationUnavailableReason ?? "Name this reusable component. Creation preserves the selected object's identity and is one undoable change.")
                 .accessibilityIdentifier("components.create")
+            ComponentLibraryDamageNotice(state: state)
             HStack {
                 TextField("Search Components", text: $state.componentSearchText)
                     .textFieldStyle(.roundedBorder).focusedValue(\.siteforgeNativeTextEditor, true)
@@ -6799,7 +7713,7 @@ private struct AssetRow: View {
             if !references.isEmpty {
                 Menu("Uses (\(references.count))") {
                     ForEach(Array(references.enumerated()), id: \.offset) { index, reference in
-                        Button("\(index + 1). \(reference.kind.rawValue)") { state.revealImageAssetReference(reference) }
+                        Button("\(index + 1). \(state.imageAssetReferenceTitle(reference))") { state.revealImageAssetReference(reference) }
                     }
                 }
                 Menu("Use Another Asset Instead") {
@@ -7467,8 +8381,8 @@ private struct ElementsCatalogView: View {
                     }
                     ForEach(["Layout", "Basic", "Site", "Forms"], id: \.self) { category in
                         if results.contains(where: { $0.category == category }) {
-                            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
-                                Text(category).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            // Lane C2 (S1 step 13): collapsible, remembered, open while searching.
+                            NavigatorCollapsibleCategory(title: category, state: state, forceExpanded: !searchText.isEmpty) {
                                 ForEach(results.filter { $0.category == category }) { item in
                                     ElementCatalogRow(item: item, state: state)
                                 }
@@ -7567,9 +8481,22 @@ private struct NavigatorLayerRow: View {
     let target: SelectionTargetSnapshot
     @ObservedObject var state: WorkspaceShellState
     let focus: FocusState<ShellFocus?>.Binding
+    /// Lane C2: outline position, disclosure and drag markers from
+    /// NavigatorLayersOutlineList; nil draws the legacy flat row.
+    var outline: NavigatorOutlineRowContext? = nil
+    @State private var dropRowHeight: CGFloat = 0
+    /// R6-F2: the destination this row last asked the registry about during a hover.
+    @State private var lastDropAttempt: DragDestination? = nil
 
     private var isSelected: Bool { state.selectionState.orderedIDs.contains(target.id) }
     private var isPrimary: Bool { state.selectionState.primaryID == target.id }
+    /// Level, expanded state and ownership badges, spoken before "; Parent: …".
+    private var outlineValueSegment: String { outline.map { "; " + $0.accessibilityOutlineValue } ?? "" }
+    /// R15-F2: the row's VoiceOver value as one typed String (same text), so the
+    /// long modifier chain in `body` type-checks a plain String argument.
+    private var layerAccessibilityValue: String {
+        "\(target.isLocked ? "Locked; " : "")\(target.layerVisibilityDescription.map { $0 + "; " } ?? "")\(isPrimary ? "Primary selection" : isSelected ? "Selected" : "Not selected")\(outlineValueSegment); Parent: \(target.parentName ?? "Page")\(state.slotContentLabel(target.id).map { "; Custom contents: " + $0 } ?? "")"
+    }
     private var moveBeforeAvailability: DragDropAvailability? {
         guard let source = state.selectionState.primaryID,
               let destination = state.dragDestination(before: target.id) else { return nil }
@@ -7628,7 +8555,7 @@ private struct NavigatorLayerRow: View {
 
     var body: some View {
         VStack(spacing: SiteForgeVisualSystem.hairlineSpacing) {
-            if state.isDragInsertionPreview(before: target.id) {
+            if outline?.showsInsertionMarker ?? state.isDragInsertionPreview(before: target.id) {
                 Capsule()
                     .fill(Color.accentColor)
                     .frame(height: 3)
@@ -7636,6 +8563,8 @@ private struct NavigatorLayerRow: View {
                     .accessibilityLabel("Valid insertion position before \(target.name)")
                     .accessibilityIdentifier("drag.insertion.indicator.\(target.id.description)")
             }
+            HStack(spacing: 0) {
+            NavigatorOutlineLeadingControls(context: outline)
             Button {
                 // A Layers selection is a real pointer event. Prefer the
                 // event being delivered to this control over the process-wide
@@ -7647,11 +8576,13 @@ private struct NavigatorLayerRow: View {
                 state.selectLayer(target.id, modifier: modifier)
             } label: {
                 HStack(spacing: SiteForgeVisualSystem.controlInset) {
-                    Image(systemName: target.isLocked ? "lock.fill" : !target.isVisible ? "eye.slash.fill" : target.isStructuralRoot ? "rectangle.stack" : "square.dashed")
+                    Image(systemName: outline?.row.symbol ?? (target.isLocked ? "lock.fill" : !target.isVisible ? "eye.slash.fill" : target.isStructuralRoot ? "rectangle.stack" : "square.dashed"))
                         .frame(width: 16)
                     Text(target.name).lineLimit(1)
                     Spacer(minLength: 4)
-                    if let description = target.layerVisibilityDescription {
+                    if let outline {
+                        NavigatorOutlineBadges(badges: outline.row.badges, parentPath: outline.parentPath)
+                    } else if let description = target.layerVisibilityDescription {
                         Text(description).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if let slot = state.slotContentLabel(target.id) {
@@ -7670,10 +8601,18 @@ private struct NavigatorLayerRow: View {
             .onMoveCommand { direction in
                 if direction == .down { state.performSelectionCommand(.next, provenance: .keyboard) }
                 if direction == .up { state.performSelectionCommand(.previous, provenance: .keyboard) }
+                if direction == .right { outline?.moveRight() }
+                if direction == .left { outline?.moveLeft() }
+                // R6-F5: keyboard focus follows a Left/Right selection change, so the next
+                // arrow acts on the newly selected row (Left climbs more than one level).
+                if direction == .left || direction == .right,
+                   let id = state.selectionState.primaryID, id != target.id {
+                    focus.wrappedValue = .navigatorLayer(id)
+                }
             }
             .accessibilityLabel(target.name)
-            .accessibilityValue("\(target.isLocked ? "Locked; " : "")\(target.layerVisibilityDescription.map { $0 + "; " } ?? "")\(isPrimary ? "Primary selection" : isSelected ? "Selected" : "Not selected"); Parent: \(target.parentName ?? "Page")\(state.slotContentLabel(target.id).map { "; Custom contents: " + $0 } ?? "")")
-            .accessibilityHint(dragAccessibilityHint)
+            .accessibilityValue(layerAccessibilityValue)
+            .accessibilityHint(outline == nil || isPrimary ? dragAccessibilityHint : NavigatorOutlineRowContext.staticLayerHint)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityIdentifier("navigator.layer.\(target.id.description)")
             .accessibilityAction(named: "Move selected layer before \(target.name)") {
@@ -7682,8 +8621,14 @@ private struct NavigatorLayerRow: View {
             .accessibilityAction(named: "Nest selected layer in \(target.name)") {
                 performAccessibilityNest()
             }
+            .accessibilityActions {
+                if let outline, outline.showsDisclosure {
+                    Button(outline.isExpanded ? "Collapse" : "Expand") { outline.toggle(false) }
+                }
+            }
             .contextMenu {
                 NavigatorLayerContextMenu(target: target, state: state)
+            }
             }
             if state.isDragNestingPreview(in: target.id) {
                 Text("Drop to nest in \(target.name)")
@@ -7701,7 +8646,26 @@ private struct NavigatorLayerRow: View {
             }
             return LayerDragPayload.provider(for: transfer)
         }
-        .onDrop(of: [LayerDragPayload.contentType], delegate: LayerDropDelegate(targetID: target.id, state: state))
+        .background {
+            // Lane C2 (S1 step 10): the drop zone (before / into / after) needs the
+            // row height; the outline shows which parent a drop lands in.
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { dropRowHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, height in dropRowHeight = height }
+            }
+        }
+        .overlay {
+            if outline?.isDropParent == true {
+                RoundedRectangle(cornerRadius: SiteForgeVisualSystem.rowCornerRadius)
+                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onDrop(of: [LayerDragPayload.contentType], delegate: LayerDropDelegate(
+            targetID: target.id, state: state, rowHeight: dropRowHeight,
+            acceptsChildren: outline?.row.acceptsChildren ?? false, lastAttempt: $lastDropAttempt))
     }
 }
 
@@ -7750,40 +8714,77 @@ private struct NavigatorLayerContextMenu: View {
         .accessibilityHint(availability(nesting: true)?.disabledReason ?? "Select an available layer to nest.")
         Button("Edit Text") { state.beginTextEditing(nodeID: target.id, provenance: .contextualMenu) }
             .disabled(!state.textEditingAvailability(nodeID: target.id).isEnabled)
+        // Lane C2 (S1 step 11): Select Parent, Expand/Collapse, Show/Hide at the
+        // current breakpoint; C4/E1U: Rename… and Lock/Unlock (typed layer commands).
+        Divider()
+        NavigatorOutlineMenuItems(target: target, state: state)
     }
 }
 
 private struct LayerDropDelegate: DropDelegate {
     let targetID: NodeID
     @ObservedObject var state: WorkspaceShellState
+    /// Lane C2 (S1 step 10): 0 (unmeasured) keeps the historical "before this row" drop.
+    var rowHeight: CGFloat = 0
+    var acceptsChildren = false
+    /// R6-F2: one registry preview per zone change, also when that preview is refused.
+    var lastAttempt: Binding<DragDestination?> = .constant(nil)
+
+    /// Before / into / after from the pointer position (LayerDropZone). The canonical
+    /// drag registry still decides whether the destination is allowed.
+    private func destination(for info: DropInfo) -> DragDestination? {
+        switch LayerDropZone.resolve(locationY: Double(info.location.y), rowHeight: Double(rowHeight),
+                                     acceptsChildren: acceptsChildren) {
+        case .before: state.dragDestination(before: targetID)
+        case .into: state.dragDestination(nestingIn: targetID)
+        case .after: state.dragDestination(before: targetID)?.following
+        }
+    }
+
+    private func load(_ info: DropInfo, commit: Bool) -> Bool {
+        guard let item = info.itemProviders(for: [LayerDragPayload.contentType]).first,
+              let destination = destination(for: info),
+              let callback = state.beginPointerDropCallback() else { return false }
+        let shell = state
+        item.loadDataRepresentation(forTypeIdentifier: LayerDragPayload.contentType.identifier) { data, _ in
+            guard let transfer = LayerDragPayload.transfer(from: data) else { return }
+            Task { @MainActor in
+                if commit {
+                    // R6-F4: a release right after a zone change can arrive before that
+                    // zone's preview; preview this destination with the same token first.
+                    if shell.activeDragDropPreview?.destination != destination {
+                        _ = shell.previewPointerDrag(transfer, destination: destination, callback: callback)
+                    }
+                    _ = shell.commitPointerDrag(transfer, destination: destination, callback: callback)
+                } else {
+                    _ = shell.previewPointerDrag(transfer, destination: destination, callback: callback)
+                }
+            }
+        }
+        return true
+    }
 
     func validateDrop(info: DropInfo) -> Bool {
-        guard let item = info.itemProviders(for: [LayerDragPayload.contentType]).first,
-              let callback = state.beginPointerDropCallback() else { return false }
-        item.loadDataRepresentation(forTypeIdentifier: LayerDragPayload.contentType.identifier) { data, _ in
-            guard let transfer = LayerDragPayload.transfer(from: data) else { return }
-            Task { @MainActor in
-                guard let destination = state.dragDestination(before: targetID) else { return }
-                _ = state.previewPointerDrag(transfer, destination: destination, callback: callback)
-            }
-        }
-        return true
+        lastAttempt.wrappedValue = destination(for: info)
+        return load(info, commit: false)
     }
 
-    func performDrop(info: DropInfo) -> Bool {
-        guard let item = info.itemProviders(for: [LayerDragPayload.contentType]).first,
-              let callback = state.beginPointerDropCallback() else { return false }
-        item.loadDataRepresentation(forTypeIdentifier: LayerDragPayload.contentType.identifier) { data, _ in
-            guard let transfer = LayerDragPayload.transfer(from: data) else { return }
-            Task { @MainActor in
-                guard let destination = state.dragDestination(before: targetID) else { return }
-                _ = state.commitPointerDrag(transfer, destination: destination, callback: callback)
-            }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        // Re-preview only when the pointer moves into another zone of this row.
+        if let destination = destination(for: info), state.activeDragDropPreview?.destination != destination,
+           lastAttempt.wrappedValue != destination {
+            lastAttempt.wrappedValue = destination
+            _ = load(info, commit: false)
         }
-        return true
+        return nil
     }
 
-    func dropExited(info: DropInfo) { state.clearPointerDragPreview() }
+    func performDrop(info: DropInfo) -> Bool { load(info, commit: true) }
+
+    func dropExited(info: DropInfo) {
+        lastAttempt.wrappedValue = nil
+        state.clearPointerDragPreview()
+    }
 }
 
 /// The Layers navigator only accepts this process-owned representation. Generic
@@ -7823,8 +8824,16 @@ private struct NavigatorPageRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.workspaceKeyboardFocusVisible) private var keyboardFocusVisible
+    @Environment(\.controlActiveState) private var activity
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 43
     @State private var isHovered = false
+
+    /// U1: like the Layers, Components and Assets rows (SiteForgeRowSurface),
+    /// a selected page row turns gray while the window is inactive.
+    private func selectionSurface(_ palette: SiteForgeChromePalette) -> Color {
+        guard isSelected else { return Color.clear }
+        return activity == .inactive ? SiteForgeVisualSystem.inactiveSelectionTint : palette.selected
+    }
 
     private var showsActions: Bool {
         isHovered || (keyboardFocusVisible && [.navigatorPage(page.id), .navigatorDuplicate(page.id),
@@ -7862,7 +8871,7 @@ private struct NavigatorPageRow: View {
         }
         .padding(.horizontal, 9)
         .frame(minHeight: rowHeight)
-        .background(isSelected ? palette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .background(selectionSurface(palette), in: RoundedRectangle(cornerRadius: 6))
         .overlay(alignment: .leading) {
             if isSelected {
                 Capsule().fill(palette.accent).frame(width: 2, height: 18).offset(x: 1).allowsHitTesting(false)
@@ -7897,10 +8906,15 @@ private struct NavigatorPageRow: View {
     private func pageButton(_ palette: SiteForgeChromePalette) -> some View {
         Button {
             state.selectPage(page.id)
+            // Owner 2:11 PM: a page row click shows the Page scope (nothing selected);
+            // C1 contract: clear the selection after selecting the page.
+            if state.effectiveSelectedPageID == page.id, !state.selectionState.isEmpty {
+                state.performSelectionCommand(.clear, provenance: .pointer)
+            }
             focus.wrappedValue = .navigatorPage(page.id)
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: page.role == .home ? "house" : "doc")
+                Image(systemName: NavigatorPageIcon.symbol(for: page.role))
                     .frame(width: 16)
                     .foregroundStyle(isSelected ? palette.accent : palette.quiet)
                 VStack(alignment: .leading, spacing: SiteForgeVisualSystem.hairlineSpacing) {
@@ -7967,7 +8981,7 @@ private struct PageChromeCopySheet: View {
             Text("Source page: " + request.sourceName).lineLimit(1).help(request.sourceName)
                 .accessibilityLabel("Source page").accessibilityValue(request.sourceName)
                 .accessibilityIdentifier("page.chrome.copy.source")
-            Text("Independent editable copies — later source edits do not propagate. Add missing roles only; existing chrome and its inbound links are always kept. No Merge or Replace is performed.")
+            Text("Independent copies — later source edits do not propagate. To share one header on every page, use Make this the site header… in Page › Header & Footer. Add missing roles only; existing chrome and its inbound links are always kept. No Merge or Replace is performed.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             Text("Existing token, style, asset and component links keep their normal shared project definitions.")
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -8047,7 +9061,7 @@ private struct PageActionButtons: View {
                 : state.canCopyPageChrome ? "Add missing Header/Footer to selected pages as independent editable content."
                 : "Add a Header or Footer to this normal website page and wait for the current canvas.")
             .accessibilityIdentifier("page.chrome.copy.menu")
-        Button("Site & Page Settings…") { state.presentWebsiteSettings() }
+        Button("Website Settings…") { state.presentWebsiteSettings() }
             .disabled(page.id != state.effectiveSelectedPageID || state.websiteSettingsIdentity == nil)
         Button("Page Background…") { state.revealPageBackground(pageID: page.id) }
             .disabled(page.id != state.effectiveSelectedPageID || state.pageBackgroundUnavailableReason != nil)
@@ -8078,6 +9092,8 @@ private struct PageEditorSheet: View {
     @State private var route = ""
     @State private var error = ""
     @State private var copyCurrentPage = false
+    /// R3-F05 (ADR-0165 D3, lane E3U): the new page's header and footer.
+    @State private var chrome = NewPageChrome.site
     @FocusState private var focusedField: Field?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
@@ -8090,8 +9106,11 @@ private struct PageEditorSheet: View {
                 if request.mode == .create {
                     Toggle("Copy current page content", isOn: $copyCurrentPage)
                         .accessibilityIdentifier("page.editor.copyCurrent")
-                    Text("Creates independent content and page settings. Existing pages stay unchanged; Header and Footer are not live-linked.")
+                    Text("Creates independent content and page settings. Existing pages stay unchanged.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
+                    if !copyCurrentPage {
+                        NewPageChromePicker(chrome: $chrome, hasSiteChrome: state.siteChromeGraphID != nil)
+                    }
                 }
                 if request.mode != .route {
                     Text("Page name").font(.caption)
@@ -8115,7 +9134,7 @@ private struct PageEditorSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(request.mode == .delete ? "Delete Page" : "Apply", role: request.mode == .delete ? .destructive : nil) {
                     let edit: PageEdit = switch request.mode {
-                    case .create: copyCurrentPage ? .duplicateNamed(name: name, route: route) : .create(name: name, route: route)
+                    case .create: copyCurrentPage ? .duplicateNamed(name: name, route: route) : .create(name: name, route: route, chrome: chrome)
                     case .rename: .rename(name)
                     case .route: .route(route)
                     case .delete: .delete
@@ -8129,7 +9148,32 @@ private struct PageEditorSheet: View {
                 WorkspaceCommandTargetRegistry.shared.updatePageDraftFocus(request.id, isFocused: value != nil)
             }
             .onDisappear { WorkspaceCommandTargetRegistry.shared.updatePageDraftFocus(request.id, isFocused: false) }
-            .onAppear { name = request.name; route = request.route; copyCurrentPage = false }
+            .onAppear { name = request.name; route = request.route; copyCurrentPage = false; chrome = .site }
+    }
+}
+
+/// R3-F05 (ADR-0165 D3, lane E3U): New Page › "Header & footer: Site / None".
+/// Site (the default) uses the website's shared header and footer when it has
+/// them; None starts the page without them. "Copy current page" hides it.
+private struct NewPageChromePicker: View {
+    @Binding var chrome: NewPageChrome
+    let hasSiteChrome: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+            Picker("Header & footer", selection: $chrome) {
+                ForEach(NewPageChrome.allCases, id: \.self) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .accessibilityIdentifier("page.editor.chrome")
+            Text(hasSiteChrome ? "Site uses the website's shared header and footer. None starts this page without them."
+                 : "This website has no site header or footer yet, so the page starts without them.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("page.editor.chrome.note")
+        }
     }
 }
 
@@ -8145,7 +9189,10 @@ private struct CanvasLanguageBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
             HStack(spacing: SiteForgeVisualSystem.compactSpacing) {
-                Image(systemName: "globe").accessibilityHidden(true)
+                Image(systemName: "globe")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 Picker("Canvas Language", selection: selection) {
                     ForEach(state.canvasLanguageOptions, id: \.id) { option in
                         Text(option.isDefault ? "\(option.name) (default)" : option.name)
@@ -8154,12 +9201,12 @@ private struct CanvasLanguageBar: View {
                 }
                 .fixedSize()
                 .accessibilityIdentifier("canvas.language")
-                // ADR-0087: a right-to-left default language mirrors only on request.
+                // OD-090 part 1b: a right-to-left default language mirrors at every open (off per window).
                 if state.canvasDefaultReadsRightToLeft, state.canvasShownLocaleID == nil {
                     Toggle("Mirror Layout", isOn: Binding(get: { state.canvasMirrorsDefaultLanguage },
                                                           set: { _ = state.setDefaultLanguageMirroring($0) }))
                         .toggleStyle(.checkbox)
-                        .help("Show the default language's right-to-left layout the way exported pages do. Moving, resizing and text editing on the canvas are off while it is on.")
+                        .help("Show the default language's right-to-left layout the way exported pages do. Turn off to see the authored left-to-right layout. Moving, resizing and text editing follow the mirrored layout.")
                         .accessibilityIdentifier("canvas.language.mirrorDefault")
                 }
                 Spacer()
@@ -8176,10 +9223,25 @@ private struct CanvasLanguageBar: View {
                     .accessibilityIdentifier("canvas.language.status")
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, SiteForgeVisualSystem.compactSpacing)
-        .background(.bar)
+        .modifier(CanvasContextBarChrome())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("canvas.language.bar")
+    }
+}
+
+/// U1b (owner decision 2026-12-01 12:52): the canvas context bars (component
+/// editing, isolation, canvas language) share the viewport bar's small
+/// controls, 34-point row, 12/4-point padding and opaque chrome gray. Each bar
+/// is followed by a Divider, like the viewport bar.
+/// Internal (not private): the site header/footer bars use it too (lane C3b).
+struct CanvasContextBarChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .controlSize(.small)
+            .frame(minHeight: 34)
+            .padding(.horizontal, SiteForgeVisualSystem.panePadding)
+            .padding(.vertical, SiteForgeVisualSystem.microSpacing)
+            .background(SiteForgeVisualSystem.chromeSurface)
     }
 }
 
@@ -8201,16 +9263,19 @@ private struct CanvasPlaceholderView: View {
                     Button(state.componentReturnActionTitle, action: state.exitComponentDefinition)
                         .accessibilityIdentifier("components.exit")
                 }
-                .padding(SiteForgeVisualSystem.controlInset)
+                .modifier(CanvasContextBarChrome())
                 .fixedSize(horizontal: false, vertical: true)
-                .background(.bar)
                 // Like the viewport controls, the edit breadcrumb must
                 // composite above the native canvas's backing layers.
                 .zIndex(1)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Component definition editing mode. Instance overrides are retained.")
                 .accessibilityIdentifier("components.editing.context")
+                Divider()
             }
+            // ADR-0165 (lane C3b): Edit Site Header bar, shared-selection banner,
+            // one-time hint, and the Header & Footer sheets.
+            SiteChromeCanvasBars(state: state)
             if state.isolationRootID != nil {
                 HStack(spacing: SiteForgeVisualSystem.compactSpacing) {
                     Label("Isolated", systemImage: "scope")
@@ -8224,10 +9289,10 @@ private struct CanvasPlaceholderView: View {
                     Button("Exit All") { state.exitIsolation(all: true) }
                         .accessibilityIdentifier("canvas.isolation.exitAll")
                 }
-                .padding(.horizontal, 10).padding(.vertical, SiteForgeVisualSystem.compactSpacing)
-                .background(.bar).zIndex(1)
+                .modifier(CanvasContextBarChrome()).zIndex(1)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("canvas.isolation.breadcrumb")
+                Divider()
             }
             // Shown while a language other than the default is on the canvas
             // even if the flag was turned off, so the author can switch back.
@@ -8236,6 +9301,7 @@ private struct CanvasPlaceholderView: View {
             if features.isEnabled(.siteLanguages) || state.canvasShownLocaleID != nil || state.canvasMirrorsRightToLeft,
                state.canvasLanguageOptions.count > 1 || state.canvasDefaultReadsRightToLeft {
                 CanvasLanguageBar(state: state).zIndex(1)
+                Divider()
             }
             ViewportControlsView(state: state, focus: focus, tabRouter: tabRouter, compact: compact)
                 // The header owns its intrinsic one-, two-, or three-row
@@ -8313,6 +9379,9 @@ private struct CanvasPlaceholderView: View {
                                 state.performSelectionCommand(.clear, provenance: .contextualMenu)
                             }
                             .disabled(state.selectionState.isEmpty)
+                            // ADR-0166 (lane E1U): Rename Layer… and Lock/Unlock (C4 commands).
+                            RegistryMenuButton(id: .renameLayer, state: state, showsShortcut: false)
+                            RegistryMenuButton(id: .toggleLayerLock, state: state, showsShortcut: false)
                             Divider()
                             Button("Move Right 1 px") {
                                 state.performTransform(
@@ -9553,7 +10622,7 @@ private struct FormInspectorFieldsView: View {
                 if let result = state.formValidationPreviewState.snapshot,
                    result.identity.formID == form.id {
                     Text(result.isValid ? "All configured fields are valid." : "\(result.fields.filter { !$0.isValid }.count) configured field issue\(result.fields.filter { !$0.isValid }.count == 1 ? "" : "s").")
-                        .font(.caption).foregroundStyle(result.isValid ? Color.secondary : Color.orange)
+                        .font(.caption).foregroundStyle(result.isValid ? Color.secondary : SiteForgeVisualSystem.warning)
                         .accessibilityIdentifier("inspector.form.validation.result")
                 }
             } else if fields.isEmpty {
@@ -9739,7 +10808,7 @@ private struct FormAccessibilityInspectorView: View {
                         .keyboardShortcut("v", modifiers: [.command, .option])
                         .disabled(!state.canValidateSelectedFormLocally)
                         .accessibilityIdentifier("inspector.accessibility.form.validate")
-                    Button("Edit in Content") { _ = state.selectInspectorTab(.content) }
+                    Button("Edit in Properties") { _ = state.selectInspectorTab(.content) }
                         .accessibilityIdentifier("inspector.accessibility.form.editContent")
                 }
             } else if !state.selectedFormFields.isEmpty {
@@ -9761,7 +10830,7 @@ private struct FormAccessibilityInspectorView: View {
                                  identifier: "inspector.accessibility.formField.options")
                 accessibilityRow("Maximum length", presentation.maximumLength,
                                  identifier: "inspector.accessibility.formField.maximumLength")
-                Button("Edit Field in Content") { _ = state.selectInspectorTab(.content) }
+                Button("Edit Field in Properties") { _ = state.selectInspectorTab(.content) }
                     .accessibilityHint("Opens the canonical Form field controls. Changes remain transactional and undoable.")
                     .accessibilityIdentifier("inspector.accessibility.formField.editContent")
             } else {
@@ -9839,8 +10908,11 @@ private struct GeneralAccessibilityInspectorView: View {
                         .accessibilityIdentifier("inspector.accessibility.\(field.rawValue).provenance")
                 }
             }
-            Button("Edit Semantic Element in Design") { _ = state.selectInspectorTab(.design) }
-                .disabled(state.selectionState.isEmpty)
+            // R5-F13 (lane F2): Element & Role is not shown for a component copy.
+            Button("Show Element & Role") { state.revealInspectorSection(.elementRole) }
+                .disabled(state.selectionState.isEmpty || state.selectedComponent != nil)
+                .help(state.selectedComponent != nil ? "A component copy takes its element and role from the original."
+                    : "Shows Element & Role for the selection.")
                 .accessibilityIdentifier("inspector.accessibility.editSemantic")
             if let message {
                 Text(message).font(.caption).foregroundStyle(SiteForgeVisualSystem.danger)
@@ -10166,7 +11238,7 @@ private struct InspectorWorkflowControls: View {
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("inspector.workflow.empty")
             }
-            if state.inspectorTab == .layout {
+            if state.inspectorPane == .properties {
                 Group {
                     VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
                         Picker("Property", selection: $state.inspectorTransferField) {
@@ -10214,40 +11286,6 @@ private struct InspectorView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     private var palette: SiteForgeChromePalette { .init(scheme: scheme, contrast: contrast) }
 
-    private func pageInspector(_ page: DocumentPage) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 11) {
-                Image(systemName: page.role == .home ? "house" : "doc")
-                    .font(.system(size: 15))
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 30, height: 30)
-                    .background(palette.selected, in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(page.name).font(.headline)
-                    Text("Page").font(.caption).foregroundStyle(palette.quiet)
-                }
-                Spacer()
-            }
-            Rectangle().fill(palette.line).frame(height: 1).accessibilityHidden(true)
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Text("Page Background").font(.callout.weight(.medium))
-                    Spacer(minLength: 6)
-                    pageBackgroundButton(page)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Page Background").font(.callout.weight(.medium))
-                    pageBackgroundButton(page)
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("inspector.page")
-    }
-
     private func pageBackgroundButton(_ page: DocumentPage) -> some View {
         let background = state.pageBackgroundAppearance
         let title = background.color.map { $0.alpha == 1 ? String($0.hexadecimalRGBA.dropLast(2)) : $0.hexadecimalRGBA }
@@ -10284,27 +11322,28 @@ private struct InspectorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
+            // Phase C1 (owner 2026-12-01 2:11 PM): three panes; InspectorTab
+            // stays the destination alias behind them.
             ShellTabBar(
-                tabs: InspectorTab.allCases,
-                selection: Binding(get: { state.inspectorTab }, set: { _ = state.selectInspectorTab($0) }),
+                tabs: InspectorPane.allCases,
+                selection: Binding(get: { state.inspectorPane }, set: { _ = state.selectInspectorPane($0) }),
                 identifierPrefix: "inspector.tab",
-                title: \InspectorTab.title,
+                title: \InspectorPane.title,
                 accessibilityDescription: { $0.accessibilityDescription },
                 focus: focus,
                 focusValue: {
                     switch $0 {
-                    case .design: .inspectorDesign
-                    case .layout: .inspectorLayout
-                    case .content: .inspectorContent
+                    case .properties: .inspectorDesign
                     case .interactions: .inspectorInteractions
                     case .accessibility: .inspectorAccessibility
                     }
                 }
             )
 
-            if state.selectionState.isEmpty, state.inspectorTab == .design, state.editingComponentID == nil,
+            // Page scope in every pane (owner 2:11 PM, S3 D7=A).
+            if state.selectionState.isEmpty, state.editingComponentID == nil,
                let page = state.pages.first(where: { $0.id == state.effectiveSelectedPageID }) {
-                pageInspector(page)
+                PageInspectorView(state: state, page: page) { pageBackgroundButton(page) }
             } else {
                 inspectorContents
                     .padding(.horizontal, SiteForgeVisualSystem.panePadding)
@@ -10315,6 +11354,7 @@ private struct InspectorView: View {
         .groupBoxStyle(SiteForgeInspectorGroupStyle())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ShellRegion.inspector.rawValue)
+        .background(InspectorSectionPersistence(state: state))
         .onChange(of: state.editingComponentID) { _, id in
             if id != nil { componentPropertiesExpanded = true }
         }
@@ -10322,7 +11362,7 @@ private struct InspectorView: View {
 
     private var inspectorContents: some View {
         VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
-            if state.inspectorTab == .layout,
+            if state.inspectorPane == .properties,
                state.hasContainerLayoutSelection
                 || state.lastContainerLayoutAnnouncement != "Container layout inactive" {
                 Text(state.currentContainerLayoutAnnouncement)
@@ -10332,7 +11372,7 @@ private struct InspectorView: View {
                 .accessibilityLabel("Container layout edit status")
                 .accessibilityValue(state.currentContainerLayoutAnnouncement)
                 .accessibilityIdentifier("inspector.layout.container.announcement")
-            } else if state.inspectorTab == .content,
+            } else if state.inspectorPane == .properties,
                       state.hasFormInspectorContext
                         || state.lastFormInspectorAnnouncement != "Form field properties" {
                 Text(state.lastFormInspectorAnnouncement)
@@ -10360,11 +11400,11 @@ private struct InspectorView: View {
                 ContentUnavailableView(
                     "Nothing Selected",
                     systemImage: "slider.horizontal.3",
-                    description: Text("Select an object to inspect its \(state.inspectorTab.title.lowercased()) summary.")
+                    description: Text("Select an object to inspect its \(state.inspectorPane.title.lowercased()) summary.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Nothing Selected. Select an object to inspect its \(state.inspectorTab.title.lowercased()).")
+                .accessibilityLabel("Nothing Selected. Select an object to inspect its \(state.inspectorPane.title.lowercased()).")
                 .accessibilityIdentifier("inspector.empty")
             } else {
                 GeometryReader { viewport in
@@ -10379,9 +11419,7 @@ private struct InspectorView: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
                     VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
-                        Label(state.isInspectingPageBackground ? "Page Background" : state.selectionSummary, systemImage: state.isInspectingPageBackground ? "paintpalette" : state.selectionState.count > 1 ? "square.stack.3d.up" : "selection.pin.in.out")
-                            .font(.headline)
-                            .fixedSize(horizontal: false, vertical: true)
+                        InspectorObjectScopeHeader(state: state)
                         if state.layerTargets.first(where: { $0.id == state.selectionState.primaryID })?.isLocked == true {
                             Label("Locked — inspection only", systemImage: "lock.fill")
                                 .foregroundStyle(.secondary)
@@ -10399,20 +11437,7 @@ private struct InspectorView: View {
                     }
                     if state.selectionIsSlotContent { SlotContentItemView(state: state) }
                     if state.variantEditingTarget != nil { ComponentVariantOverridesView(state: state) }
-                    if state.inspectorTab == .layout { ContainerQueryInspectorView(state: state) }
-                    if state.inspectorTab == .layout { ValueTraceInspectorView(state: state) }
                     inspectorDetails(reader: inspectorReader)
-                    if state.inspectorTab == .content, features.isEnabled(.siteLanguages),
-                       let target = state.translationInspectorTarget,
-                       let localization = state.documentSession.document.localization,
-                       let localeID = state.translationInspectorEffectiveLocaleID {
-                        // OD-038 part 4b (ADR-0084): rebuilt when the project changes.
-                        SiteTranslationInspectorView(state: state, target: target, localization: localization,
-                                                     localeID: localeID,
-                                                     openingRevision: state.documentSession.document.revision)
-                            .modifier(SiteForgeInspectorSectionSurface())
-                            .id("translation:\(target.node.id.description):\(localeID.description):\(state.documentSession.document.revision)")
-                    }
                 }
                 // The production minimum-height window can extend under the
                 // Dock on a shorter display. Keep the last native control
@@ -10430,170 +11455,677 @@ private struct InspectorView: View {
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .accessibilityIdentifier("inspector.selection.scroll")
             .onChange(of: state.responsiveLayoutInspectorRequestID) { _, request in
-                guard request != nil, state.inspectorTab == .layout,
+                guard request != nil, state.inspectorPane == .properties,
                       state.hasCurrentResponsiveLayoutInspectorRequest else { return }
                 inspectorReader.scrollTo("sizing:" + state.layoutInspectorViewIdentity, anchor: .top)
             }
             .onChange(of: state.buildFindingEditorRequest?.id) { _, _ in
                 if let anchor = state.buildFindingInspectorAnchor { inspectorReader.scrollTo(anchor, anchor: .top) }
             }
+            // Phase C1: a reveal opens a collapsed section; scroll to it.
+            .onChange(of: state.inspectorSectionRevealRequest) { _, request in
+                guard let request, state.buildFindingInspectorAnchor == nil else { return }
+                inspectorReader.scrollTo(request.section.anchor, anchor: .top)
+            }
             .onAppear {
                 if let anchor = state.buildFindingInspectorAnchor { inspectorReader.scrollTo(anchor, anchor: .top); return }
-                guard state.inspectorTab == .layout, state.hasCurrentResponsiveLayoutInspectorRequest else { return }
+                guard state.inspectorPane == .properties, state.hasCurrentResponsiveLayoutInspectorRequest else { return }
                 inspectorReader.scrollTo("sizing:" + state.layoutInspectorViewIdentity, anchor: .top)
             }
         }
     }
 
+    /// Phase C1 (owner 2026-12-01 2:11 PM): one pane at a time. Properties is
+    /// one ordered list of sections; Page Background keeps its shared editor.
     @ViewBuilder
     private func inspectorDetails(reader: ScrollViewProxy) -> some View {
-        switch state.inspectorTab {
-        case .design:
-            if let instance = state.selectedComponent {
-                OrganizedComponentInstanceInspectorView(state: state, instance: instance, reader: reader)
-                    .id(state.documentSession.document.id.description + ":" + instance.id.description + ":" +
-                        (CanonicalComponentReference.definitionID(for: instance)?.description ?? "missing"))
-            } else {
+        switch state.inspectorPane {
+        case .properties:
+            if state.isInspectingPageBackground {
                 DesignInspectorFieldsView(state: state)
                     .id(state.selectionState.orderedIDs.map(\.description).joined(separator: ","))
-            }
-        case .layout:
-            if let owner = state.selectedPageChromeOwner {
-                Text("Part of \(owner.name). Its containing layout determines the visible position; automatic content/navigation bounds are managed by Header/Footer settings.")
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-                Button("Open Header/Footer Settings", action: state.revealPageChromeOwner)
-                    .accessibilityIdentifier("inspector.navigation.owner")
-            }
-            if state.hasMixedPageStructureSelection {
-                Text("Mixed page-structure selection. Heights can be edited together; positions/widths and navigation remain managed by their owners.")
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-            }
-            if let node = state.selectedPageStructureNode {
-                PageStructureInspectorView(state: state, node: node)
-                    .id("page-structure:" + state.documentSession.document.id.description + node.id.description)
-            }
-            Text(state.transformGeometrySummary)
-                .monospacedDigit()
-                .accessibilityLabel("Selection geometry")
-                .accessibilityValue(state.transformGeometrySummary)
-                .accessibilityIdentifier("inspector.transform.geometry")
-            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
-                VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
-                    if !state.responsiveLayoutReviewStatus.isEmpty {
-                        Text(state.responsiveLayoutReviewStatus).font(.caption)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("inspector.layout.responsiveReview")
-                    }
-                    SizingInspectorFieldsView(state: state)
-                }
-                    .id("sizing:" + state.layoutInspectorViewIdentity)
-                GeometryInspectorFieldsView(state: state)
-                    .id("geometry:" + state.layoutInspectorViewIdentity)
-                if state.hasContainerLayoutSelection {
-                    ContainerLayoutInspectorView(state: state, showFluidValues: {
-                        reader.scrollTo("fluid:" + state.fluidValueInspectorIdentity, anchor: .top)
-                    })
-                        .id("container:" + state.layoutInspectorViewIdentity)
-                }
-            }.modifier(SiteForgeInspectorSectionSurface())
-            if !state.hasManagedPageStructureSelection {
-                PositioningInspectorView(state: state).modifier(SiteForgeInspectorSectionSurface())
-                    .id("position:" + state.geometryInspectorSelectionKey)
             } else {
-                Text("Page flow owns positioning. Free/fixed/sticky offsets are inactive while connected; Undo conversion restores the original data.").font(.caption)
+                PropertiesPaneSections(state: state, reader: reader,
+                                       componentPropertiesExpanded: $componentPropertiesExpanded)
             }
-            if !state.supportedFluidValueTargets.isEmpty {
-                FluidValueInspectorView(state: state)
-                    .modifier(SiteForgeInspectorSectionSurface())
-                    .id("fluid:" + state.fluidValueInspectorIdentity)
-            }
-            if !state.selectionState.isEmpty {
-                Divider()
-                ResponsiveVisibilityInspectorView(state: state)
-                    .modifier(SiteForgeInspectorSectionSurface())
-                    .id("visibility:\(state.geometryInspectorSelectionKey)")
-            }
-            Divider()
-            guideAndSnappingDetails.modifier(SiteForgeInspectorSectionSurface())
+        case .interactions:
+            InteractionsPaneSections(state: state)
         case .accessibility:
-            if state.hasFormInspectorContext {
-                FormAccessibilityInspectorView(state: state)
-                    .id("form-accessibility:" + state.geometryInspectorSelectionKey)
-            } else {
-                GeneralAccessibilityInspectorView(state: state)
-                    .id("general-accessibility:" + state.geometryInspectorSelectionKey)
+            AccessibilityPaneSections(state: state)
+        }
+    }
+}
+
+/// Phase C1: kind icon, name, kind/owner line, breakpoint chip and breadcrumb
+/// for the selected object (replaces the plain selection label).
+private struct InspectorObjectScopeHeader: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    var body: some View {
+        InspectorScopeHeader(state: state, title: title, kindTitle: kindTitle, systemImage: symbol, ownerLine: ownerLine)
+    }
+
+    private var title: String { state.isInspectingPageBackground ? "Page Background" : state.selectionSummary }
+
+    private var kindTitle: String {
+        if state.isInspectingPageBackground { return "Page" }
+        if state.selectionState.count > 1 { return "\(state.selectionState.count) objects" }
+        if let node = state.selectedPageStructureNode, let role = CanonicalPageFlow.role(node) {
+            switch role {
+            case .header: return "Header"
+            case .footer: return "Footer"
+            case .body: return "Section"
             }
-        case .content where state.hasMixedPageStructureSelection || state.hasPageNavigationSelection:
-            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
-                Text("Select one Header/Footer to edit navigation, or one Section to organize flow. Navigation links keep their owner's layout and PageID destinations; no primary values are borrowed for mixed selections.")
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-                if state.hasPageNavigationSelection, state.selectedCanonicalNodes.count == 1 {
-                    Button("Edit Header/Footer Links", action: state.revealPageNavigationOwner)
-                        .disabled(!state.pageEditingIsAvailable)
-                        .accessibilityIdentifier("inspector.navigation.revealOwner")
+        }
+        return InspectorSectionID.typeSectionTitle(for: state.selectedCanonicalNodes.map(\.kind))
+    }
+
+    private var symbol: String {
+        if state.isInspectingPageBackground { return "paintpalette" }
+        if state.selectionState.count > 1 { return "square.stack.3d.up" }
+        return Self.symbol(for: state.selectedCanonicalNodes.first?.kind)
+    }
+
+    private var ownerLine: String? {
+        guard !state.isInspectingPageBackground else { return nil }
+        if let owner = state.selectedPageChromeOwner { return "Part of \(owner.name) · this page only" }
+        if state.selectedComponent != nil { return "Copy of a component original" }
+        return nil
+    }
+
+    static func symbol(for kind: NodeKind?) -> String {
+        switch kind {
+        case .text?: "textformat"
+        case .image?: "photo"
+        case .button?: "button.programmable"
+        case .link?: "link"
+        case .form?: "list.bullet.rectangle"
+        case .section?: "rectangle.split.1x2"
+        case .stack?: "square.stack"
+        case .grid?: "square.grid.2x2"
+        case .component?: "puzzlepiece"
+        case .frame?: "square.dashed"
+        case nil: "selection.pin.in.out"
+        }
+    }
+}
+
+/// Phase C1: owner/selection notices that used to head the Layout and
+/// Content tabs. Shown once, above the Properties sections.
+private struct PropertiesPaneNotices: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    var body: some View {
+        if let owner = state.selectedPageChromeOwner {
+            Text("Part of \(owner.name). Its containing layout determines the visible position; automatic content/navigation bounds are managed by Header/Footer settings.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            Button("Open Header/Footer Settings", action: state.revealPageChromeOwner)
+                .accessibilityIdentifier("inspector.navigation.owner")
+        }
+        if state.hasMixedPageStructureSelection {
+            Text("Mixed page-structure selection. Heights can be edited together; positions/widths and navigation remain managed by their owners.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+        }
+        if state.hasMixedPageStructureSelection || state.hasPageNavigationSelection {
+            Text("Select one Header/Footer to edit navigation, or one Section to organize flow. Navigation links keep their owner's layout and PageID destinations; no primary values are borrowed for mixed selections.")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            if state.hasPageNavigationSelection, state.selectedCanonicalNodes.count == 1 {
+                Button("Edit Header/Footer Links", action: state.revealPageNavigationOwner)
+                    .disabled(!state.pageEditingIsAvailable)
+                    .accessibilityIdentifier("inspector.navigation.revealOwner")
+            }
+        }
+    }
+}
+
+/// OD-080 part A3 (lane E2U): a bound layer's collection source, read-only.
+/// `.typeSection` is the "Value from collection" row with Edit in
+/// Collections… (Properties › <Type>); `.valueSources` names the collection
+/// field as the winning source (Properties › Responsive › Value Sources).
+private struct CollectionBindingInspectorRows: View {
+    enum Mode { case typeSection, valueSources }
+    @ObservedObject var state: WorkspaceShellState
+    let mode: Mode
+
+    private var bindingDisplays: [CollectionBindingDisplay] {
+        guard state.selectedCanonicalNodes.count == 1, let node = state.selectedCanonicalNodes.first,
+              let pageID = state.effectiveSelectedPageID else { return [] }
+        let all = CollectionBindingDisplays.displays(for: node.id, onPage: pageID, in: state.documentSession.document)
+        return mode == .typeSection ? all : all.filter { $0.kind != .listRepeat }
+    }
+
+    var body: some View {
+        let rows = bindingDisplays
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+                if mode == .valueSources {
+                    Text("Collection Values").font(.headline)
+                    Text("On item pages and in lists, the collection supplies these values.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, display in
+                    if mode == .typeSection { typeRow(display, index: index) } else { sourceRow(display, index: index) }
                 }
             }
-        case .content where state.selectedPageStructureNode != nil:
-            if let node = state.selectedPageStructureNode {
-                PageStructureInspectorView(state: state, node: node)
-                    .id("page-structure-content:" + state.documentSession.document.id.description + node.id.description)
-            }
-        case .content where state.hasComponentTextInspectorContext:
-            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.toolbarGroupSpacing) {
-                if let instance = state.selectedComponent {
-                    OrganizedComponentInstanceInspectorView(state: state, instance: instance, reader: reader)
-                        .id(state.documentSession.document.id.description + ":" + instance.id.description + ":" +
-                            (CanonicalComponentReference.definitionID(for: instance)?.description ?? "missing"))
-                } else {
-                    if let text = state.selectedDefinitionText { plainTextDetails(text) }
-                    if !state.componentOrganizationEntries.isEmpty || state.selectedDefinitionText != nil
-                        || state.selectedDefinitionVisibilityChild != nil || state.selectedDefinitionChoiceImage != nil
-                        || state.selectedDefinitionMediaImage != nil || state.selectedDefinitionActionControl != nil
-                        || state.selectedDefinitionSlotContainer != nil {
-                    DisclosureGroup("Component Properties", isExpanded: $componentPropertiesExpanded) {
-                    if !state.componentOrganizationEntries.isEmpty {
-                        ComponentOrganizationInspectorView(state: state)
-                            .id("organization:" + state.componentTextInspectorKey)
-                    }
-                    if state.selectedDefinitionText != nil {
-                        ComponentTextInspectorView(state: state)
-                    }
-                    if state.selectedDefinitionVisibilityChild != nil {
-                        ComponentVisibilityInspectorView(state: state).id("visibility:" + state.componentTextInspectorKey)
-                    }
-                    if state.selectedDefinitionChoiceImage != nil {
-                        ComponentChoiceInspectorView(state: state)
-                    }
-                    if state.selectedDefinitionMediaImage != nil {
-                        ComponentMediaInspectorView(state: state)
-                    }
-                    if state.selectedDefinitionActionControl != nil { ComponentActionInspectorView(state: state) }
-                    if state.selectedDefinitionSlotContainer != nil { ComponentSlotInspectorView(state: state) }
-                    }.disclosureGroupStyle(SiteForgeInspectorDisclosureStyle(identifier: "component.definition.properties"))
-                    }
-                }
-            }
-                // Keep discovery state across edits; only value drafts/recovery
-                // capture a new adopted operation identity. Selection or document
-                // replacement still creates a fresh discovery context.
-                .id(state.selectedComponent == nil ? (state.selectedDefinitionText != nil
-                    ? "component-definition-text:" + state.documentSession.document.id.description + ":" + state.selectionState.orderedIDs.map(\.description).joined(separator: ",")
-                    : "component-text:" + state.componentTextInspectorKey) :
-                    "component-discovery:" + state.documentSession.document.id.description + ":" +
-                    state.selectionState.orderedIDs.map(\.description).joined(separator: ",") + ":" +
-                    (state.selectedComponent.flatMap { CanonicalComponentReference.definitionID(for: $0) }?.description ?? "missing"))
-        case .content where state.selectedCanonicalNodes.count == 1 && state.selectedCanonicalNodes.first?.kind == .text && !state.hasFormInspectorContext:
-            if let text = state.selectedCanonicalNodes.first { plainTextDetails(text) }
-        case .content where state.hasFormInspectorContext:
-            FormInspectorFieldsView(state: state)
-                .id("form-field:" + state.geometryInspectorSelectionKey)
-        case .content, .interactions:
-            ControlInspectorFieldsView(state: state, interactions: state.inspectorTab == .interactions)
-                .id(state.selectionState.orderedIDs.map(\.description).joined(separator: ",") + state.inspectorTab.rawValue)
+            .modifier(CollectionBindingRowsSurface(applies: mode == .valueSources))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(mode == .typeSection ? "Value from collection" : "Collection values")
+            .accessibilityIdentifier(mode == .typeSection ? "inspector.collectionBinding" : "inspector.valueTrace.collection")
         }
     }
 
-    private func plainTextDetails(_ node: DocumentNode) -> some View {
+    private static func place(_ display: CollectionBindingDisplay) -> String {
+        display.listID == nil ? "item pages" : "each listed item"
+    }
+
+    private static func line(_ display: CollectionBindingDisplay) -> String {
+        switch display.kind {
+        case .text, .image: "Value from collection: \(display.sourceText) (\(place(display)))"
+        case .itemLink: "Opens the item's own page: \(display.collectionName) (\(place(display)))"
+        case .listRepeat: "Repeated for each listed item of \(display.collectionName)"
+        }
+    }
+
+    private func typeRow(_ display: CollectionBindingDisplay, index: Int) -> some View {
+        let line = Self.line(display)
+        return VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+            Label(line, systemImage: "tablecells")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(display.help)
+                .accessibilityLabel(line)
+                .accessibilityHint(display.help)
+                .accessibilityIdentifier("inspector.collectionBinding.\(index)")
+            Button("Edit in Collections…") { state.presentCollectionsEditor(forBinding: display) }
+                .controlSize(.small)
+                .disabled(!state.canEditCollections)
+                .help("Opens Collections at the \(display.listID == nil ? "Template" : "Lists") of \(display.collectionName).")
+                .accessibilityIdentifier("inspector.collectionBinding.\(index).edit")
+        }
+    }
+
+    private func sourceRow(_ display: CollectionBindingDisplay, index: Int) -> some View {
+        let setting: String = switch display.kind {
+        case .text: "Text"
+        case .image: "Image"
+        case .itemLink, .listRepeat: "Link"
+        }
+        let line = "\(setting): \(display.isUsable ? display.sourceText : "unused binding") — Collection field wins on \(Self.place(display))"
+        return Text(line)
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(display.help)
+            .accessibilityLabel("\(setting) source")
+            .accessibilityValue(line)
+            .accessibilityIdentifier("inspector.valueTrace.collection.\(index)")
+    }
+}
+
+/// The Value Sources surface for the collection block only; the type-section
+/// row sits inside its section without a second card.
+private struct CollectionBindingRowsSurface: ViewModifier {
+    let applies: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if applies { content.modifier(SiteForgeInspectorSectionSurface()) } else { content }
+    }
+}
+
+/// ADR-0168 §B (lane E2U; owner 3:20 PM default, E1 §B approved 3:47 PM):
+/// Fill, Border & Corners and Shadow & Effects for a component copy, edited
+/// for this copy only, with "Reset to original" per section. Tokens are kept;
+/// image fills and reusable styles stay "Edit in original". Default state only.
+/// Each editor starts from the presented root (what the canvas shows) and
+/// stores the whole group on the copy (`CanonicalInstanceAppearance`).
+private struct ComponentInstanceAppearanceSections: View {
+    @ObservedObject var state: WorkspaceShellState
+    @State private var fillDraft = ""
+    @State private var radiusDraft = ""
+    @State private var borderDraft = ""
+    @State private var shadowDraft = ""
+    @State private var message = ""
+    /// R11-F5 (lane E3U): drafts also commit on focus loss and on Save/Preview.
+    private enum Field: Hashable, CaseIterable { case fill, radius, border, shadow }
+    @FocusState private var focusedField: Field?
+    /// R13-F1: the copy these drafts belong to; a deferred focus loss after the
+    /// selection moved to another copy must not commit onto that copy.
+    @State private var draftOwner: NodeID?
+
+    private var instance: DocumentNode? { state.selectedComponent }
+    private var presented: DocumentNode? { state.presentedSelectedComponentRoot }
+    private var presentedBox: CanonicalBoxStyle? { presented.flatMap { DesignBoxStyleCommandRegistry.resolvedStyle(for: $0) } }
+    private var hasDrafts: Bool { !fillDraft.isEmpty || !radiusDraft.isEmpty || !borderDraft.isEmpty || !shadowDraft.isEmpty }
+
+    var body: some View {
+        let overrides = instance.map { CanonicalInstanceAppearance.overrides(on: $0) } ?? [:]
+        let editable = state.instanceAppearanceUnavailableReason == nil
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
+            ForEach(CanonicalInstanceAppearance.Group.allCases, id: \.self) { group in
+                appearanceSection(group, changed: overrides[group] != nil, editable: editable)
+            }
+            if !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("inspector.instanceAppearance.status")
+            }
+        }
+        .onChange(of: focusedField) { previous, _ in
+            if let previous, draftOwner == state.selectedComponent?.id { commitDraft(previous) }
+        }
+        .onAppear { draftOwner = state.selectedComponent?.id }
+        // R13-F3: Escape discards the drafts (the Save/Preview pause text says so).
+        .onExitCommand { clearDrafts(); message = "" }
+        .onReceive(state.editCommitRequests) { request in
+            guard request.isAccepted else { return }
+            if request.requiresCleanEditors { if hasDrafts { request.reject() }; return }
+            for field in Field.allCases { commitDraft(field) }
+            if hasDrafts { request.reject() }
+        }
+    }
+
+    /// R11-F3/F4 (lane E3U, E1 §B3): a group the original's outer element
+    /// can't show is read-only with the reason; Reset to Original sits beside
+    /// the header, so it is reachable while the section is collapsed.
+    private func appearanceSection(_ group: CanonicalInstanceAppearance.Group, changed: Bool, editable: Bool) -> some View {
+        let unsupported = state.instanceAppearanceGroupUnavailableReason(group)
+        let reset = AnyView(resetButton(group, changed: changed, editable: editable))
+        return InspectorSection(state: state, section: Self.section(group),
+                                summary: Self.summary(changed: changed, unsupported: unsupported),
+                                hasAuthoredValues: changed, accessory: reset) {
+            if let unsupported {
+                Text(unsupported).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("inspector.instanceAppearance.\(group.rawValue).unavailable")
+            }
+            content(group, editable: editable && unsupported == nil)
+        }
+    }
+
+    private static func summary(changed: Bool, unsupported: String?) -> String {
+        if unsupported != nil { return changed ? "Changed on this copy, not shown" : "Not available for this component" }
+        return changed ? "Changed on this copy" : "From component"
+    }
+
+    private func commitDraft(_ field: Field) {
+        switch field {
+        case .fill: commitFill(keeping: presented.map { DesignInspectorCommandRegistry.resolvedLayers(for: $0) } ?? [])
+        case .radius: commitRadius()
+        case .border: commitBorder()
+        case .shadow: commitShadow()
+        }
+    }
+
+    private static func section(_ group: CanonicalInstanceAppearance.Group) -> InspectorSectionID {
+        switch group {
+        case .fill: .fill
+        case .borderCorners: .borderCorners
+        case .shadowEffects: .shadowEffects
+        }
+    }
+
+    @ViewBuilder private func content(_ group: CanonicalInstanceAppearance.Group, editable: Bool) -> some View {
+        switch group {
+        case .fill:
+            fillEditor(editable: editable)
+        case .borderCorners:
+            numberRow("Corner radius", text: $radiusDraft, current: presentedBox?.cornerRadius, field: .radius,
+                      identifier: "inspector.instanceAppearance.cornerRadius", editable: editable) { commitRadius() }
+            numberRow("Border width", text: $borderDraft, current: presentedBox?.border?.width, field: .border,
+                      identifier: "inspector.instanceAppearance.borderWidth", editable: editable) { commitBorder() }
+        case .shadowEffects:
+            HStack(spacing: SiteForgeVisualSystem.controlInset) {
+                Text("Shadow").font(.caption).fixedSize()
+                TextField("x, y, blur, spread", text: Binding(
+                    get: { shadowDraft.isEmpty ? (presentedBox?.shadow.map { ShadowInspectorDraftParser.text(for: $0) } ?? "") : shadowDraft },
+                    set: { shadowDraft = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!editable)
+                    .focused($focusedField, equals: .shadow)
+                    .onSubmit { commitShadow() }
+                    .accessibilityLabel("Shadow offset x, y, blur and spread in points")
+                    .accessibilityIdentifier("inspector.instanceAppearance.shadow")
+            }
+        }
+    }
+
+    private func fillEditor(editable: Bool) -> some View {
+        let layers = presented.map { DesignInspectorCommandRegistry.resolvedLayers(for: $0) } ?? []
+        let solid = layers.first?.solidColor
+        let usesImageOrGradient = layers.contains { $0.solidColor == nil }
+        return VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+            HStack(spacing: SiteForgeVisualSystem.controlInset) {
+                Text("Fill color").font(.caption).fixedSize()
+                TextField("#RRGGBBAA", text: Binding(get: { fillDraft.isEmpty ? (solid?.hexadecimalRGBA ?? "") : fillDraft },
+                                                      set: { fillDraft = $0 }))
+                    .textFieldStyle(.roundedBorder).monospaced()
+                    .disabled(!editable)
+                    .focused($focusedField, equals: .fill)
+                    .onSubmit { commitFill(keeping: layers) }
+                    .accessibilityLabel("Fill color as hexadecimal RGBA")
+                    .accessibilityIdentifier("inspector.instanceAppearance.fillColor")
+            }
+            if usesImageOrGradient {
+                Text("Gradients and image fills: Edit in original. A color here replaces this copy's fill with one solid color.")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func numberRow(_ title: String, text: Binding<String>, current: Double?, field: Field, identifier: String,
+                           editable: Bool, commit: @escaping () -> Void) -> some View {
+        HStack(spacing: SiteForgeVisualSystem.controlInset) {
+            Text(title).font(.caption).fixedSize()
+            TextField(title, text: Binding(get: { text.wrappedValue.isEmpty ? (current.map { DesignStyleNumberText.string($0) } ?? "") : text.wrappedValue },
+                                           set: { text.wrappedValue = $0 }))
+                .textFieldStyle(.roundedBorder).monospacedDigit()
+                .frame(maxWidth: 120)
+                .disabled(!editable)
+                .focused($focusedField, equals: field)
+                .onSubmit(commit)
+                .accessibilityLabel("\(title) in points")
+                .accessibilityIdentifier(identifier)
+        }
+    }
+
+    private func resetButton(_ group: CanonicalInstanceAppearance.Group, changed: Bool, editable: Bool) -> some View {
+        Button("Reset to Original") {
+            clearDrafts()
+            _ = state.commitInstanceAppearance(group, values: nil)
+            message = state.componentAnnouncement
+        }
+        .controlSize(.small)
+        .disabled(!changed || !editable)
+        .help(changed ? "Use the original component's \(group.title.lowercased()) on this copy again. Undo restores this copy's values."
+              : "This copy uses the original component's \(group.title.lowercased()).")
+        .accessibilityIdentifier("inspector.section.\(Self.section(group).rawValue).resetToOriginal")
+    }
+
+    /// The presented root's current values of `group`, with `replacing` keys
+    /// swapped for `with` (only keys of that group are kept).
+    private func groupValues(_ group: CanonicalInstanceAppearance.Group, dropping drop: (String) -> Bool,
+                             adding add: [String: PropertyValue]) -> [String: PropertyValue]? {
+        guard let presented else { return nil }
+        var values = CanonicalInstanceAppearance.rootValues(group, on: presented).filter { !drop($0.key) }
+        for (key, value) in add where CanonicalInstanceAppearance.group(of: key) == group { values[key] = value }
+        return values.filter { CanonicalInstanceAppearance.isOverridable($0.key) }
+    }
+
+    private func commit(_ group: CanonicalInstanceAppearance.Group, _ values: [String: PropertyValue]?) {
+        guard let values else { message = "The component's outer element is unavailable. Nothing changed."; return }
+        if state.commitInstanceAppearance(group, values: values) {
+            // R13-F2: keep other groups' pending (or invalid) drafts.
+            switch group {
+            case .fill: fillDraft = ""
+            case .borderCorners: radiusDraft = ""; borderDraft = ""
+            case .shadowEffects: shadowDraft = ""
+            }
+        }
+        message = state.componentAnnouncement
+    }
+
+    private func commitFill(keeping layers: [CanonicalFillLayer]) {
+        guard !fillDraft.isEmpty else { return }
+        guard let color = CanonicalSolidColor.parse(hexadecimal: fillDraft), color.isValid else {
+            message = "Enter a color such as #3366FFFF. Nothing changed."; return
+        }
+        let layerID = layers.first(where: { $0.solidColor != nil })?.id ?? FillLayerID()
+        let fillRoot = CanonicalFillLayerNamespaceValidator.root
+        commit(.fill, groupValues(.fill, dropping: { key in
+            key == "style.fill" || key == fillRoot || key.hasPrefix(fillRoot + ".") || key == LocalColorTokenBinding.key(for: .fill)
+        }, adding: CanonicalFillLayerCodec.propertyValues(for: [.solid(id: layerID, color: color)])))
+    }
+
+    private func boxValues(_ group: CanonicalInstanceAppearance.Group, _ style: CanonicalBoxStyle) -> [String: PropertyValue]? {
+        let ns = DesignBoxStyleCommandRegistry.namespace
+        let prefixes: [String] = group == .borderCorners ? [ns + "border.", ns + "radius."] : [ns + "shadow."]
+        return groupValues(group, dropping: { key in prefixes.contains { key.hasPrefix($0) } },
+                           adding: DesignBoxStyleCommandRegistry.propertyValues(for: style))
+    }
+
+    private func commitRadius() {
+        guard !radiusDraft.isEmpty else { return }
+        guard let radius = DesignStyleNumberText.parse(radiusDraft), radius.isFinite, (0...10_000).contains(radius) else {
+            message = DesignBoxStyleError.invalidValue.localizedDescription; return
+        }
+        let base = presentedBox ?? CanonicalBoxStyle(border: nil, cornerRadius: nil, shadow: nil)
+        commit(.borderCorners, boxValues(.borderCorners, CanonicalBoxStyle(border: base.border, cornerRadius: radius,
+            shadow: base.shadow, shadowEnabled: base.shadowEnabled)))
+    }
+
+    private func commitBorder() {
+        guard !borderDraft.isEmpty else { return }
+        guard let width = DesignStyleNumberText.parse(borderDraft), width.isFinite, (0...10_000).contains(width) else {
+            message = DesignBoxStyleError.invalidValue.localizedDescription; return
+        }
+        let base = presentedBox ?? CanonicalBoxStyle(border: nil, cornerRadius: nil, shadow: nil)
+        let border = CanonicalBorder(color: base.border?.color ?? .init(red: 0, green: 0, blue: 0, alpha: 1),
+                                     width: width, style: base.border?.style ?? .solid)
+        commit(.borderCorners, boxValues(.borderCorners, CanonicalBoxStyle(border: border, cornerRadius: base.cornerRadius,
+            shadow: base.shadow, shadowEnabled: base.shadowEnabled)))
+    }
+
+    private func commitShadow() {
+        guard !shadowDraft.isEmpty else { return }
+        let base = presentedBox ?? CanonicalBoxStyle(border: nil, cornerRadius: nil, shadow: nil)
+        guard let shadow = ShadowInspectorDraftParser.parse(shadowDraft,
+            color: base.shadow?.color ?? .init(red: 0, green: 0, blue: 0, alpha: 0.25)) else {
+            message = DesignBoxStyleError.invalidValue.localizedDescription; return
+        }
+        commit(.shadowEffects, boxValues(.shadowEffects, CanonicalBoxStyle(border: base.border, cornerRadius: base.cornerRadius,
+            shadow: shadow, shadowEnabled: base.shadowEnabled == false ? nil : base.shadowEnabled)))
+    }
+
+    private func clearDrafts() {
+        fillDraft = ""; radiusDraft = ""; borderDraft = ""; shadowDraft = ""
+    }
+}
+
+/// Phase C1: the Properties pane in the owner's fixed order: <Type> →
+/// Position & Size → Layout → Typography → Fill → Border & Corners → Shadow &
+/// Effects → Styles & States → Responsive → Translations. Every control is
+/// the existing view with its drafts, `.id` keys and identifiers.
+private struct PropertiesPaneSections: View {
+    @ObservedObject var state: WorkspaceShellState
+    let reader: ScrollViewProxy
+    @Binding var componentPropertiesExpanded: Bool
+    @ObservedObject var features: FeatureFlagStore = .shared
+
+    private var selectionKey: String { state.selectionState.orderedIDs.map(\.description).joined(separator: ",") }
+    private var showsDesign: Bool { state.selectedComponent == nil }
+    private var hasTextualSelection: Bool { state.selectedCanonicalNodes.contains { $0.kind.isTextual } }
+
+    var body: some View {
+        PropertiesPaneNotices(state: state)
+        if hasTypeContent {
+            InspectorSection(state: state, section: .type, title: typeSectionTitle) { typeContent }
+        }
+        InspectorSection(state: state, section: .positionSize, summary: state.transformGeometrySummary) {
+            positionSizeContent
+        }
+        if state.hasContainerLayoutSelection || (showsDesign && state.hasContentBoxSelection) {
+            InspectorSection(state: state, section: .layout) { layoutContent }
+        }
+        if showsDesign && hasTextualSelection {
+            InspectorSection(state: state, section: .typography) {
+                DesignInspectorFieldsView(state: state, part: .typography).id("design-typography:" + selectionKey)
+            }
+        }
+        if showsDesign {
+            PropertiesAppearanceSections(state: state, selectionKey: selectionKey)
+        } else if state.selectedComponent != nil {
+            // ADR-0168 §B (lane E2U): a copy's own Fill / Border & Corners / Shadow & Effects.
+            ComponentInstanceAppearanceSections(state: state)
+                .id("instance-appearance:" + selectionKey)
+        }
+        InspectorSection(state: state, section: .responsive) { responsiveContent }
+        translationSection
+    }
+
+    private var singleText: DocumentNode? {
+        guard state.selectedCanonicalNodes.count == 1, let node = state.selectedCanonicalNodes.first,
+              node.kind == .text, !state.hasFormInspectorContext else { return nil }
+        return node
+    }
+
+    private var hasTypeContent: Bool {
+        if state.hasMixedPageStructureSelection || state.hasPageNavigationSelection { return false }
+        return state.selectedComponent != nil || state.hasComponentTextInspectorContext
+            || state.selectedPageStructureNode != nil || state.hasFormInspectorContext
+            || state.imageInspectorSelection != nil || singleText != nil || !state.selectedLinkControls.isEmpty
+    }
+
+    private var typeSectionTitle: String {
+        if state.selectedComponent != nil || state.hasComponentTextInspectorContext { return "Component" }
+        if let node = state.selectedPageStructureNode, let role = CanonicalPageFlow.role(node) {
+            switch role {
+            case .header: return "Header"
+            case .footer: return "Footer"
+            case .body: return "Section"
+            }
+        }
+        if state.hasFormInspectorContext { return "Form Field" }
+        return InspectorSectionID.typeSectionTitle(for: state.selectedCanonicalNodes.map(\.kind))
+    }
+
+    @ViewBuilder private var typeContent: some View {
+        if let instance = state.selectedComponent {
+            OrganizedComponentInstanceInspectorView(state: state, instance: instance, reader: reader)
+                .id(state.documentSession.document.id.description + ":" + instance.id.description + ":" +
+                    (CanonicalComponentReference.definitionID(for: instance)?.description ?? "missing"))
+        } else if state.hasComponentTextInspectorContext {
+            ComponentDefinitionPropertiesView(state: state, componentPropertiesExpanded: $componentPropertiesExpanded)
+        } else if let node = state.selectedPageStructureNode {
+            PageStructureInspectorView(state: state, node: node)
+                .id("page-structure-content:" + state.documentSession.document.id.description + node.id.description)
+        } else if state.hasFormInspectorContext {
+            FormInspectorFieldsView(state: state)
+                .id("form-field:" + state.geometryInspectorSelectionKey)
+        } else {
+            CollectionBindingInspectorRows(state: state, mode: .typeSection)
+            if state.imageInspectorSelection != nil {
+                DesignInspectorFieldsView(state: state, part: .image).id("design-image:" + selectionKey)
+            }
+            if let text = singleText { PlainTextInspectorDetails(state: state, node: text) }
+            if !state.selectedLinkControls.isEmpty {
+                ControlInspectorFieldsView(state: state, interactions: false)
+                    .id(selectionKey + InspectorTab.content.rawValue)
+            }
+        }
+    }
+
+    @ViewBuilder private var positionSizeContent: some View {
+        Text(state.transformGeometrySummary)
+            .monospacedDigit()
+            .accessibilityLabel("Selection geometry")
+            .accessibilityValue(state.transformGeometrySummary)
+            .accessibilityIdentifier("inspector.transform.geometry")
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
+            if !state.responsiveLayoutReviewStatus.isEmpty {
+                Text(state.responsiveLayoutReviewStatus).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("inspector.layout.responsiveReview")
+            }
+            SizingInspectorFieldsView(state: state)
+        }
+            .id("sizing:" + state.layoutInspectorViewIdentity)
+        GeometryInspectorFieldsView(state: state)
+            .id("geometry:" + state.layoutInspectorViewIdentity)
+        if !state.hasManagedPageStructureSelection {
+            PositioningInspectorView(state: state)
+                .id("position:" + state.geometryInspectorSelectionKey)
+        } else {
+            Text("Page flow owns positioning. Free/fixed/sticky offsets are inactive while connected; Undo conversion restores the original data.").font(.caption)
+        }
+    }
+
+    @ViewBuilder private var layoutContent: some View {
+        if state.hasContainerLayoutSelection {
+            ContainerLayoutInspectorView(state: state, showFluidValues: showFluidValues)
+                .id("container:" + state.layoutInspectorViewIdentity)
+        }
+        if showsDesign && state.hasContentBoxSelection {
+            DesignInspectorFieldsView(state: state, part: .spacing).id("design-spacing:" + selectionKey)
+        }
+    }
+
+    private func showFluidValues() {
+        if state.isInspectorSectionExpanded(.responsive) {
+            reader.scrollTo("fluid:" + state.fluidValueInspectorIdentity, anchor: .top)
+        } else {
+            state.revealInspectorSection(.responsive)
+        }
+    }
+
+    @ViewBuilder private var responsiveContent: some View {
+        ResponsiveVisibilityInspectorView(state: state)
+            .id("visibility:\(state.geometryInspectorSelectionKey)")
+        if !state.supportedFluidValueTargets.isEmpty {
+            FluidValueInspectorView(state: state)
+                .id("fluid:" + state.fluidValueInspectorIdentity)
+        }
+        ContainerQueryInspectorView(state: state)
+        ValueTraceInspectorView(state: state)
+        CollectionBindingInspectorRows(state: state, mode: .valueSources)
+    }
+
+    @ViewBuilder private var translationSection: some View {
+        if features.isEnabled(.siteLanguages),
+           let target = state.translationInspectorTarget,
+           let localization = state.documentSession.document.localization,
+           let localeID = state.translationInspectorEffectiveLocaleID {
+            InspectorSection(state: state, section: .translations) {
+                // OD-038 part 4b (ADR-0084): rebuilt when the project changes.
+                SiteTranslationInspectorView(state: state, target: target, localization: localization,
+                                             localeID: localeID,
+                                             openingRevision: state.documentSession.document.revision)
+                    .id("translation:\(target.node.id.description):\(localeID.description):\(state.documentSession.document.revision)")
+            }
+        }
+    }
+}
+
+/// Phase C1: Fill → Border & Corners → Shadow & Effects → Styles & States.
+/// Each section hosts its own DesignInspectorFieldsView slice, so each keeps
+/// its own drafts and commit handler.
+private struct PropertiesAppearanceSections: View {
+    @ObservedObject var state: WorkspaceShellState
+    let selectionKey: String
+
+    private var fillLayerCount: Int { state.designInspectorFillLayers().count }
+    private var hasShadow: Bool {
+        if case .single(let style, _) = state.designInspectorBoxStyleValue() { return style.shadow != nil }
+        return false
+    }
+    private var fillSummary: String {
+        switch fillLayerCount {
+        case 0: "None"
+        case 1: "1 layer"
+        default: "\(fillLayerCount) layers"
+        }
+    }
+
+    var body: some View {
+        InspectorSection(state: state, section: .fill, summary: fillSummary, hasAuthoredValues: fillLayerCount > 0) {
+            DesignInspectorFieldsView(state: state, part: .fill).id("design-fill:" + selectionKey)
+        }
+        InspectorSection(state: state, section: .borderCorners) {
+            DesignInspectorFieldsView(state: state, part: .borderCorners).id("design-border:" + selectionKey)
+        }
+        InspectorSection(state: state, section: .shadowEffects, summary: hasShadow ? "Shadow" : nil,
+                         hasAuthoredValues: hasShadow) {
+            DesignInspectorFieldsView(state: state, part: .shadowEffects).id("design-effects:" + selectionKey)
+        }
+        InspectorSection(state: state, section: .stylesStates) {
+            DesignInspectorFieldsView(state: state, part: .stylesStates).id("design-styles:" + selectionKey)
+        }
+    }
+}
+
+/// Phase C1: the committed text summary and Edit Text, moved from the old
+/// Content tab (plainTextDetails). Typography is now a section of this pane.
+private struct PlainTextInspectorDetails: View {
+    @ObservedObject var state: WorkspaceShellState
+    let node: DocumentNode
+
+    var body: some View {
         GroupBox("Text") {
             VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) {
                 Text(node.insertionStringProperty("content.text") ?? "")
@@ -10605,53 +12137,179 @@ private struct InspectorView: View {
                     Button("Edit Text") { _ = state.beginTextEditing(nodeID: node.id, provenance: .pointer) }
                         .disabled(!state.pageEditingIsAvailable)
                         .accessibilityIdentifier("inspector.text.edit")
-                    Button("Typography") { _ = state.selectInspectorTab(.design) }
+                    Button("Typography") { state.revealInspectorSection(.typography) }
                         .accessibilityIdentifier("inspector.text.typography")
                 }
             }
         }
     }
+}
 
-    private var guideAndSnappingDetails: some View {
-        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.controlInset) {
-            Text("Guides & Snapping").font(.headline)
-            Text(state.snappingStatus)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("inspector.snapping.status")
-            HStack {
-                Button("Add H Guide") {
-                    state.addGuide(axis: .horizontal, position: state.viewportState.visibleWorldRect.origin.y + 100, provenance: .accessibility)
-                }
-                .accessibilityLabel("Add horizontal guide")
-                .accessibilityIdentifier("inspector.guide.addHorizontal")
-                Button("Add V Guide") {
-                    state.addGuide(axis: .vertical, position: state.viewportState.visibleWorldRect.origin.x + 100, provenance: .accessibility)
-                }
-                .accessibilityLabel("Add vertical guide")
-                .accessibilityIdentifier("inspector.guide.addVertical")
+/// Phase C1: the component-original properties formerly on the Content tab
+/// (same views, disclosure, identifiers and `.id` key).
+private struct ComponentDefinitionPropertiesView: View {
+    @ObservedObject var state: WorkspaceShellState
+    @Binding var componentPropertiesExpanded: Bool
+
+    private var hasProperties: Bool {
+        !state.componentOrganizationEntries.isEmpty || state.selectedDefinitionText != nil
+            || state.selectedDefinitionVisibilityChild != nil || state.selectedDefinitionChoiceImage != nil
+            || state.selectedDefinitionMediaImage != nil || state.selectedDefinitionActionControl != nil
+            || state.selectedDefinitionSlotContainer != nil
+    }
+
+    private var identity: String {
+        state.selectedDefinitionText != nil
+            ? "component-definition-text:" + state.documentSession.document.id.description + ":" + state.selectionState.orderedIDs.map(\.description).joined(separator: ",")
+            : "component-text:" + state.componentTextInspectorKey
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.toolbarGroupSpacing) {
+            if let text = state.selectedDefinitionText { PlainTextInspectorDetails(state: state, node: text) }
+            if hasProperties {
+                DisclosureGroup("Component Properties", isExpanded: $componentPropertiesExpanded) {
+                    ComponentDefinitionPropertyList(state: state)
+                }.disclosureGroupStyle(SiteForgeInspectorDisclosureStyle(identifier: "component.definition.properties"))
             }
-            .controlSize(.small)
-            if state.selectedGuideID != nil {
-                Text(state.selectedGuideSummary)
-                    .monospacedDigit()
-                    .accessibilityIdentifier("inspector.guide.summary")
-                HStack {
-                    Button("Move +1") { state.moveSelectedGuide(by: 1, provenance: .accessibility) }
-                        .accessibilityLabel("Move selected guide one point")
-                        .accessibilityIdentifier("inspector.guide.move")
-                    Button("Remove") { state.removeSelectedGuide(provenance: .accessibility) }
-                        .accessibilityLabel("Remove selected guide")
-                        .accessibilityIdentifier("inspector.guide.remove")
+        }
+        // Keep discovery state across edits; only value drafts/recovery
+        // capture a new adopted operation identity. Selection or document
+        // replacement still creates a fresh discovery context.
+        .id(identity)
+    }
+}
+
+private struct ComponentDefinitionPropertyList: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    var body: some View {
+        if !state.componentOrganizationEntries.isEmpty {
+            ComponentOrganizationInspectorView(state: state)
+                .id("organization:" + state.componentTextInspectorKey)
+        }
+        if state.selectedDefinitionText != nil {
+            ComponentTextInspectorView(state: state)
+        }
+        if state.selectedDefinitionVisibilityChild != nil {
+            ComponentVisibilityInspectorView(state: state).id("visibility:" + state.componentTextInspectorKey)
+        }
+        if state.selectedDefinitionChoiceImage != nil {
+            ComponentChoiceInspectorView(state: state)
+        }
+        if state.selectedDefinitionMediaImage != nil {
+            ComponentMediaInspectorView(state: state)
+        }
+        if state.selectedDefinitionActionControl != nil { ComponentActionInspectorView(state: state) }
+        if state.selectedDefinitionSlotContainer != nil { ComponentSlotInspectorView(state: state) }
+    }
+}
+
+/// Phase C1: the Interactions pane: Link target, Interactions, Motion,
+/// Overlay & Conditions (moved out of Design › Appearance). With the page
+/// Root selected it shows Page Variables and Page Interactions.
+private struct InteractionsPaneSections: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    private var selectionKey: String { state.selectionState.orderedIDs.map(\.description).joined(separator: ",") }
+    private var selectionIdentityKey: String {
+        state.documentSession.document.id.description + ":" + (state.effectiveSelectedPageID?.description ?? "no-page")
+            + ":" + selectionKey
+    }
+    private var hasLink: Bool { !state.selectedLinkControls.isEmpty }
+    private var hasInteractions: Bool { InteractionInspector.supports(state) }
+    private var hasMotion: Bool { MotionInspector.supports(state) }
+    private var hasOverlay: Bool { RuntimeStateInspector.supportsObjectSection(state) }
+
+    var body: some View {
+        if state.isInspectingPageBackground {
+            InspectorSection(state: state, section: .pageVariables) {
+                RuntimeStateInspector(state: state).id("runtime-state:" + selectionIdentityKey)
+            }
+        } else if !(hasLink || hasInteractions || hasMotion || hasOverlay) {
+            Text("This selection has no links, interactions or motion. Select one Button, Link, Text, Image or container to add them.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("inspector.interactions.none")
+        } else {
+            if hasLink {
+                InspectorSection(state: state, section: .link) {
+                    ControlInspectorFieldsView(state: state, interactions: true)
+                        .id(selectionKey + InspectorTab.interactions.rawValue)
                 }
+            }
+            if hasInteractions {
+                InspectorSection(state: state, section: .interactions) {
+                    InteractionInspector(state: state).id("interactions:" + selectionIdentityKey)
+                }
+            }
+            if hasMotion {
+                InspectorSection(state: state, section: .motion) {
+                    MotionInspector(state: state).id("motion:" + selectionIdentityKey)
+                }
+            }
+            if hasOverlay {
+                InspectorSection(state: state, section: .overlay) {
+                    RuntimeStateInspector(state: state).id("runtime-state:" + selectionIdentityKey)
+                }
+            }
+        }
+    }
+}
+
+/// Phase C1: the Accessibility pane: Element & Role (Semantic HTML moved from
+/// Design), Name & Description or Form Accessibility, and a read-only mirror
+/// of an Image's alternative text (edited in Properties › Image, S2 D6=A).
+private struct AccessibilityPaneSections: View {
+    @ObservedObject var state: WorkspaceShellState
+
+    private var selectionKey: String { state.selectionState.orderedIDs.map(\.description).joined(separator: ",") }
+
+    var body: some View {
+        if state.selectedComponent == nil && !state.isInspectingPageBackground {
+            InspectorSection(state: state, section: .elementRole) {
+                DesignInspectorFieldsView(state: state, part: .semantic).id("design-semantic:" + selectionKey)
+            }
+        }
+        if state.hasFormInspectorContext {
+            InspectorSection(state: state, section: .formAccessibility) {
+                FormAccessibilityInspectorView(state: state)
+                    .id("form-accessibility:" + state.geometryInspectorSelectionKey)
+            }
+        } else {
+            InspectorSection(state: state, section: .nameDescription) {
+                GeneralAccessibilityInspectorView(state: state)
+                    .id("general-accessibility:" + state.geometryInspectorSelectionKey)
+            }
+        }
+        if let image = state.imageInspectorSelection {
+            InspectorSection(state: state, section: .imageText) {
+                ImageTextAccessibilityMirror(state: state, image: image)
+            }
+        }
+    }
+}
+
+private struct ImageTextAccessibilityMirror: View {
+    @ObservedObject var state: WorkspaceShellState
+    let image: ImageInspectorSelection
+
+    private var summary: String {
+        if image.decorative == true { return "Decorative: hidden from assistive technology" }
+        guard let alt = image.altText else { return "Mixed alternative text" }
+        return alt.isEmpty ? "No alternative text" : alt
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
+            Text(summary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Image alternative text")
+                .accessibilityValue(summary)
+                .accessibilityIdentifier("inspector.accessibility.imageText")
+            Button("Edit in Image") { _ = state.selectInspectorTab(.content) }
                 .controlSize(.small)
-            }
-            Toggle("Suppress snapping", isOn: Binding(
-                get: { state.isSnappingSuppressed },
-                set: { state.setSnappingSuppressed($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .accessibilityIdentifier("inspector.snapping.suppress")
+                .help("Alternative text is edited in Properties › Image.")
+                .accessibilityIdentifier("inspector.accessibility.imageText.edit")
         }
     }
 }
@@ -11088,8 +12746,22 @@ private struct FormattingTransferControls: View {
     }
 }
 
+/// Phase C1: which slice of the Design fields one instance renders. Each
+/// Properties/Accessibility section hosts its own instance, so each keeps its
+/// own drafts and its own editCommitRequests handler (a dirty or invalid
+/// draft in any instance still rejects the workspace action). `.all` is the
+/// legacy composition, still used for Page Background.
+private enum DesignInspectorPart: String {
+    case all, image, typography, fill, borderCorners, shadowEffects, stylesStates, spacing, semantic
+
+    var containerIdentifier: String {
+        self == .all || self == .fill ? "inspector.design.fields" : "inspector.design.fields." + rawValue
+    }
+}
+
 private struct DesignInspectorFieldsView: View {
     @ObservedObject var state: WorkspaceShellState
+    let part: DesignInspectorPart
     @State private var activeFillID: FillLayerID?
     @FocusState private var hexFocused: Bool
     @FocusState private var opacityFocused: Bool
@@ -11133,8 +12805,9 @@ private struct DesignInspectorFieldsView: View {
     @State private var creatingToken = false
     @State private var tokenDraftRevision: UInt64 = 0
 
-    init(state: WorkspaceShellState) {
+    init(state: WorkspaceShellState, part: DesignInspectorPart = .all) {
         self.state = state
+        self.part = part
         _tokenTarget = State(initialValue: LocalColorTarget.initialInspectorTarget(
             for: state.selectedCanonicalNodes.map(\.kind)))
     }
@@ -11153,8 +12826,8 @@ private struct DesignInspectorFieldsView: View {
             + ":" + state.selectionState.orderedIDs.map(\.description).joined(separator: ",")
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.controlInset) {
+    /// Phase C1: the legacy composition (`.all`), still used for Page Background.
+    @ViewBuilder private var legacyContent: some View {
             imageControls
             if state.selectedCanonicalNodes.contains(where: { $0.kind.isTextual }) {
                 GroupBox("Essentials") {
@@ -11209,7 +12882,6 @@ private struct DesignInspectorFieldsView: View {
                 .accessibilityIdentifier("inspector.pageBackground.none")
                 Divider()
             }
-            let fill = state.designInspectorFillValue()
             let fillIsApplicable = state.canEditDesignSolidFill
             let fillIsEditable = fillIsApplicable && !state.hasBoundColorTokenSelection
             FastFillInspectorView(state: state, activeID: $activeFillID)
@@ -11226,6 +12898,83 @@ private struct DesignInspectorFieldsView: View {
                 .id("interactions:" + selectionIdentityKey)
             RuntimeStateInspector(state: state)
                 .id("runtime-state:" + selectionIdentityKey)
+            opacityControls
+            fillStatusLines
+            }
+            }
+            imageFillControls
+            if !usesTextColorContext { colorTokenControls.modifier(SiteForgeInspectorSectionSurface()) }
+            FillLayerListInspectorView(state: state, activeFillID: $activeFillID)
+                .disabled(state.hasBoundColorTokenSelection)
+            if !state.isInspectingPageBackground {
+            AdvancedStyleInspectorView(state: state).modifier(SiteForgeInspectorSectionSurface())
+            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) { semanticElementControls }
+                .modifier(SiteForgeInspectorSectionSurface())
+            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) { boxStyleDetails }
+                .modifier(SiteForgeInspectorSectionSurface())
+            }
+    }
+
+    /// Phase C1: one Properties/Accessibility section per instance.
+    @ViewBuilder private var partContent: some View {
+        switch part {
+        case .all: legacyContent
+        case .image:
+            imageControls
+            // R5-F1: this slice's own validation (focal point, alt, stale draft).
+            partValidation
+        case .typography:
+            typographyControls
+            if usesTextColorContext {
+                GroupBox("Text Colors") { colorTokenControls }
+            }
+            // R5-F1: font size/line height/tracking/foreground/token errors of this slice.
+            partValidation
+        case .fill: fillPart
+        case .borderCorners:
+            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.controlInset) { boxStyleControls }
+                .id("inspector.design.boxStyle")
+            partValidation
+        case .shadowEffects:
+            boxShadowControls
+            DecorativeEffectsInspector(state: state)
+                .id("effects:" + selectionIdentityKey)
+            partValidation
+        case .stylesStates:
+            AdvancedStyleInspectorView(state: state)
+        case .spacing:
+            boxSpacingControls
+            partValidation
+        case .semantic:
+            semanticElementControls
+        }
+    }
+
+    /// Phase C1 Fill section: opacity, fast fill, the fill layer list, image
+    /// fill and the fill token in one place.
+    @ViewBuilder private var fillPart: some View {
+        // Measure each row against the pane so an intrinsic native control
+        // cannot enlarge sibling editors beyond the scroll viewport.
+        InspectorColumnsLayout(maximumColumns: 1, spacing: SiteForgeVisualSystem.controlInset) {
+            opacityControls
+            FastFillInspectorView(state: state, activeID: $activeFillID)
+                .id(state.documentSession.document.id.description + (state.effectiveSelectedPageID?.description ?? "") + state.selectionState.orderedIDs.map(\.description).joined())
+            FillLayerListInspectorView(state: state, activeFillID: $activeFillID)
+                .disabled(state.hasBoundColorTokenSelection)
+            imageFillControls
+            if !usesTextColorContext { colorTokenControls }
+            fillStatusLines
+        }
+    }
+
+    @ViewBuilder private var partValidation: some View {
+        if let message {
+            Text(message).font(.caption).foregroundStyle(SiteForgeVisualSystem.danger)
+                .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("inspector.design.validation")
+        }
+    }
+
+    @ViewBuilder private var opacityControls: some View {
             let opacity = state.designInspectorOpacityValue()
             let opacityIsApplicable = !isUnavailable(opacity)
             InspectorField("Opacity (%)") {
@@ -11266,6 +13015,10 @@ private struct DesignInspectorFieldsView: View {
                 context: state.responsiveInspectorEditContext, begin: { state.prepareForWorkspaceAction(.context) },
                 preview: previewOpacitySlider, finish: finishOpacitySlider, cancel: cancelOpacitySlider)
                 .frame(height: 22)
+    }
+
+    @ViewBuilder private var fillStatusLines: some View {
+            let fill = state.designInspectorFillValue()
             Text(state.designInspectorFillLayers().contains { $0.kind == .linearGradient } ? "Authored fill layers" : provenanceText(fill))
                 .font(.caption2).foregroundStyle(.secondary)
                 .accessibilityIdentifier("inspector.design.fillProvenance")
@@ -11285,23 +13038,15 @@ private struct DesignInspectorFieldsView: View {
                 Text("Unbind the color token to edit fill layers.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
-            }
-            }
-            imageFillControls
-            if !usesTextColorContext { colorTokenControls.modifier(SiteForgeInspectorSectionSurface()) }
-            FillLayerListInspectorView(state: state, activeFillID: $activeFillID)
-                .disabled(state.hasBoundColorTokenSelection)
-            if !state.isInspectingPageBackground {
-            AdvancedStyleInspectorView(state: state).modifier(SiteForgeInspectorSectionSurface())
-            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) { semanticElementControls }
-                .modifier(SiteForgeInspectorSectionSurface())
-            VStack(alignment: .leading, spacing: SiteForgeVisualSystem.standardSpacing) { boxStyleDetails }
-                .modifier(SiteForgeInspectorSectionSurface())
-            }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SiteForgeVisualSystem.controlInset) {
+            partContent
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Design appearance")
-        .accessibilityIdentifier("inspector.design.fields")
+        .accessibilityLabel(part == .all ? "Design appearance" : "Design " + part.rawValue)
+        .accessibilityIdentifier(part.containerIdentifier)
         .disabled(state.isInspectingPageBackground && state.pageBackgroundUnavailableReason != nil)
         .onReceive(state.editCommitRequests) { request in
             guard request.isAccepted else { return }
@@ -11358,9 +13103,8 @@ private struct DesignInspectorFieldsView: View {
 
     @ViewBuilder private var colorTokenControls: some View {
         Divider()
-        HStack {
+        InspectorActionLayout {
             Text("Color Tokens").font(.headline)
-            Spacer()
             Button("New Color Token") {
                 editingTokenID = nil; creatingToken = true
                 tokenNameDraft = "New Color"; tokenColorDraft = "#4060A0FF"; darkTokenDraft = ""
@@ -11523,7 +13267,7 @@ private struct DesignInspectorFieldsView: View {
         case .padding: return currentBoxStyle?.padding.map { DesignStyleNumberText.string($0) } ?? ""
         case .shadow:
             guard let shadow = currentBoxStyle?.shadow else { return "" }
-            return String(format: "%.0f, %.0f, %.0f, %.0f", shadow.offsetX, shadow.offsetY, shadow.blur, shadow.spread)
+            return ShadowInspectorDraftParser.text(for: shadow)
         }
     }
     private func legacyText(_ field: LegacyDesignField) -> String {
@@ -11907,10 +13651,10 @@ private struct DesignInspectorFieldsView: View {
               draft.canCommit(in: state.layoutInspectorDraftScope) else {
             message = AuthoringLanguage.staleDraft; return false
         }
-        if draft.hasUnchangedNumericValue {
+        if draft.hasUnchangedStyleNumericValue() {
             opacityEdit = nil; opacityEditContext = nil; return true
         }
-        guard let value = Double(draft.text),
+        guard let value = DesignStyleNumberText.parse(draft.text),
               state.commitDesignOpacity(percent: value, provenance: .focusLoss, expectedContext: context) else {
             message = state.designInspectorFailure?.localizedDescription ?? DesignInspectorError.invalidOpacity.localizedDescription
             return false
@@ -11928,11 +13672,11 @@ private struct DesignInspectorFieldsView: View {
             message = DesignInspectorError.stale.localizedDescription
             return
         }
-        if draft.hasUnchangedNumericValue {
+        if draft.hasUnchangedStyleNumericValue() {
             opacityEdit = nil; opacityEditContext = nil; resetDrafts()
             return
         }
-        guard let value = Double(opacityDraft) else {
+        guard let value = DesignStyleNumberText.parse(opacityDraft) else {
             message = DesignInspectorError.invalidOpacity.localizedDescription
             return
         }
@@ -12108,7 +13852,7 @@ private struct DesignInspectorFieldsView: View {
             .accessibilityLabel("Effective responsive typography")
             .accessibilityValue(state.effectiveTypographySummary)
             .accessibilityIdentifier("inspector.design.typography.effective")
-        Button("Smooth Scaling in Layout…") { _ = state.selectInspectorTab(.layout) }
+        Button("Smooth Scaling…") { state.revealInspectorSection(.responsive) }
             .disabled(!enabled)
             .help("In Smooth scaling, choose Font Size or Line Height. Values change gradually with screen width; exact typography remains the fallback.")
             .accessibilityIdentifier("inspector.design.typography.fluid")
@@ -12281,8 +14025,9 @@ private struct DesignInspectorFieldsView: View {
     private func commitTypographyNumber(_ field: TypographyDraftField, provenance: DesignInspectorProvenance = .keyboard) {
         guard field != .foreground else { return }
         guard let draft = validatedTypographyDraft(field) else { return }
-        if draft.hasUnchangedNumericValue { typographyDrafts.removeValue(forKey: field); return }
-        guard case .success(let number) = GeometryInspectorNumberParser.parse(draft.text), number.isFinite else {
+        if draft.hasUnchangedStyleNumericValue() { typographyDrafts.removeValue(forKey: field); return }
+        // Typography displays POSIX numbers, so it parses with the shared style grammar.
+        guard let number = DesignStyleNumberText.parse(draft.text) else {
             message = TypographyCommandError.invalidValue.localizedDescription; return
         }
         let edit: TypographyEdit = switch field { case .size: .size(number); case .lineHeight: .lineHeight(number); case .tracking: .tracking(number); case .family: .family(draft.text); case .foreground: preconditionFailure("Foreground uses its color parser") }
@@ -12518,25 +14263,21 @@ private struct DesignInspectorFieldsView: View {
             .accessibilityIdentifier(identifier)
     }
 
+    /// Legacy composition (Page Background / `.all`).
     @ViewBuilder private var boxStyleDetails: some View {
+        Text("Spacing & Shadow").font(.headline)
+        boxSpacingControls
+        boxShadowControls
+    }
+
+    /// Phase C1: Clip content (Properties › Layout). OD-167 (lane E2U): the
+    /// Design inner-spacing field and its Add/Reset button are retired; the one
+    /// Inner spacing field is Container Layout's (`inspector.layout.container.padding`).
+    @ViewBuilder private var boxSpacingControls: some View {
         let value = state.designInspectorBoxStyleValue()
         let style: CanonicalBoxStyle? = if case .single(let style, _) = value { style } else { nil }
         let enabled: Bool = if case .single = value { true } else { false }
-        Text("Spacing & Shadow").font(.headline)
         if state.hasContentBoxSelection {
-            HStack(spacing: SiteForgeVisualSystem.controlInset) {
-                Text(AuthoringLanguage.innerSpacing).fixedSize()
-                TextField("Inner spacing", text: legacyDraftBinding(.padding))
-                    .textFieldStyle(.roundedBorder).focusedValue(\.siteforgeNativeTextEditor, true).focused($paddingFocused).disabled(!enabled)
-                    .onSubmit { commitPadding() }
-                    .onChange(of: paddingFocused) { old, current in if old && !current { commitPadding(provenance: .focusLoss) } }
-                    .accessibilityLabel("Inner spacing on all sides in points")
-                    .accessibilityIdentifier("inspector.design.contentPadding")
-                Button(style?.padding == nil ? "Add" : "Reset") {
-                    _ = state.commitDesignBoxStyle(.padding(style?.padding == nil ? 24 : nil), operation: "content padding", provenance: .picker)
-                    resetDrafts()
-                }.disabled(!enabled).accessibilityIdentifier("inspector.design.contentPaddingToggle")
-            }
             Toggle("Clip content", isOn: Binding(
                 get: { style?.clipsContent ?? false },
                 set: { _ = state.commitDesignBoxStyle(.clipsContent($0), operation: "clip content", provenance: .accessibility) }
@@ -12546,6 +14287,13 @@ private struct DesignInspectorFieldsView: View {
             .accessibilityHint("Clip child content to the selected Frame or Section bounds.")
             .accessibilityIdentifier("inspector.design.clipContent")
         }
+    }
+
+    /// Phase C1: shadow (Properties › Shadow & Effects).
+    @ViewBuilder private var boxShadowControls: some View {
+        let value = state.designInspectorBoxStyleValue()
+        let style: CanonicalBoxStyle? = if case .single(let style, _) = value { style } else { nil }
+        let enabled: Bool = if case .single = value { true } else { false }
         DesignColorEditor(state: state,
             color: style?.shadow?.color ?? .init(red: 0, green: 0, blue: 0, alpha: 0.25),
             isEnabled: enabled && !state.hasBoundColorTokenSelection(target: .outerShadow),
@@ -12638,7 +14386,7 @@ private struct DesignInspectorFieldsView: View {
 
     private func commitBorder(_ style: CanonicalBoxStyle?, provenance: DesignInspectorProvenance = .keyboard) {
         guard validatedLegacyDraft(.borderWidth) != nil else { return }
-        guard let width = Double(borderWidthDraft), width.isFinite, (0...100).contains(width) else { message = DesignBoxStyleError.invalidValue.localizedDescription; return }
+        guard let width = DesignStyleNumberText.parse(borderWidthDraft), (0...100).contains(width) else { message = DesignBoxStyleError.invalidValue.localizedDescription; return }
         let border = CanonicalBorder(color: style?.border?.color ?? .init(red: 0.18, green: 0.20, blue: 0.24, alpha: 1), width: width, style: style?.border?.style ?? .solid)
         guard state.commitDesignBoxStyle(.border(border), operation: "border", provenance: provenance) else { message = state.lastDesignInspectorAnnouncement; return }
         legacyDrafts[.borderWidth] = nil
@@ -12647,7 +14395,7 @@ private struct DesignInspectorFieldsView: View {
 
     private func commitRadius(provenance: DesignInspectorProvenance = .keyboard) {
         guard validatedLegacyDraft(.radius) != nil else { return }
-        guard let radius = Double(radiusDraft), radius.isFinite, (0...10_000).contains(radius) else { message = DesignBoxStyleError.invalidValue.localizedDescription; return }
+        guard let radius = DesignStyleNumberText.parse(radiusDraft), (0...10_000).contains(radius) else { message = DesignBoxStyleError.invalidValue.localizedDescription; return }
         guard state.commitDesignBoxStyle(.cornerRadius(radius), operation: "corner radius", provenance: provenance) else { message = state.lastDesignInspectorAnnouncement; return }
         legacyDrafts[.radius] = nil
         resetDrafts()
@@ -12655,7 +14403,7 @@ private struct DesignInspectorFieldsView: View {
 
     private func commitPadding(provenance: DesignInspectorProvenance = .keyboard) {
         guard validatedLegacyDraft(.padding) != nil else { return }
-        guard let padding = Double(paddingDraft), padding.isFinite, (0...10_000).contains(padding) else {
+        guard let padding = DesignStyleNumberText.parse(paddingDraft), (0...10_000).contains(padding) else {
             message = DesignBoxStyleError.invalidValue.localizedDescription; return
         }
         guard state.commitDesignBoxStyle(.padding(padding), operation: "content padding", provenance: provenance) else {
@@ -13261,15 +15009,8 @@ private struct GeometryInspectorFieldsView: View {
                 fieldRow(field)
             }
             }
-            HStack(spacing: SiteForgeVisualSystem.controlInset) {
-                Text(AuthoringLanguage.screenSize)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(state.viewportPreset.title)
-                    .font(.caption.weight(.semibold))
-                    .accessibilityIdentifier("inspector.layout.breakpoint")
-            }
+            // Phase C1: the screen size is the scope header's breakpoint chip
+            // (InspectorBreakpointChip keeps `inspector.layout.breakpoint`).
             if state.viewportPreset != .desktop {
                 Button("Use inherited size and position") {
                     _ = state.resetGeometryOverrides(provenance: .pointer)
@@ -13347,7 +15088,7 @@ private struct GeometryInspectorFieldsView: View {
                 .accessibilityLabel("\(field.title) geometry")
                 .accessibilityValue(accessibilityValue(for: value, field: field))
                 .accessibilityHint(availability.disabledReason ?? "Enter a finite value and press Return to commit, or +=10 or -=10 to change each selected object from its own value. Escape restores the committed value.")
-                .help("Enter a value, or +=10 / -=10 to change each selected object by that amount.")
+                .help(availability.disabledReason ?? "Enter a value, or +=10 / -=10 to change each selected object by that amount.")
                 .accessibilityIdentifier("inspector.layout.\(field.rawValue)")
             provenanceLabel(for: value, field: field)
         }
@@ -13866,22 +15607,15 @@ private struct ContainerLayoutInspectorView: View {
                 EmptyView()
             } else {
                 VStack(alignment: .leading, spacing: SiteForgeVisualSystem.microSpacing) {
-                    // Four intrinsic-width segments must not compress the label
-                    // into a column at the supported compact Inspector width.
                     Text("Alignment")
                         .fixedSize(horizontal: true, vertical: false)
                         .accessibilityIdentifier("inspector.layout.container.alignment.label")
-                    Picker("Alignment", selection: alignmentBinding(selection)) {
-                        ForEach(ContainerLayoutAlignment.allCases, id: \.self) { alignment in
-                            Text(alignment.rawValue.capitalized).tag(alignment as ContainerLayoutAlignment?)
-                        }
+                    ViewThatFits(in: .horizontal) {
+                        alignmentPicker(selection, isEnabled: availability.isEnabled)
+                            .pickerStyle(.segmented)
+                        alignmentPicker(selection, isEnabled: availability.isEnabled)
+                            .pickerStyle(.menu)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .accessibilityLabel("Stack cross-axis alignment")
-                    .disabled(!availability.isEnabled)
-                    .accessibilityValue(accessibilityValue(selection, field: .alignment))
-                    .accessibilityIdentifier("inspector.layout.container.alignment")
                     HStack {
                         subsetLabel(selection)
                         Spacer()
@@ -13896,6 +15630,19 @@ private struct ContainerLayoutInspectorView: View {
                 }
             }
         }
+    }
+
+    private func alignmentPicker(_ selection: ContainerLayoutInspectorValue, isEnabled: Bool) -> some View {
+        Picker("Alignment", selection: alignmentBinding(selection)) {
+            ForEach(ContainerLayoutAlignment.allCases, id: \.self) { alignment in
+                Text(alignment.rawValue.capitalized).tag(alignment as ContainerLayoutAlignment?)
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel("Stack cross-axis alignment")
+        .disabled(!isEnabled)
+        .accessibilityValue(accessibilityValue(selection, field: .alignment))
+        .accessibilityIdentifier("inspector.layout.container.alignment")
     }
 
     private func numericBinding(_ field: ContainerLayoutField, selection: ContainerLayoutInspectorValue) -> Binding<String> {
@@ -14186,6 +15933,14 @@ private struct StatusBarView: View {
                 Label(state.transformStatus, systemImage: "arrow.up.left.and.arrow.down.right")
                     .accessibilityIdentifier("status.transform")
             }
+            // R16-F1 / R19-F2: why the last canvas drag could not move or resize.
+            if let refusal = state.canvasPointerRefusal {
+                Divider().frame(height: 14)
+                Label(refusal, systemImage: "hand.raised")
+                    .lineLimit(1)
+                    .help(refusal)
+                    .accessibilityIdentifier("status.transform.refusal")
+            }
             if state.textEditingSession.phase != .inactive {
                 Divider().frame(height: 14)
                 Label(state.textEditingStatus, systemImage: "character.cursor.ibeam")
@@ -14421,6 +16176,10 @@ private struct WorkspaceProjectSheets: ViewModifier {
             .sheet(isPresented: $state.isComponentLibrariesPresented) {
                 ComponentLibrariesSheet(state: state)
             }
+            // OD-130 (ADR-0170): File > Import Assets… (lane E1S sheet).
+            .sheet(item: $state.assetImportRequest) { request in
+                AssetImportSheet(state: state, request: request)
+            }
     }
 }
 
@@ -14460,7 +16219,8 @@ private struct MigrationDetailsSheet: View {
                 Text(report.summary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("migration.details.summary")
-                MigrationStepList(lines: report.stepLines)
+                // OD-167: the steps followed by the values the upgrade could not keep.
+                MigrationStepList(lines: report.detailLines)
             }
             if let notice = lifecycle.migrationNotice {
                 Text(notice).font(.caption).foregroundStyle(.secondary)
@@ -14600,6 +16360,72 @@ private struct LocalPreviewView: View {
 /// edits a draft checked live by `CanonicalLocalization.issues`; Apply commits
 /// the draft, with the translation edits it implies, as one undoable change
 /// after saying how many translations it removes. Cancel discards the draft.
+/// SF-1007-004: a non-blocking note in a Languages row, read as one element.
+private struct SiteLanguageRouteCollisionNote: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        // R5/U1: a non-blocking notice, styled like the app's other warnings:
+        // the triangle in the standard warning color, the text in `color`
+        // (the label color; blocking language issues stay red).
+        Label {
+            Text(text)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(SiteForgeVisualSystem.warning)
+        }
+        .font(.caption)
+        .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Warning: " + text)
+    }
+}
+
+/// OD-091 (ADR-0167, lane E3U): read-only sample of the built-in date and
+/// number formats a language's pages use, e.g. "Formatted for German:
+/// 1. Dezember 2026 · 1.234,50"; codes without built-in formats say English is used.
+private struct SiteLanguageFormatSample: View {
+    let name: String
+    let code: String
+    let color: Color
+
+    var body: some View {
+        let sample = SiteValueFormats.sample(forLanguage: code)
+        let note: String = sample.isBuiltIn ? "" : " · " + SiteValueFormats.unsupportedNote
+        let text: String = "Formatted for \(name): \(sample.text)\(note)"
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(color)
+            .lineLimit(2)
+            .truncationMode(.tail)
+            .help("Dates (formatDate) and numbers (format, formatNumber) in collection pages in this language look like this.")
+            .accessibilityLabel(text)
+    }
+}
+
+/// OD-091 (lane E3U): where an expression uses formatDate, format or
+/// formatNumber, says which formats apply. The first-item preview is always
+/// in English formats; published pages use each language's built-in formats.
+private struct ExpressionFormattingNote: View {
+    let source: String
+    let isLocalized: Bool
+    let color: Color
+
+    private var usesFormatting: Bool {
+        ["formatDate(", "formatNumber(", "format("].contains { source.contains($0) }
+    }
+
+    var body: some View {
+        if usesFormatting {
+            Text(isLocalized
+                 ? "Dates and numbers are formatted for each language on its pages (samples in Languages); this preview uses English formats."
+                 : "Dates and numbers use English formats.")
+                .font(.caption).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 private struct SiteLanguagesEditorView: View {
     @ObservedObject var state: WorkspaceShellState
     @State private var draft: SiteLocalization?
@@ -14696,6 +16522,7 @@ private struct SiteLanguagesEditorView: View {
         let implied = SiteTextDirection.implied(byCode: locale.code)
         let missing = !isDefault && saved?.locale(locale.id) != nil ? report.missingCount(locale.id) : 0
         let address = isDefault ? "Default · site root" : "/" + SiteLocaleCode.routeSegment(locale.code) + "/"
+        let collisions = routeCollisions(locale, in: localization)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 TextField("Name", text: localeBinding(locale.id, \.name, fallback: locale.name))
@@ -14737,9 +16564,11 @@ private struct SiteLanguagesEditorView: View {
                         .foregroundStyle(palette.quiet)
                         .accessibilityIdentifier("languages.\(key).missing")
                 }
+                SiteLanguageFormatSample(name: locale.name, code: locale.code, color: palette.quiet)
+                    .accessibilityIdentifier("languages.\(key).formats")
                 Spacer(minLength: 0)
                 if !isDefault {
-                    Button("Make Default") { change { try SiteLocalizationEditing.makeDefault(locale.id, in: &$0) } }
+                    Button("Make Default") { makeDefault(locale) }
                         .buttonStyle(SiteForgeChromeButtonStyle(palette: palette))
                         .help("Serve this language at the site's own addresses. Its translations become the elements' own content; nothing is lost.")
                         .accessibilityLabel("Make \(locale.name) the default language")
@@ -14757,6 +16586,11 @@ private struct SiteLanguagesEditorView: View {
                     .foregroundStyle(palette.danger)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("languages.\(key).issue")
+            }
+            if !collisions.isEmpty {
+                SiteLanguageRouteCollisionNote(
+                    text: Self.routeCollisionMessage(collisions, locale: locale), color: palette.text)
+                    .accessibilityIdentifier("languages.\(key).routeCollision")
             }
         }
         .padding(.horizontal, 10)
@@ -14789,7 +16623,8 @@ private struct SiteLanguagesEditorView: View {
             let issueText = issues.first.map { "SF-1007-004: \($0.message)" }
             let removalText = !isUnchanged && droppedCount > 0
                 ? "Applying removes \(droppedCount) translation(s); Undo restores them." : nil
-            let status = !message.isEmpty ? message : (issueText ?? removalText ?? state.languagesStatus)
+            let collisionText = draft.flatMap { routeCollisionSummary($0) }
+            let status = !message.isEmpty ? message : (issueText ?? removalText ?? collisionText ?? state.languagesStatus)
             if !status.isEmpty {
                 Text(status).font(.callout)
                     .foregroundStyle(message.isEmpty && issueText == nil ? palette.quiet : palette.danger)
@@ -14847,13 +16682,49 @@ private struct SiteLanguagesEditorView: View {
         }
     }
 
+    /// SF-1007-004: collections whose item pages would be written inside a draft
+    /// language's address. Shown before Apply; non-blocking, like the
+    /// Collections editor's `.languageRouteCollision` finding.
+    private func routeCollisions(_ locale: SiteLocale, in localization: SiteLocalization) -> [ContentCollection] {
+        CollectionTemplates.collectionsInsideLanguageAddress(locale, of: localization, in: state.documentSession.document)
+    }
+
+    static func routeCollisionMessage(_ collisions: [ContentCollection], locale: SiteLocale) -> String {
+        CollectionTemplates.languageAddressCollisionMessage(collisions, segment: SiteLocaleCode.routeSegment(locale.code))
+    }
+
+    private func routeCollisionSummary(_ localization: SiteLocalization) -> String? {
+        guard let locale = localization.locales.first(where: { !routeCollisions($0, in: localization).isEmpty }) else { return nil }
+        return "Item pages of a collection would be written inside \(locale.name)'s address. See its row."
+    }
+
+    private func announceRouteCollision(_ added: SiteLocale, in localization: SiteLocalization) {
+        let collisions = routeCollisions(added, in: localization)
+        guard !collisions.isEmpty else { return }
+        let text = Self.routeCollisionMessage(collisions, locale: added)
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    /// R5-F7 (SF-1007-004): Make Default moves the previous default language
+    /// into its own address folder, which can put a collection's item pages
+    /// inside it. Announce that the way adding a language does.
+    private func makeDefault(_ locale: SiteLocale) {
+        let previousDefaultID = draft?.defaultLocaleID
+        change { try SiteLocalizationEditing.makeDefault(locale.id, in: &$0) }
+        guard message.isEmpty, let record = draft, let previousDefaultID, previousDefaultID != locale.id,
+              let previous = record.locale(previousDefaultID) else { return }
+        announceRouteCollision(previous, in: record)
+    }
+
     private func addLanguage() {
         guard !newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         do {
             if var record = draft {
                 guard record.locales.count < SiteLocalization.maximumLocales else { return }
-                try SiteLocalizationEditing.addLocale(code: newCode, to: &record)
+                let added = try SiteLocalizationEditing.addLocale(code: newCode, to: &record)
                 draft = record
+                announceRouteCollision(added, in: record)
             } else {
                 draft = try SiteLocalizationEditing.start(code: newCode)
             }
@@ -15184,9 +17055,10 @@ private struct StaticBuildDiagnosticsView: View {
             panel.allowedContentTypes = [.zip]
         }
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        let exists = FileManager.default.fileExists(atPath: destination.path)
-        state.writeStaticBuild(to: destination, replacingExisting: exists, expectedCompilation: compilation,
-                               target: target)
+        // SF-1206-004, SF-1209-004: bind the confirmed replacement to the item present now.
+        let approved = StaticExportDestinationIdentity.current(at: destination)
+        state.writeStaticBuild(to: destination, replacingExisting: approved != nil, expectedCompilation: compilation,
+                               target: target, approvedDestination: approved)
     }
 
 }
@@ -15332,7 +17204,7 @@ private struct StaticBuildOutputFilesBox: View {
                                     .lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 8)
                                 if row.exceedsBudget {
-                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(SiteForgeVisualSystem.warning)
                                 }
                                 Text(row.sizeLabel).font(.caption).monospacedDigit()
                                 Text(row.cacheLabel).font(.caption).foregroundStyle(.secondary)
@@ -15598,7 +17470,7 @@ private struct ClipboardComponentTransferPreflightView: View {
         switch resolution {
         case .imported: .accentColor
         case .reused: .secondary
-        case .renamed: .orange
+        case .renamed: SiteForgeVisualSystem.warning
         }
     }
 }
@@ -15911,7 +17783,7 @@ private struct LocalPreviewObject: View {
                     Image(nsImage: image).resizable().interpolation(object.imageIsPixelated == true ? .none : .high).aspectRatio(contentMode: object.imageFitMode == .fill ? .fill : .fit)
                 } else {
                     Text("Missing image resource")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(Color(nsColor: SiteForgeVisualSystem.paperSecondaryInkNSColor))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -15968,7 +17840,7 @@ private struct LocalPreviewObject: View {
             // in a dark native window. Only authored fills may paint one.
             Color.clear
         } else {
-            Color(nsColor: .controlBackgroundColor)
+            Color(nsColor: SiteForgeVisualSystem.paperPlaceholderSurfaceNSColor)
         }
     }
 }
@@ -16175,6 +18047,8 @@ struct SiteForgeCommands: Commands {
     @ObservedObject private var features = FeatureFlagStore.shared
     @FocusedObject private var state: WorkspaceShellState?
     @FocusedObject private var launchExperience: LaunchExperienceController?
+    /// U5: View > Object Outlines; the canvas reads the same preference.
+    @AppStorage(CanvasObjectOutlinePreference.storageKey) private var showsObjectOutlines = true
 
     private var commandState: WorkspaceShellState? {
         // Menu tracking and native Inspector controls can leave SwiftUI's
@@ -16260,20 +18134,11 @@ struct SiteForgeCommands: Commands {
         }
 
         CommandGroup(replacing: .saveItem) {
-            Button("Site & Page Settings…") { commandState?.presentWebsiteSettings() }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.websiteSettingsIdentity == nil)
-            Button("Collections…") { commandState?.presentCollectionsEditor() }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canEditCollections != true)
-            Button("Project Fonts…") { commandState?.presentProjectFonts() }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canManageProjectFonts != true)
-            Button("Video & Audio…") { commandState?.presentProjectMedia() }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canManageProjectMedia != true)
-            Button("Recolor Selected SVG…") { commandState?.presentSVGRecolor() }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canRecolorSVG() != true)
-            if features.isEnabled(.siteLanguages) {
-                Button("Languages…") { commandState?.presentLanguagesEditor() }
-                    .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canEditLanguages != true)
-            }
+            // ADR-0166 (lane E1U): the site-wide sheets come from the command
+            // registry; titles, order and feature flags are unchanged and they
+            // stay in the File group (D-REG-a A).
+            WorkspaceFileMenuItems(state: commandState, features: features, group: 0,
+                                   isWindowReady: launchExperience?.isWorkspaceVisible == true)
             Divider()
             Button("Save") {
                 // Resolve at the native menu action boundary. SwiftUI can
@@ -16300,21 +18165,11 @@ struct SiteForgeCommands: Commands {
                 Task { _ = await state.lifecycle.requestRevert() }
             }
                 .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.lifecycle.canRevert != true)
-            Button("Project Upgrade Details…") { commandState?.lifecycle.isMigrationDetailsPresented = true }
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.lifecycle.migrationReport == nil)
+            WorkspaceFileMenuItems(state: commandState, features: features, group: 1,
+                                   isWindowReady: launchExperience?.isWorkspaceVisible == true)
             Divider()
-            if features.isEnabled(.namedSnapshots) {
-                Button("Snapshots…") { commandState?.presentSnapshots() }
-                    .disabled(launchExperience?.isWorkspaceVisible != true || commandState?.canManageSnapshots != true)
-            }
-            if features.isEnabled(.versionComparison) {
-                Button("Compare Versions…") { commandState?.presentProjectComparison() }
-                    .disabled(launchExperience?.isWorkspaceVisible != true || commandState == nil)
-            }
-            if features.isEnabled(.componentLibraries) {
-                Button("Component Libraries…") { commandState?.presentComponentLibraries() }
-                    .disabled(launchExperience?.isWorkspaceVisible != true || commandState == nil)
-            }
+            WorkspaceFileMenuItems(state: commandState, features: features, group: 2,
+                                   isWindowReady: launchExperience?.isWorkspaceVisible == true)
         }
         CommandGroup(replacing: .undoRedo) {
             Button("Undo") {
@@ -16331,9 +18186,8 @@ struct SiteForgeCommands: Commands {
                 .disabled(launchExperience?.isWorkspaceVisible != true || (!nativeTextResponderIsActive && commandState?.canRedo != true))
             Divider()
             // SF-0307-006: the history list, also opened by the status-bar History button.
-            Button("Show History…") { commandState?.presentHistoryList() }
-                .keyboardShortcut("y", modifiers: .command)
-                .disabled(launchExperience?.isWorkspaceVisible != true || commandState == nil)
+            RegistryMenuButton(id: .showHistory, state: commandState,
+                               isWindowReady: launchExperience?.isWorkspaceVisible == true)
         }
 
         CommandGroup(replacing: .pasteboard) {
@@ -16483,14 +18337,15 @@ struct SiteForgeCommands: Commands {
         }
 
         CommandMenu("Page") {
-            Button("New Page…") { commandState?.presentPageEditor(.create) }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(commandState?.pageEditingIsAvailable != true)
+            RegistryMenuButton(id: .newPage, state: commandState)
             if let state = commandState,
                let page = state.pages.first(where: { $0.id == state.effectiveSelectedPageID }) {
                 PageActionButtons(state: state, page: page)
                     .disabled(!state.pageEditingIsAvailable)
             }
+            // ADR-0165 / ADR-0166 (lane E1U): Header and Footer submenus.
+            Divider()
+            WorkspaceSiteChromeMenus(state: commandState)
         }
 
         CommandMenu("Component") {
@@ -16555,6 +18410,10 @@ struct SiteForgeCommands: Commands {
                 commandState?.performSelectionCommand(.clear, provenance: .menu)
             }
             .disabled(commandState?.selectionAvailability(.clear).isEnabled != true)
+            // ADR-0166 (lane E1U): Rename Layer…, Lock/Unlock, Select Parent (C4 layer
+            // commands; no menu-bar shortcut, D-REG-b A).
+            Divider()
+            WorkspaceLayerMenuItems(state: commandState, textFocusIsActive: nativeTextResponderIsActive)
         }
 
         supplementaryAndViewportCommands
@@ -16588,6 +18447,11 @@ struct SiteForgeCommands: Commands {
                 get: { state?.isWorldGridVisible ?? true },
                 set: { state?.isWorldGridVisible = $0 }
             ))
+            // U5: editor-only outlines of unselected objects (app preference).
+            Toggle("Object Outlines", isOn: $showsObjectOutlines)
+                .accessibilityIdentifier("menu.view.objectOutlines")
+            // OD-090 part 1b / ADR-0166: the canvas bar's Mirror Layout as a View command.
+            WorkspaceMirrorLayoutToggle(state: state)
             Divider()
             // Off while text input has focus so Option-arrows keep moving by
             // word/paragraph there (ViewportPanCommandPolicy).
@@ -16604,22 +18468,15 @@ struct SiteForgeCommands: Commands {
                 .keyboardShortcut(.downArrow, modifiers: .option)
                 .disabled(!viewportPanMenuIsEnabled)
             Divider()
-            Button("Move Selection Right 1 px") {
-                state?.performTransform(
-                    .move(delta: .init(dx: 1, dy: 0), constraint: .horizontal),
-                    provenance: .menu
-                )
-            }
             // Control-arrows are macOS Mission Control defaults (Control-Right
             // is "Move right a space") and never reach the app. On the focused
             // canvas plain arrows nudge 1 px and Shift-arrows 10 px; Option-arrows
-            // pan, so the menu uses Option-Command, which macOS and the text
-            // system leave free. Off during inline text editing, where the key
-            // now reaches the app and must not move the object being edited.
-            .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-            .disabled(state?.textEditingSession.isActive == true || state?.transformAvailability(
-                .move(delta: .init(dx: 1, dy: 0), constraint: .horizontal)
-            ).isEnabled != true)
+            // pan, so the menu uses Option-Command (Shift-Option-Command for 10 px,
+            // ADR-0014 V20 amendment), which macOS and the text system leave free.
+            // ADR-0166: the eight nudges come from the command registry; they are
+            // off while inline text editing or a text field has focus, where the
+            // key must not move the object.
+            WorkspaceNudgeMenuItems(state: state, textFocusIsActive: nativeTextResponderIsActive)
             Button("Increase Selection Width 1 px") {
                 state?.performTransform(
                     .resize(
@@ -16732,6 +18589,8 @@ private struct NativeCanvasViewport: NSViewRepresentable {
     @ObservedObject var state: WorkspaceShellState
     let isKeyboardFocused: Bool
     let onTabTraversal: (ShellFocusDirection) -> Void
+    /// U5: View > Object Outlines, an application view preference (default on).
+    @AppStorage(CanvasObjectOutlinePreference.storageKey) private var showsObjectOutlines = true
 
     func makeNSView(context: Context) -> NativeCanvasViewportView {
         let view = NativeCanvasViewportView()
@@ -16740,21 +18599,10 @@ private struct NativeCanvasViewport: NSViewRepresentable {
     }
 
     func updateNSView(_ view: NativeCanvasViewportView, context: Context) {
+        // `configure` already assigns every presentation input once. A second
+        // pass re-ran each didSet (plan adoption, overlay and accessibility
+        // rebuilds) on every SwiftUI update, including each drag tick (U2).
         configure(view)
-        view.viewportState = state.viewportState
-        view.renderPlan = state.canvasRenderPlan
-        view.selectionOverlayPlan = state.selectionOverlayPlan
-        view.selectionMarqueePresentation = state.selectionMarqueePresentation
-        view.insertionPreviewOverlay = state.insertionPreviewOverlay
-        view.transformOverlays = state.transformOverlays
-        view.authoredGuides = state.activeGuides
-        view.guidePreview = state.guidePreview
-        view.snapResolution = state.snapResolution
-        view.selectedGuideID = state.selectedGuideID
-        view.isWorldGridVisible = state.isWorldGridVisible
-        view.worldGridSpacing = state.worldGridSpacing
-        view.artboardTitle = state.artboardTitle
-        view.textEditingPresentation = state.textEditingPresentation
         view.accessibilityViewportValue = state.viewportAccessibilityValue
         view.needsDisplay = true
         view.updateKeyboardFocusRequest(
@@ -16778,6 +18626,8 @@ private struct NativeCanvasViewport: NSViewRepresentable {
         view.worldGridSpacing = state.worldGridSpacing
         view.artboardTitle = state.artboardTitle
         view.textEditingPresentation = state.textEditingPresentation
+        view.showsObjectOutlines = showsObjectOutlines
+        view.collectionBindingChips = state.collectionBindingChipTexts
         view.onInteraction = { state.noteCanvasInteraction() }
         view.onPointerSelectionStart = { point, modifier in
             state.beginCanvasSelectionGesture(point, modifier: modifier)
@@ -16796,10 +18646,17 @@ private struct NativeCanvasViewport: NSViewRepresentable {
         }
         view.onPointerTransformCommit = { state.commitPointerTransform() }
         view.onPointerTransformCancel = { state.cancelTransform() }
+        view.onRefusedPointerDrag = { point in state.explainRefusedPointerDrag(to: point) }
+        view.onRefusedPointerRelease = { state.endRefusedPointerPress() }
         view.onKeyboardMove = { delta in
             let constraint: TransformAxisConstraint = delta.dx == 0 ? .vertical : .horizontal
             let operation = TransformOperation.move(delta: delta, constraint: constraint)
-            guard state.transformAvailability(operation).isEnabled else { return false }
+            // Owner 2026-12-01 1:43 PM (lane PB2M): a nudge of an object its
+            // container lays out is refused aloud and the key is handled, so
+            // it does not fall through to panning the canvas.
+            guard state.transformAvailability(operation).isEnabled else {
+                return state.refuseContainerLaidOutTransform(operation)
+            }
             let revision = state.documentSession.document.revision
             state.performTransform(operation, provenance: .keyboard)
             return state.documentSession.document.revision != revision
@@ -16920,24 +18777,28 @@ enum CanvasAuthoredTextLayerFactory {
     /// viewport. Keeping opacity on this production object (instead of only
     /// on tiled surfaces) ensures glyphs and their authored object share one
     /// compositing contract.
+    /// `inheritedOpacity` (OD-157): the opacity of the page-flow container
+    /// groups around the text (`CanvasGroupOpacityPlan.inheritedOpacity`).
     static func makeLayer(
         for object: CanvasRenderObject,
         viewport: CanvasViewportState,
-        contentsScale: CGFloat
+        contentsScale: CGFloat,
+        inheritedOpacity: Double = 1
     ) -> CATextLayer? {
         guard let origin = try? viewport.transform.worldToViewport(object.frame.origin) else { return nil }
         return makeLayer(for: object,
             viewportObjectRect: CGRect(x: origin.x, y: origin.y,
                 width: object.frame.size.width * viewport.zoom.value,
                 height: object.frame.size.height * viewport.zoom.value),
-            zoom: viewport.zoom.value, contentsScale: contentsScale)
+            zoom: viewport.zoom.value, contentsScale: contentsScale, inheritedOpacity: inheritedOpacity)
     }
 
     static func makeLayer(
         for object: CanvasRenderObject,
         viewportObjectRect: CGRect,
         zoom: Double,
-        contentsScale: CGFloat
+        contentsScale: CGFloat,
+        inheritedOpacity: Double = 1
     ) -> CATextLayer? {
         guard object.plainText != nil,
               object.isVisible,
@@ -16981,7 +18842,8 @@ enum CanvasAuthoredTextLayerFactory {
         layer.font = layout.font
         layer.fontSize = layout.fontSize
         layer.foregroundColor = foreground.cgColor
-        layer.opacity = Float(object.opacity)
+        let groups = inheritedOpacity.isFinite ? min(1, max(0, inheritedOpacity)) : 1
+        layer.opacity = Float(object.opacity * groups)
         layer.alignmentMode = switch layout.alignment { case .center: .center; case .right: .right; default: .left }
         layer.truncationMode = .end
         layer.isWrapped = true
@@ -16990,49 +18852,148 @@ enum CanvasAuthoredTextLayerFactory {
     }
 }
 
+/// U5: editor-only object outlines are an application view preference, not
+/// document state. On by default; View > Object Outlines turns them off.
+enum CanvasObjectOutlinePreference {
+    static let storageKey = "SiteForge.application.canvas.objectOutlinesVisible.v1"
+}
+
+/// SF-0407-003/006 (U5): outline geometry for unselected authored objects in
+/// one raster viewport. Containers and text/link boxes get separate paths
+/// (solid and dashed). Rects are inset by half a point so the whole 1-pt
+/// stroke lies inside the object instead of being half clipped.
+@MainActor
+enum CanvasObjectOutlinePlanner {
+    static func paths(
+        for objects: [CanvasRenderObject],
+        viewport: CanvasViewportState,
+        excluding excluded: Set<NodeID>
+    ) -> (containers: CGPath, text: CGPath) {
+        let zoom = viewport.zoom.value
+        let transform = viewport.transform
+        func viewportRect(_ world: WorldRect) -> CGRect? {
+            guard let origin = try? transform.worldToViewport(world.origin) else { return nil }
+            return CGRect(x: origin.x, y: origin.y,
+                          width: world.size.width * zoom, height: world.size.height * zoom)
+        }
+        // Objects under a live transform drop their outline together with
+        // their descendants, so no outline is left at the pre-drag frame.
+        var parents: [NodeID: NodeID] = [:]
+        if !excluded.isEmpty {
+            for object in objects {
+                if let parent = object.parentNodeID { parents[object.id] = parent }
+            }
+        }
+        func isExcluded(_ id: NodeID) -> Bool {
+            var current: NodeID? = id
+            var depth = 0
+            while let node = current, depth <= parents.count {
+                if excluded.contains(node) { return true }
+                current = parents[node]
+                depth += 1
+            }
+            return false
+        }
+        let containers = CGMutablePath()
+        let text = CGMutablePath()
+        for object in objects where object.isVisible && object.style != .canvas {
+            if !excluded.isEmpty, isExcluded(object.id) { continue }
+            guard var rect = viewportRect(object.frame) else { continue }
+            if let clip = object.clipRect {
+                guard let clipRect = viewportRect(clip) else { continue }
+                rect = rect.intersection(clipRect)
+            }
+            guard !rect.isNull, rect.width >= 1, rect.height >= 1 else { continue }
+            let inset = rect.insetBy(dx: 0.5, dy: 0.5)
+            if object.style == .textPlaceholder {
+                text.addRect(inset)
+            } else {
+                containers.addRect(inset)
+            }
+        }
+        return (containers as CGPath, text as CGPath)
+    }
+}
+
 final class NativeCanvasViewportView: NSView {
     var viewportState = try! CanvasViewportState() {
         didSet {
-            // Pan/zoom do not alter world layout. Recompose the last valid
-            // immutable raster while its sharper replacement is prepared;
-            // breakpoint/artboard changes cannot reuse that layout snapshot.
-            discardRasterIfViewportGenerationChanged()
-            applyArtboardClipMask()
-            rebuildOverlay()
-            updateTextEditor()
+            // An unchanged viewport is re-delivered on every SwiftUI update;
+            // only a real change recomposes (U2). Accessibility still refreshes
+            // on each delivery, as before, so screen-space frames stay current.
+            if viewportState != oldValue {
+                // Pan/zoom do not alter world layout. Recompose the last valid
+                // immutable raster while its sharper replacement is prepared;
+                // breakpoint/artboard changes cannot reuse that layout snapshot.
+                discardRasterIfViewportGenerationChanged()
+                applyArtboardClipMask()
+                rebuildOverlay()
+                updateTextEditor()
+            }
             if let renderPlan { rebuildAccessibility(renderPlan) }
         }
     }
     var renderPlan: CanvasRenderPlan? {
         didSet {
+            // SwiftUI re-delivers the same plan on every published change.
+            // Re-adopting a plan whose raster is already composed removed and
+            // redrew every tile and text layer on the main thread. A plan that
+            // was dropped or composed for another viewport is adopted again (U2).
+            if let renderPlan, renderPlan == oldValue, rasterViewportState == renderPlan.viewport { return }
             if oldValue?.identity.documentID != renderPlan?.identity.documentID { discardRaster() }
             adoptRenderPlan()
         }
     }
+    // Overlay inputs rebuild editor layers only when they change (U2). Each
+    // live transform tick still delivers a new preview frame and rebuilds (U6).
     var selectionOverlayPlan: SelectionOverlayPlan? {
         didSet {
+            guard selectionOverlayPlan != oldValue else { return }
             rebuildOverlay()
             if let renderPlan { rebuildAccessibility(renderPlan) }
         }
     }
     var selectionMarqueePresentation: SelectionMarqueePresentation? {
-        didSet { rebuildOverlay() }
+        didSet { if selectionMarqueePresentation != oldValue { rebuildOverlay() } }
     }
     var insertionPreviewOverlay: CanvasEditorOverlay? {
-        didSet { rebuildOverlay() }
+        didSet { if insertionPreviewOverlay != oldValue { rebuildOverlay() } }
     }
     var transformOverlays: [CanvasEditorOverlay] = [] {
-        didSet { rebuildOverlay() }
+        didSet {
+            guard transformOverlays != oldValue else { return }
+            // U5/U6: only objects with a live transform preview drop their
+            // outline; the settled selection keeps it.
+            let transformed = Set(transformOverlays.filter { $0.kind == "transform-preview" }.map(\.objectID))
+            if transformed != outlineSuppressedObjectIDs {
+                outlineSuppressedObjectIDs = transformed
+                rebuildObjectOutlines()
+            }
+            rebuildOverlay()
+        }
     }
-    var authoredGuides: [AuthoredGuide] = [] { didSet { rebuildOverlay() } }
-    var guidePreview: GuidePreview? { didSet { rebuildOverlay() } }
-    var snapResolution: SnapResolution? { didSet { rebuildOverlay() } }
+    var authoredGuides: [AuthoredGuide] = [] { didSet { if authoredGuides != oldValue { rebuildOverlay() } } }
+    var guidePreview: GuidePreview? { didSet { if guidePreview != oldValue { rebuildOverlay() } } }
+    var snapResolution: SnapResolution? { didSet { if snapResolution != oldValue { rebuildOverlay() } } }
     var isWorldGridVisible = true
     var worldGridSpacing = CanvasWorldGridPolicy.defaultBaseInterval
     var artboardTitle = ""
-    var selectedGuideID: GuideID? { didSet { rebuildOverlay() } }
+    var selectedGuideID: GuideID? { didSet { if selectedGuideID != oldValue { rebuildOverlay() } } }
+    /// U5: View > Object Outlines (application preference, default on).
+    var showsObjectOutlines = true {
+        didSet { if showsObjectOutlines != oldValue { rebuildObjectOutlines() } }
+    }
+    /// OD-080 part A3 (lane E1D): the chip text of each bound layer on the
+    /// shown page ("Title", "List: Blog"), drawn with the object outlines.
+    var collectionBindingChips: [NodeID: String] = [:] {
+        didSet { if collectionBindingChips != oldValue { rebuildObjectOutlines() } }
+    }
     var textEditingPresentation: InlineTextEditorPresentation? {
-        didSet { updateTextEditor() }
+        didSet {
+            updateTextEditor()
+            // U7: begin, every draft change, end and Escape (no plan change).
+            applyInlineEditingTextVisibility()
+        }
     }
     var accessibilityViewportValue = "Zoom 100 percent"
     var onInteraction: (() -> Void)?
@@ -17045,6 +19006,9 @@ final class NativeCanvasViewportView: NSView {
     var onPointerTransformUpdate: ((WorldVector, Bool, Bool) -> Void)?
     var onPointerTransformCommit: (() -> Void)?
     var onPointerTransformCancel: (() -> Void)?
+    /// R16-F1 / R19-F2: a drag no gesture took, and the end of every press.
+    var onRefusedPointerDrag: ((WorldPoint) -> Void)?
+    var onRefusedPointerRelease: (() -> Void)?
     var onKeyboardMove: ((WorldVector) -> Bool)?
     var onSelectNext: (() -> Bool)?
     var onSelectPrevious: (() -> Bool)?
@@ -17078,6 +19042,12 @@ final class NativeCanvasViewportView: NSView {
     // 24-point text frame crosses a tile edge.
     private let textContainer = CALayer()
     private let overlayContainer = CALayer()
+    /// U5: editor-only outlines of unselected objects. Built once per adopted
+    /// plan in that plan's raster viewport and reprojected with the authored
+    /// raster during pan/zoom, so pan and zoom frames do not rebuild them.
+    private let outlineContainer = CALayer()
+    private var outlinedObjects: [CanvasRenderObject] = []
+    private var outlineSuppressedObjectIDs: Set<NodeID> = []
     private var rasterViewportState: CanvasViewportState?
     private var virtualAccessibilityElements: [NSAccessibilityElement] = []
     /// Editor-only selection context mirrors the visible badge.  It is a
@@ -17106,25 +19076,39 @@ final class NativeCanvasViewportView: NSView {
         contentContainer.name = "renderer.authored-content"
         textContainer.name = "renderer.authored-text"
         overlayContainer.name = "renderer.editor-overlays"
+        outlineContainer.name = "renderer.editor-outlines"
         // Reprojection matrices are top-left coordinate transforms, not
         // center-anchored animations. Otherwise scaling adds an unintended
         // (1 - scale) * half-viewport displacement before replacement adopts.
         contentContainer.anchorPoint = .zero
         textContainer.anchorPoint = .zero
+        outlineContainer.anchorPoint = .zero
         // AppKit already flips this view's backing layer. Flipping an owned
         // container again reflects its child coordinates around its height:
         // pointer Y=80 would paint at height-80. Keep composition containers
         // unflipped; only leaf raster/text APIs own their drawing conversion.
         contentContainer.isGeometryFlipped = false
         textContainer.isGeometryFlipped = false
+        outlineContainer.isGeometryFlipped = false
         overlayContainer.isGeometryFlipped = false
         contentContainer.masksToBounds = true
         textContainer.masksToBounds = true
+        outlineContainer.masksToBounds = true
         overlayContainer.masksToBounds = true
         layer?.addSublayer(contentContainer)
         layer?.addSublayer(textContainer)
+        layer?.addSublayer(outlineContainer)
         layer?.addSublayer(overlayContainer)
         applyArtboardClipMask()
+        // Accent color and Increase Contrast changes re-resolve canvas colors.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(canvasSystemAppearanceDidChange(_:)),
+            name: NSColor.systemColorsDidChangeNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(canvasSystemAppearanceDidChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { nil }
@@ -17270,13 +19254,39 @@ final class NativeCanvasViewportView: NSView {
     override func becomeFirstResponder() -> Bool {
         needsDisplay = true
         rebuildOverlay()
+        // The window records its new first responder only after this returns.
+        // Unchanged SwiftUI inputs no longer rebuild overlays (U2), so refresh
+        // the overlay focus ring once the change has landed.
+        DispatchQueue.main.async { [weak self] in self?.rebuildOverlay() }
         return super.becomeFirstResponder()
     }
 
     override func resignFirstResponder() -> Bool {
         needsDisplay = true
         rebuildOverlay()
+        DispatchQueue.main.async { [weak self] in self?.rebuildOverlay() }
         return super.resignFirstResponder()
+    }
+
+    /// Tile, outline and overlay layers hold colors resolved when they were
+    /// built. Light/Dark, accent color and Increase Contrast changes resolve
+    /// them again; unchanged SwiftUI inputs no longer rebuild them (U1, U2).
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceDependentLayers()
+    }
+
+    @objc private func canvasSystemAppearanceDidChange(_ notification: Notification) {
+        refreshAppearanceDependentLayers()
+    }
+
+    private func refreshAppearanceDependentLayers() {
+        needsDisplay = true
+        contentContainer.sublayers?.forEach { $0.setNeedsDisplay() }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            rebuildObjectOutlines()
+            rebuildOverlay()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -17285,6 +19295,13 @@ final class NativeCanvasViewportView: NSView {
             marqueePointerActive = false
             onPointerSelectionCancel?()
         }
+        notifyResize()
+    }
+
+    /// Moving to a display with another backing scale prepares a plan at that
+    /// scale; an unchanged plan is no longer re-adopted incidentally (U2).
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
         notifyResize()
     }
 
@@ -17298,8 +19315,10 @@ final class NativeCanvasViewportView: NSView {
         // Resize in identity coordinates, then restore the shared reprojection.
         contentContainer.setAffineTransform(.identity)
         textContainer.setAffineTransform(.identity)
+        outlineContainer.setAffineTransform(.identity)
         contentContainer.frame = bounds
         textContainer.frame = bounds
+        outlineContainer.frame = bounds
         overlayContainer.frame = bounds
         CATransaction.commit()
         applyCompositorTransformIfPossible()
@@ -17366,12 +19385,21 @@ final class NativeCanvasViewportView: NSView {
             return
         }
         guard updateTransformGesture(with: event) else {
+            // R16-F1 / R19-F2: a drag after a refused move/resize press explains it.
+            let point = convert(event.locationInWindow, from: nil)
+            if let world = try? viewportState.transform.viewportToWorld(
+                ViewportPoint(x: point.x, y: point.y)
+            ) {
+                onRefusedPointerDrag?(world)
+            }
             super.mouseDragged(with: event)
             return
         }
     }
 
     override func mouseUp(with event: NSEvent) {
+        // R16-F1 / R19-F2: a refusal this press's drag never explained is dropped.
+        defer { onRefusedPointerRelease?() }
         if marqueePointerActive {
             marqueePointerActive = false
             onPointerSelectionCommit?()
@@ -17649,7 +19677,7 @@ final class NativeCanvasViewportView: NSView {
             drawGuide(
                 axis: guide.axis,
                 position: guide.position,
-                color: guide.id == selectedGuideID ? .selectedControlColor : .systemPurple,
+                color: guide.id == selectedGuideID ? .controlAccentColor : .systemPurple,
                 dashed: false,
                 in: context
             )
@@ -17736,7 +19764,10 @@ final class NativeCanvasViewportView: NSView {
         // Drop it and wait for the already-scheduled matching generation.
         guard plan.viewport == viewportState else {
             discardRasterIfViewportGenerationChanged()
-            overlayContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            // Rebuild rather than only clear: unchanged overlay inputs no longer
+            // redraw the marquee, previews, handles and focus ring afterwards
+            // (U2). A mismatched plan still withholds selection geometry.
+            rebuildOverlay()
             rebuildAccessibility(plan)
             return
         }
@@ -17749,6 +19780,9 @@ final class NativeCanvasViewportView: NSView {
         // are exactly unchanged.
         if plan.invalidation == .compositorOnly, rasterViewportState == plan.viewport {
             applyCompositorTransformIfPossible()
+            // The new plan identity can make a selection plan delivered
+            // earlier current; overlays no longer rebuild incidentally (U2).
+            rebuildOverlay()
             rebuildAccessibility(plan)
             return
         }
@@ -17763,6 +19797,8 @@ final class NativeCanvasViewportView: NSView {
         CATransaction.setDisableActions(true)
         contentContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
         textContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        // OD-157: one group plan per render plan (empty on static-layout pages).
+        let groupOpacity = CanvasGroupOpacityPlan.make(objects: plan.paintObjects)
         for tile in plan.tiles {
             let scale = rasterViewport.pixelRatio.value
             let tileLayer = CanvasContentTileLayer()
@@ -17776,6 +19812,7 @@ final class NativeCanvasViewportView: NSView {
             )
             tileLayer.viewportState = rasterViewport
             tileLayer.objects = tile.objectIDs.compactMap { objectMap[$0] }
+            tileLayer.groupOpacity = groupOpacity
             tileLayer.tileOrigin = tileLayer.frame.origin
             tileLayer.setNeedsDisplay()
             contentContainer.addSublayer(tileLayer)
@@ -17784,13 +19821,19 @@ final class NativeCanvasViewportView: NSView {
             guard let textLayer = CanvasAuthoredTextLayerFactory.makeLayer(
                 for: object,
                 viewport: rasterViewport,
-                contentsScale: window?.backingScaleFactor ?? CGFloat(rasterViewport.pixelRatio.value)
+                contentsScale: window?.backingScaleFactor ?? CGFloat(rasterViewport.pixelRatio.value),
+                inheritedOpacity: groupOpacity.inheritedOpacity(for: object.id)
             ) else { continue }
             textContainer.addSublayer(textLayer)
         }
         contentContainer.setAffineTransform(.identity)
         textContainer.setAffineTransform(.identity)
+        outlineContainer.setAffineTransform(.identity)
         rasterViewportState = rasterViewport
+        outlinedObjects = plan.authoredObjects
+        rebuildObjectOutlines()
+        // U7: rebuilt text layers start visible; keep an edited node hidden.
+        applyInlineEditingTextVisibility()
         applyArtboardClipMask()
         rebuildOverlay()
         rebuildAccessibility(plan)
@@ -17812,8 +19855,11 @@ final class NativeCanvasViewportView: NSView {
         CATransaction.setDisableActions(true)
         contentContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
         textContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        outlineContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
         contentContainer.setAffineTransform(.identity)
         textContainer.setAffineTransform(.identity)
+        outlineContainer.setAffineTransform(.identity)
+        outlinedObjects = []
         rasterViewportState = nil
         CATransaction.commit()
     }
@@ -17836,6 +19882,7 @@ final class NativeCanvasViewportView: NSView {
             tx: (raster.worldOrigin.x - viewportState.worldOrigin.x) * viewportState.zoom.value,
             ty: (raster.worldOrigin.y - viewportState.worldOrigin.y) * viewportState.zoom.value
         ))
+        outlineContainer.setAffineTransform(textContainer.affineTransform())
         CATransaction.commit()
     }
 
@@ -17849,6 +19896,7 @@ final class NativeCanvasViewportView: NSView {
               let origin = try? viewportState.transform.worldToViewport(viewportState.contentBounds.origin) else {
             contentContainer.mask = nil
             textContainer.mask = nil
+            outlineContainer.mask = nil
             return
         }
         let rect = CGRect(
@@ -17862,6 +19910,7 @@ final class NativeCanvasViewportView: NSView {
               rect.width > 0, rect.height > 0 else {
             contentContainer.mask = nil
             textContainer.mask = nil
+            outlineContainer.mask = nil
             return
         }
         func makeMask(for container: CALayer) -> CAShapeLayer {
@@ -17879,6 +19928,101 @@ final class NativeCanvasViewportView: NSView {
         CATransaction.setDisableActions(true)
         contentContainer.mask = makeMask(for: contentContainer)
         textContainer.mask = makeMask(for: textContainer)
+        outlineContainer.mask = makeMask(for: outlineContainer)
+        CATransaction.commit()
+    }
+
+    /// SF-0407-003/006, SF-0405-006 (U5): unselected objects show editor-only
+    /// outlines (solid for containers, dashed for text and links), stronger
+    /// with Increase Contrast. They live in their own editor container, never
+    /// in authored tiles, Preview, export or page snapshots, and are rebuilt
+    /// only when the adopted plan, the transformed objects, the preference or
+    /// the appearance changes.
+    private func rebuildObjectOutlines() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        outlineContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        guard showsObjectOutlines, let raster = rasterViewportState else { return }
+        let paths = CanvasObjectOutlinePlanner.paths(
+            for: outlinedObjects, viewport: raster, excluding: outlineSuppressedObjectIDs
+        )
+        let strokeColor = SiteForgeVisualSystem.canvasObjectOutlineNSColor.cgColor
+        let passes: [(name: String, path: CGPath, dash: [NSNumber]?)] = [
+            ("containers", paths.containers, nil),
+            ("text", paths.text, [3, 3]),
+        ]
+        for pass in passes where !pass.path.isEmpty {
+            let shape = CAShapeLayer()
+            shape.name = "renderer.editor-outline.\(pass.name)"
+            shape.frame = outlineContainer.bounds
+            shape.path = pass.path
+            shape.fillColor = nil
+            shape.strokeColor = strokeColor
+            shape.lineWidth = 1
+            shape.lineDashPattern = pass.dash
+            shape.contentsScale = window?.backingScaleFactor ?? 2
+            outlineContainer.addSublayer(shape)
+        }
+        addCollectionBindingChips(viewport: raster, color: strokeColor)
+    }
+
+    /// OD-080 part A3: a small chip naming the collection field at the top of
+    /// each bound layer's outline. Editor-only (outline container: never in
+    /// Preview, export or page snapshots), not hit-testable, and left out when
+    /// the layer is narrower than 40 pt on screen.
+    private func addCollectionBindingChips(viewport raster: CanvasViewportState, color: CGColor) {
+        guard !collectionBindingChips.isEmpty else { return }
+        let zoom = raster.zoom.value
+        let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        // R8-F1: same rule as CanvasObjectOutlinePlanner: an object under a live
+        // transform drops its chip together with its descendants, so no chip is
+        // left at the pre-drag frame (owner U6/U2 coordination rule).
+        var parents: [NodeID: NodeID] = [:]
+        if !outlineSuppressedObjectIDs.isEmpty {
+            for object in outlinedObjects { if let parent = object.parentNodeID { parents[object.id] = parent } }
+        }
+        func isSuppressed(_ id: NodeID) -> Bool {
+            var current: NodeID? = id
+            var depth = 0
+            while let node = current, depth <= parents.count {
+                if outlineSuppressedObjectIDs.contains(node) { return true }
+                current = parents[node]
+                depth += 1
+            }
+            return false
+        }
+        for object in outlinedObjects where object.isVisible && !isSuppressed(object.id) {
+            guard let text = collectionBindingChips[object.id], object.frame.size.width * zoom >= 40,
+                  let origin = try? raster.transform.worldToViewport(object.frame.origin) else { continue }
+            let textWidth = Double(ceil((text as NSString).size(withAttributes: [.font: font]).width))
+            let chip = CATextLayer()
+            chip.name = "renderer.editor-outline.binding.\(object.id.description)"
+            chip.string = text
+            chip.font = font
+            chip.fontSize = 10
+            chip.foregroundColor = NSColor.white.cgColor
+            // R8-F5: opaque, so the 10-pt white label keeps >= 4.5:1 contrast on any page color.
+            chip.backgroundColor = color.copy(alpha: 1) ?? color
+            chip.cornerRadius = 3
+            chip.truncationMode = .end
+            chip.contentsScale = window?.backingScaleFactor ?? 2
+            chip.frame = CGRect(x: origin.x, y: origin.y, width: min(object.frame.size.width * zoom, textWidth + 8), height: 14)
+            outlineContainer.addSublayer(chip)
+        }
+    }
+
+    /// SF-0406-002 (U7): the inline editor is transparent and draws the draft
+    /// itself, so the edited node's committed glyphs are hidden (not removed)
+    /// while a session is open. Escape shows them again without a new plan.
+    private func applyInlineEditingTextVisibility() {
+        let editedName = textEditingPresentation.map { "renderer.authored-text.\($0.identity.nodeID.description)" }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in textContainer.sublayers ?? [] {
+            let hidden = editedName != nil && layer.name == editedName
+            if layer.isHidden != hidden { layer.isHidden = hidden }
+        }
         CATransaction.commit()
     }
 
@@ -18017,7 +20161,7 @@ final class NativeCanvasViewportView: NSView {
             layer.path = CGPath(rect: CanvasViewportDrawGeometry.inset(layer.bounds, dx: 0.5, dy: 0.5) ?? .zero, transform: nil)
             layer.strokeColor = NSColor.controlAccentColor.cgColor
             if overlay.kind.hasPrefix("transform-handle") {
-                layer.fillColor = NSColor.controlBackgroundColor.cgColor
+                layer.fillColor = SiteForgeVisualSystem.artboardSurfaceNSColor.cgColor
                 layer.lineWidth = 1
                 let handleName = String(overlay.kind.dropFirst("transform-handle-".count))
                 retainedHandleNames.insert(handleName)
@@ -18183,7 +20327,7 @@ final class NativeCanvasViewportView: NSView {
         // object rectangle. Text insets and baseline are supplied by the
         // shared layout below, not by an editor-only offset or minimum size.
         editor.frame = layout.viewportObjectRect
-        editor.applyCanvasTextLayout(layout)
+        editor.applyCanvasTextLayout(layout, baseDirection: presentation.baseDirection)
         let preservesNativeDraft = editor.representedSessionIdentity == presentation.identity
             && window?.firstResponder === editor
         editor.representedSessionIdentity = presentation.identity
@@ -18316,7 +20460,7 @@ final class InlineCanvasTextView: NSTextView {
         window?.firstResponder === self
     }
 
-    func applyCanvasTextLayout(_ layout: CanvasTextLayout) {
+    func applyCanvasTextLayout(_ layout: CanvasTextLayout, baseDirection: InlineTextBaseDirection = .natural) {
         font = layout.font
         textColor = layout.foregroundColor
         textContainerInset = layout.textContainerInset
@@ -18326,11 +20470,26 @@ final class InlineCanvasTextView: NSTextView {
             .font: layout.font,
             .foregroundColor: layout.foregroundColor,
             .kern: layout.tracking,
-            .paragraphStyle: layout.paragraphStyle,
+            .paragraphStyle: Self.inlineEditorParagraphStyle(layout.paragraphStyle, baseDirection: baseDirection),
         ]
         if textStorage?.length ?? 0 > 0 {
             textStorage?.setAttributes(typingAttributes, range: NSRange(location: 0, length: textStorage?.length ?? 0))
         }
+    }
+
+    /// OD-090 part 1b (D-090-c A): the exported alignment with the default
+    /// language's base direction; `.natural` keeps the layout's own style.
+    static func inlineEditorParagraphStyle(_ style: NSParagraphStyle,
+                                           baseDirection: InlineTextBaseDirection) -> NSParagraphStyle {
+        let direction: NSWritingDirection
+        switch baseDirection {
+        case .natural: return style
+        case .leftToRight: direction = .leftToRight
+        case .rightToLeft: direction = .rightToLeft
+        }
+        let copy = (style.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+        copy.baseWritingDirection = direction
+        return copy
     }
 
     override func setAccessibilityFocused(_ focused: Bool) {
@@ -18394,12 +20553,88 @@ private final class TransformHandleControlView: NSView {
     override func mouseUp(with event: NSEvent) { owner?.endTransformGesture() }
 }
 
+/// OD-157 (owner 2026-12-01 11:53 AM EST, lane F2): on pages with page flow
+/// the exported page nests children inside their container's element, so CSS
+/// `opacity` fades a container TOGETHER with its contents, composited as one
+/// group. The canvas matches it there: a container whose opacity is below 1
+/// and that has visible descendants is painted as ONE transparency group over
+/// its subtree (the container's own surface draws at full alpha inside its
+/// group). Static-layout pages keep per-object opacity. Hit-testing, selection,
+/// Preview and exported CSS are unchanged. Built once per render plan.
+struct CanvasGroupOpacityPlan: Equatable, Sendable {
+    /// Group containers and their opacity (0 ≤ opacity < 1).
+    let groupOpacity: [NodeID: Double]
+    /// Parent links of the plan's objects, for ancestor walks.
+    let parents: [NodeID: NodeID]
+
+    static let empty = CanvasGroupOpacityPlan(groupOpacity: [:], parents: [:])
+
+    /// Pages with page flow (a Header, Body Section or Footer role) group opacity.
+    static func groupsOpacity(_ objects: [CanvasRenderObject]) -> Bool {
+        objects.contains { $0.pageFlowRole != nil }
+    }
+
+    /// The same rule for a canonical page (Value Sources).
+    static func groupsOpacity(_ page: DocumentPage) -> Bool {
+        page.nodes.contains { CanonicalPageFlow.role($0) != nil }
+    }
+
+    static func make(objects: [CanvasRenderObject]) -> CanvasGroupOpacityPlan {
+        guard groupsOpacity(objects) else { return .empty }
+        var parents: [NodeID: NodeID] = [:]
+        var hasVisibleChild = Set<NodeID>()
+        for object in objects {
+            guard let parent = object.parentNodeID else { continue }
+            parents[object.id] = parent
+            if object.isVisible { hasVisibleChild.insert(parent) }
+        }
+        var groups: [NodeID: Double] = [:]
+        for object in objects where object.isVisible && hasVisibleChild.contains(object.id) {
+            if object.opacity.isFinite, object.opacity >= 0, object.opacity < 1 { groups[object.id] = object.opacity }
+        }
+        guard !groups.isEmpty else { return .empty }
+        return CanvasGroupOpacityPlan(groupOpacity: groups, parents: parents)
+    }
+
+    /// The groups `id` paints inside, outermost first; includes `id` itself
+    /// when it is a group container. Bounded against malformed parent cycles.
+    func groupChain(for id: NodeID) -> [NodeID] {
+        guard !groupOpacity.isEmpty else { return [] }
+        var chain: [NodeID] = []
+        var current: NodeID? = id
+        var steps = 0
+        while let node = current, steps <= parents.count {
+            if groupOpacity[node] != nil { chain.append(node) }
+            current = parents[node]
+            steps += 1
+        }
+        return chain.reversed()
+    }
+
+    /// The alpha of the object's own surface: a group container's opacity is
+    /// applied once, by its group.
+    func ownAlpha(of object: CanvasRenderObject) -> Double {
+        groupOpacity[object.id] == nil ? object.opacity : 1
+    }
+
+    /// The product of the opacity of the groups that contain `id` (not `id`
+    /// itself). Authored text layers are composited above the tiles, so they
+    /// take this factor instead of joining the tile's group.
+    func inheritedOpacity(for id: NodeID) -> Double {
+        groupChain(for: id).reduce(1.0) { product, group in
+            group == id ? product : product * (groupOpacity[group] ?? 1)
+        }
+    }
+}
+
 /// Native raster presentation only. The authored scene remains the headless
 /// source of truth; this layer must not retain editor drafts or diagnostics.
 final class CanvasContentTileLayer: CALayer {
     var viewportState: CanvasViewportState?
     var objects: [CanvasRenderObject] = []
     var tileOrigin = CGPoint.zero
+    /// OD-157: page-flow container opacity groups (empty: per-object opacity).
+    var groupOpacity = CanvasGroupOpacityPlan.empty
 
     override init() {
         super.init()
@@ -18455,6 +20690,8 @@ final class CanvasContentTileLayer: CALayer {
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
         defer { context.restoreGState() }
+        // OD-157: the open container groups, outermost first.
+        var openGroups: [NodeID] = []
         for object in objects where object.isVisible {
             guard let origin = try? viewportState.transform.worldToViewport(object.frame.origin) else { continue }
             let rect = CGRect(
@@ -18463,6 +20700,7 @@ final class CanvasContentTileLayer: CALayer {
                 width: object.frame.size.width * viewportState.zoom.value,
                 height: object.frame.size.height * viewportState.zoom.value
             )
+            updateOpacityGroups(&openGroups, for: object, in: context)
             context.saveGState()
             // AppKit text drawing can antialias slightly outside its layout
             // rect. The authored render object, not the text subsystem, owns
@@ -18491,7 +20729,9 @@ final class CanvasContentTileLayer: CALayer {
             let objectPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
             // Composite the entire authored surface once, including its shadow
             // and inset border; overlapping sources must not multiply opacity.
-            context.setAlpha(CGFloat(object.opacity))
+            // OD-157: a group container's own surface is drawn at full alpha
+            // inside its group; the group applies its opacity once.
+            context.setAlpha(CGFloat(groupOpacity.ownAlpha(of: object)))
             context.beginTransparencyLayer(auxiliaryInfo: nil)
             if let shadow = object.shadow, let color = nsColor(shadow.rgba) {
                 context.saveGState()
@@ -18526,7 +20766,7 @@ final class CanvasContentTileLayer: CALayer {
             case .canvas: .underPageBackgroundColor
             case .page: .controlAccentColor.withAlphaComponent(0.16)
             case .container: .controlAccentColor.withAlphaComponent(0.28)
-            case .frameSurface: .controlBackgroundColor.withAlphaComponent(0.92)
+            case .frameSurface: SiteForgeVisualSystem.paperPlaceholderSurfaceNSColor.withAlphaComponent(0.92)
             case .sectionSurface: .systemIndigo.withAlphaComponent(0.12)
             case .stackSurface: .systemTeal.withAlphaComponent(0.12)
             case .gridSurface: .systemOrange.withAlphaComponent(0.12)
@@ -18602,7 +20842,7 @@ final class CanvasContentTileLayer: CALayer {
                     string: "Missing image\nUse Replace… in the Image Inspector",
                     attributes: [
                         .font: NSFont.systemFont(ofSize: max(10, 12 * viewportState.zoom.value), weight: .medium),
-                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .foregroundColor: SiteForgeVisualSystem.paperSecondaryInkNSColor,
                         .paragraphStyle: paragraph,
                     ]
                 )
@@ -18623,9 +20863,11 @@ final class CanvasContentTileLayer: CALayer {
                 context.strokePath()
                 context.restoreGState()
             } else if object.border == nil && object.style != .textPlaceholder && (object.style != .imagePlaceholder || !didDrawImage) {
+                // Paper-relative: Dark chrome's separator is translucent white
+                // and disappeared on the always-light artboard paper.
                 let baseStroke = object.style == .frameSurface
-                    ? NSColor.separatorColor.withAlphaComponent(0.85)
-                    : NSColor.separatorColor
+                    ? SiteForgeVisualSystem.paperOutlineNSColor.withAlphaComponent(0.85)
+                    : SiteForgeVisualSystem.paperOutlineNSColor
                 context.setStrokeColor(baseStroke.cgColor)
                 context.setLineWidth(1 / max(1, viewportState.pixelRatio.value))
                 context.addPath(objectPath)
@@ -18641,6 +20883,31 @@ final class CanvasContentTileLayer: CALayer {
             // surfaces so a line crossing a tile boundary cannot duplicate,
             // flip, or drift relative to its selection frame.
             context.restoreGState()
+        }
+        for _ in openGroups {
+            context.endTransparencyLayer()
+            context.restoreGState()
+        }
+    }
+
+    /// OD-157: closes the groups `object` is not inside and opens the ones it
+    /// is (outermost first), so a container and its contents composite as one
+    /// group. Paint order follows the tree; a descendant painted after its
+    /// group closed reopens it (approximation for unusual paint orders).
+    private func updateOpacityGroups(_ openGroups: inout [NodeID], for object: CanvasRenderObject, in context: CGContext) {
+        let chain = groupOpacity.groupChain(for: object.id)
+        var shared = 0
+        while shared < openGroups.count, shared < chain.count, openGroups[shared] == chain[shared] { shared += 1 }
+        while openGroups.count > shared {
+            context.endTransparencyLayer()
+            context.restoreGState()
+            openGroups.removeLast()
+        }
+        for group in chain.dropFirst(shared) {
+            context.saveGState()
+            context.setAlpha(CGFloat(groupOpacity.groupOpacity[group] ?? 1))
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            openGroups.append(group)
         }
     }
 
@@ -19295,10 +21562,19 @@ private struct ContainerQueryRuleView: View {
     }
 
     private func commitRange() {
-        func value(_ text: String) -> Double? { Double(text.trimmingCharacters(in: .whitespaces)) }
+        // R4 (SF-0702-002/004): the one keyboard number grammar of the style
+        // fields. A blank field means no bound. Other text that isn't a number
+        // (hex, units, "1.000" where "." groups thousands) is sent as a
+        // non-finite width, so the registry refuses it and nothing changes,
+        // instead of silently clearing that bound.
+        func value(_ text: String) -> Double? {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            return DesignStyleNumberText.parse(trimmed) ?? Double.nan
+        }
         state.performContainerQueryEdit(.setRange(nodeID: node.id, ruleID: rule.id,
-                                                  minWidth: minimum.isEmpty ? nil : value(minimum),
-                                                  maxWidth: maximum.isEmpty ? nil : value(maximum)))
+                                                  minWidth: value(minimum),
+                                                  maxWidth: value(maximum)))
     }
 
     private func reset() {
@@ -19442,7 +21718,7 @@ private struct ContainerQueryValueRow: View {
     /// Text that isn't a number is sent as a non-finite value, so the registry
     /// refuses it with the setting's own reason and the draft stays to fix.
     private func commit() {
-        apply(.number(Double(draft.trimmingCharacters(in: .whitespaces)) ?? .nan))
+        apply(.number(DesignStyleNumberText.parse(draft) ?? .nan))
     }
 
     private func apply(_ next: PropertyValue) {
@@ -19592,6 +21868,13 @@ private struct ValueTraceInspectorView: View {
             .accessibilityValue("\(value), from \(winner.sourceTitle), \(isExpanded ? "expanded" : "collapsed"), \(trace.steps.count) source\(trace.steps.count == 1 ? "" : "s")")
             .accessibilityHint(isExpanded ? "Hides the sources." : "Shows every source in order; the last one wins.")
             .accessibilityIdentifier("inspector.valueTrace.\(setting.rawValue)")
+            // OD-157: on a page with page flow a container fades with its contents.
+            if setting == .opacity, state.valueTraceOpacityAppliesToContents {
+                Text("Applies to its contents")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("inspector.valueTrace.opacity.appliesToContents")
+            }
             if isExpanded {
                 ForEach(Array(trace.steps.enumerated()), id: \.offset) { index, step in
                     stepRow(step, index: index, isWinner: index == trace.steps.count - 1, setting: setting)

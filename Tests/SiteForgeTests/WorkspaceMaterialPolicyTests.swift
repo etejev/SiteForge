@@ -702,6 +702,71 @@ final class WorkspaceMaterialPolicyTests: XCTestCase {
         XCTAssertLessThan(policyElapsed, .seconds(1))
     }
 
+    // SF-0201-006, SF-0201-009, SF-1505-006 (U1, owner decision 2026-12-01
+    // 11:56): the chrome palette's accent, primary action and validation red
+    // are the native roles canvas selection chrome, native default buttons and
+    // Inspector validation use, so the editor and Start window follow the
+    // Mac's system accent in Light, Dark and Increase Contrast.
+    @MainActor
+    func testChromePaletteAccentActionAndDangerMatchCanvasAndNativeRoles() throws {
+        func rgba(_ color: NSColor, _ name: NSAppearance.Name) throws -> [CGFloat] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
+            let value = try XCTUnwrap(resolved)
+            return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent]
+        }
+        let appearances: [(ColorScheme, NSAppearance.Name)] = [(.light, .aqua), (.dark, .darkAqua)]
+        let contrasts: [ColorSchemeContrast] = [.standard, .increased]
+        for (scheme, name) in appearances {
+            for contrast in contrasts {
+                let palette = SiteForgeChromePalette(scheme: scheme, contrast: contrast)
+                let pairs: [(Color, NSColor)] = [(palette.accent, .controlAccentColor),
+                                                 (palette.action, .controlAccentColor),
+                                                 (palette.danger, .systemRed)]
+                for (color, native) in pairs {
+                    let actual = try rgba(NSColor(color), name)
+                    let expected = try rgba(native, name)
+                    XCTAssertEqual(actual.count, expected.count)
+                    for (a, e) in zip(actual, expected) { XCTAssertEqual(a, e, accuracy: 0.01, "\(name.rawValue)") }
+                }
+            }
+        }
+    }
+
+    // SF-0201-006, SF-1505-006, SF-1605-006 (U1): editor decorations painted on
+    // the always-light artboard paper (canvas tiles and Preview) do not change
+    // with the chrome appearance and stay visible against that paper.
+    @MainActor
+    func testPaperDecorationsResolveIdenticallyInLightAndDarkChrome() throws {
+        func rgba(_ color: NSColor, _ name: NSAppearance.Name) throws -> [CGFloat] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
+            let value = try XCTUnwrap(resolved)
+            return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent]
+        }
+        let tokens: [NSColor] = [SiteForgeVisualSystem.paperOutlineNSColor,
+                                 SiteForgeVisualSystem.paperPlaceholderSurfaceNSColor,
+                                 SiteForgeVisualSystem.paperSecondaryInkNSColor]
+        for token in tokens {
+            let light = try rgba(token, .aqua)
+            let dark = try rgba(token, .darkAqua)
+            for (l, d) in zip(light, dark) { XCTAssertEqual(l, d, accuracy: 0.001) }
+        }
+        let paper = try rgba(SiteForgeVisualSystem.artboardSurfaceNSColor, .darkAqua)
+        let inks: [(NSColor, CGFloat)] = [(SiteForgeVisualSystem.paperOutlineNSColor, 0.08),
+                                          (SiteForgeVisualSystem.paperSecondaryInkNSColor, 0.4)]
+        for (token, minimumDrop) in inks {
+            let ink = try rgba(token, .darkAqua)
+            let composite = ink[0] * ink[3] + paper[0] * (1 - ink[3])
+            XCTAssertGreaterThanOrEqual(paper[0] - composite, minimumDrop)
+        }
+        let placeholder = try rgba(SiteForgeVisualSystem.paperPlaceholderSurfaceNSColor, .darkAqua)
+        XCTAssertEqual(placeholder[0], 1, accuracy: 0.001)
+        XCTAssertEqual(placeholder[3], 1, accuracy: 0.001)
+    }
+
     // SF-0201-008, SF-1505-008, SF-1605-008
     func testRequirementTraceabilityIsExact() {
         XCTAssertEqual(WorkspaceMaterialPolicy.requirementIDs, [
@@ -719,5 +784,201 @@ final class WorkspaceMaterialPolicyTests: XCTestCase {
         state.noteCanvasInteraction()
         XCTAssertEqual(state.canvasInteractionCount, 1)
         XCTAssertEqual(state.documentSession.document, canonical)
+    }
+}
+
+// Phase C1 (owner 2026-12-01 2:11 PM and 2:18 PM EST): Inspector panes,
+// ordered collapsible sections, Page scope and breadcrumb. Types live in
+// SiteForge/InspectorScope.swift (new file; add it to the SiteForge target).
+final class InspectorScopeSectionTests: XCTestCase {
+    @MainActor
+    func testPropertiesSectionsFollowTheOwnerApprovedFixedOrder() {
+        XCTAssertEqual(InspectorSectionID.sections(in: .properties), [
+            .type, .positionSize, .layout, .typography, .fill, .borderCorners, .shadowEffects,
+            .stylesStates, .responsive, .translations,
+        ])
+        XCTAssertEqual(InspectorSectionID.sections(in: .interactions), [.link, .interactions, .motion, .overlay])
+        XCTAssertEqual(InspectorSectionID.sections(in: .accessibility),
+                       [.elementRole, .nameDescription, .formAccessibility, .imageText])
+        XCTAssertEqual(InspectorSectionID.pageSections, [
+            .page, .background, .headerFooter, .pageFlow, .searchSharing, .pageVariables, .pageInteractions, .canvas,
+        ])
+        XCTAssertEqual(InspectorSectionID.allCases.map(\.order), Array(InspectorSectionID.allCases.indices))
+        let identifiers = InspectorSectionID.allCases.map(\.identifier)
+        XCTAssertEqual(Set(identifiers).count, identifiers.count)
+        XCTAssertEqual(InspectorSectionID.fill.identifier, "inspector.section.fill")
+        XCTAssertEqual(InspectorSectionID.shadowEffects.anchor, "section:shadowEffects")
+        XCTAssertEqual(InspectorSectionID.borderCorners.title, "Border & Corners")
+        XCTAssertEqual(InspectorSectionID.defaultCollapsed, [
+            .borderCorners, .shadowEffects, .stylesStates, .responsive, .translations,
+            .searchSharing, .pageVariables, .pageInteractions, .canvas,
+        ])
+    }
+
+    @MainActor
+    func testLegacyInspectorTabsAreDestinationAliasesOfThreePanes() {
+        XCTAssertEqual(InspectorPane.allCases.map(\.rawValue), ["properties", "interactions", "accessibility"])
+        XCTAssertEqual(InspectorPane.allCases.map(\.title), ["Properties", "Interactions", "Accessibility"])
+        XCTAssertEqual(InspectorTab.allCases.map(\.pane),
+                       [.properties, .properties, .properties, .interactions, .accessibility])
+        XCTAssertEqual(InspectorTab.design.revealSection, .fill)
+        XCTAssertEqual(InspectorTab.layout.revealSection, .positionSize)
+        XCTAssertEqual(InspectorTab.content.revealSection, .type)
+        XCTAssertNil(InspectorTab.interactions.revealSection)
+        XCTAssertNil(InspectorTab.accessibility.revealSection)
+        XCTAssertEqual(InspectorPane.allCases.map(\.primaryTab), [.design, .interactions, .accessibility])
+        XCTAssertEqual(ShellFocus.inspectorDesign.diagnosticIdentifier, "inspector.tab.properties")
+        XCTAssertEqual(ShellFocus.inspectorLayout.diagnosticIdentifier, "inspector.tab.properties")
+        XCTAssertEqual(ShellFocus.inspectorInteractions.diagnosticIdentifier, "inspector.tab.interactions")
+        XCTAssertEqual(InspectorSectionID.typeSectionTitle(for: [.image]), "Image")
+        XCTAssertEqual(InspectorSectionID.typeSectionTitle(for: [.button, .link]), "Mixed Objects")
+        XCTAssertEqual(InspectorSectionID.typeSectionTitle(for: [.link]), "Button & Link")
+    }
+
+    @MainActor
+    func testCollapsedSectionStorageRoundTripsAndIgnoresUnknownNames() {
+        let collapsed: Set<InspectorSectionID> = [.shadowEffects, .fill]
+        XCTAssertEqual(InspectorSectionExpansionStorage.encode(collapsed), "v1:fill,shadowEffects")
+        XCTAssertEqual(InspectorSectionExpansionStorage.decode("v1:fill,shadowEffects"), collapsed)
+        XCTAssertEqual(InspectorSectionExpansionStorage.decode("v1:"), [])
+        XCTAssertEqual(InspectorSectionExpansionStorage.decode("v1:fill,fromANewerBuild"), [.fill])
+        XCTAssertNil(InspectorSectionExpansionStorage.decode(""))
+        XCTAssertNil(InspectorSectionExpansionStorage.decode("fill"))
+    }
+
+    @MainActor
+    func testSectionCollapseRevealAndPaneSelectionAreWindowStateOnly() {
+        let state = WorkspaceShellState()
+        let canonical = state.documentSession.document
+        XCTAssertEqual(state.collapsedInspectorSections, InspectorSectionID.defaultCollapsed)
+        XCTAssertTrue(state.isInspectorSectionExpanded(.fill))
+        XCTAssertFalse(state.isInspectorSectionExpanded(.shadowEffects))
+
+        // A reveal opens the section without changing the saved preference.
+        state.revealInspectorSection(.shadowEffects)
+        XCTAssertTrue(state.isInspectorSectionExpanded(.shadowEffects))
+        XCTAssertTrue(state.collapsedInspectorSections.contains(.shadowEffects))
+        XCTAssertEqual(state.inspectorSectionRevealRequest?.section, .shadowEffects)
+
+        // A user toggle is the preference; it also ends the temporary reveal.
+        XCTAssertTrue(state.setInspectorSection(.shadowEffects, expanded: false))
+        XCTAssertFalse(state.isInspectorSectionExpanded(.shadowEffects))
+        XCTAssertTrue(state.setInspectorSection(.fill, expanded: false))
+        XCTAssertTrue(state.collapsedInspectorSections.contains(.fill))
+        XCTAssertTrue(state.setInspectorSection(.fill, expanded: true))
+        XCTAssertFalse(state.collapsedInspectorSections.contains(.fill))
+        XCTAssertTrue(state.setInspectorSections(InspectorSectionID.sections(in: .properties), expanded: true))
+        XCTAssertTrue(InspectorSectionID.sections(in: .properties).allSatisfy(state.isInspectorSectionExpanded))
+
+        // Legacy destinations open Properties and reveal their section.
+        XCTAssertTrue(state.selectInspectorTab(.layout))
+        XCTAssertEqual(state.inspectorPane, .properties)
+        XCTAssertEqual(state.inspectorTab, .layout)
+        XCTAssertEqual(state.inspectorSectionRevealRequest?.section, .positionSize)
+        XCTAssertTrue(state.selectInspectorPane(.properties))
+        XCTAssertEqual(state.inspectorTab, .layout, "Choosing the current pane keeps its destination")
+        XCTAssertTrue(state.selectInspectorPane(.accessibility))
+        XCTAssertEqual(state.inspectorTab, .accessibility)
+        XCTAssertTrue(state.selectInspectorPane(.properties))
+        XCTAssertEqual(state.inspectorTab, .design)
+        XCTAssertEqual(state.documentSession.document, canonical, "Inspector presentation never edits the document")
+    }
+
+    @MainActor
+    func testEmptySelectionIsThePageScopeWithAWebsiteAndPageBreadcrumb() {
+        let state = WorkspaceShellState()
+        XCTAssertTrue(state.selectionState.isEmpty)
+        let expected: InspectorScope = state.effectiveSelectedPageID.map(InspectorScope.page) ?? .none
+        XCTAssertEqual(state.inspectorScope, expected)
+        let crumbs = state.inspectorBreadcrumb
+        XCTAssertEqual(crumbs.first, InspectorBreadcrumbItem(target: .website, title: "Website"))
+        if let page = state.pages.first(where: { $0.id == state.effectiveSelectedPageID }) {
+            XCTAssertEqual(crumbs.map(\.title), ["Website", page.name])
+            XCTAssertEqual(crumbs.last?.target, .page(page.id))
+        }
+    }
+
+    @MainActor
+    func testBreadcrumbWalksAncestorsAndOmitsThePageRoot() {
+        let pageID = PageID(UUID(uuidString: "C1000000-0000-0000-0000-000000000001")!)
+        let rootID = NodeID(), sectionID = NodeID(), textID = NodeID()
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(pageID), childIDs: [sectionID])
+        let section = DocumentNode(id: sectionID, kind: .section, name: "Hero", parent: .node(rootID), childIDs: [textID])
+        let text = DocumentNode(id: textID, kind: .text, name: "Title", parent: .node(sectionID))
+        let page = DocumentPage(id: pageID, name: "Home", role: .home, rootNodeIDs: [rootID], nodes: [root, section, text])
+        let items = InspectorBreadcrumb.items(page: page, primaryID: textID)
+        XCTAssertEqual(items.map(\.title), ["Website", "Home", "Hero", "Title"])
+        XCTAssertEqual(items.map(\.target), [.website, .page(pageID), .node(sectionID), .node(textID)])
+        XCTAssertEqual(InspectorBreadcrumb.items(page: page, primaryID: nil).map(\.title), ["Website", "Home"])
+        XCTAssertEqual(InspectorBreadcrumb.items(page: nil, primaryID: textID).map(\.title), ["Website"])
+        XCTAssertEqual(Set(items.map(\.id)).count, items.count)
+    }
+
+    @MainActor
+    func testPageChromeOwnershipSeamReportsTodaysPerPageCopies() {
+        let pageID = PageID(UUID(uuidString: "C1000000-0000-0000-0000-000000000002")!)
+        let rootID = NodeID(), headerID = NodeID()
+        let role = NodeProperty(key: PropertyKey(rawValue: CanonicalPageFlow.roleKey), value: .string("header"))
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(pageID), childIDs: [headerID])
+        let header = DocumentNode(id: headerID, kind: .section, name: "Header", parent: .node(rootID), properties: [role])
+        let page = DocumentPage(id: pageID, name: "About", rootNodeIDs: [rootID], nodes: [root, header])
+        XCTAssertEqual(PageChromeOwnership.resolve(.header, in: page), .thisPageOnly(headerID))
+        XCTAssertEqual(PageChromeOwnership.resolve(.footer, in: page), .none)
+        XCTAssertEqual(PageChromeOwnership.resolve(.body, in: page), .none)
+        XCTAssertEqual(PageChromeOwnership.thisPageOnly(headerID).title, "This page only")
+        XCTAssertEqual(PageChromeOwnership.none.title, "None")
+        XCTAssertEqual(PageScopeSummary.flowSections(in: page).map(\.id), [])
+        XCTAssertEqual(PageScopeSummary.searchTitle(page: page, metadata: nil), "Default (About)")
+        XCTAssertEqual(PageScopeSummary.searchDescription(page: page, metadata: nil), "None")
+        XCTAssertTrue(PageScopeSummary.allowsIndexing(page: page, metadata: nil))
+        XCTAssertEqual(PageScopeSummary.roleTitle(.notFound), "Not Found page")
+    }
+
+    // Owner 2026-12-01 2:18 PM: the Geometry Inspector's X/Y of an object its
+    // Section lays out are disabled with the pointer's explanation; a commit is
+    // refused aloud and writes nothing; Width stays editable.
+    @MainActor
+    func testGeometryInspectorXYOfAContainerLaidOutObjectAreDisabledAndWidthStaysEditable() async throws {
+        var announcements: [String] = []
+        let state = WorkspaceShellState(documentSession: DocumentSession(document: ProjectCreation.blank()),
+                                        announcementPoster: AccessibilityAnnouncementPoster { announcements.append($0) })
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        enum AdoptionFailure: Error { case timeout }
+        func settle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while state.canvasRenderPlan?.identity.revision != state.documentSession.document.revision
+                    || state.selectionState.sceneIdentity?.revision != state.documentSession.document.revision
+                    || state.canvasRenderPlan?.viewport != state.viewportState {
+                guard ContinuousClock.now < deadline else { throw AdoptionFailure.timeout }
+                await Task.yield()
+            }
+        }
+        try await settle()
+        state.performDefaultInsertion(.section, provenance: .menu)
+        try await settle()
+        let section = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(section)
+        state.performDefaultInsertion(.text, provenance: .menu)
+        try await settle()
+        let text = try XCTUnwrap(state.selectionState.primaryID)
+        state.selectLayer(text)
+        try await settle()
+        XCTAssertTrue(state.geometryPositionIsContainerLaidOut)
+        let explanation = WorkspaceShellState.containerLaidOutMoveExplanation
+        XCTAssertEqual(state.geometryInspectorAvailability(for: .x), .disabled(explanation))
+        XCTAssertEqual(state.geometryInspectorAvailability(for: .y), .disabled(explanation))
+        XCTAssertTrue(state.geometryInspectorAvailability(for: .width).isEnabled)
+        let before = try DocumentSerializer.encode(state.documentSession.document)
+        let history = state.documentSession.historySnapshot().undoEntries.count
+        let heard = announcements.count
+        XCTAssertFalse(state.commitGeometryInspectorValue(12, field: .x, provenance: .keyboard))
+        XCTAssertEqual(state.lastGeometryInspectorAnnouncement, explanation)
+        XCTAssertEqual(announcements.count, heard + 1)
+        XCTAssertEqual(announcements.last, explanation)
+        XCTAssertEqual(try DocumentSerializer.encode(state.documentSession.document), before, "Nothing written")
+        XCTAssertEqual(state.documentSession.historySnapshot().undoEntries.count, history, "No undo entry")
+        state.selectLayer(section)
+        try await settle()
+        XCTAssertFalse(state.geometryPositionIsContainerLaidOut, "A page-level Section keeps its own position fields")
     }
 }

@@ -81,3 +81,15 @@ features be finished, not only listed.
   the labeled-tuple `canvasLanguageStatusCache`; the `Toggle` with `Binding(get:set:)` in `CanvasLanguageBar`;
   the defaulted `localeID:` parameter of `BrowserPreviewController.build`; the `if A || B, case .string(let raw) = …`
   condition in `ComponentDefinitionGraphCopy.remap`; and the new tests.
+
+## Amendments (2026-12-01, AWS Quick lanes; unverified)
+
+- OD-090 part 1b (lane E1U): Mirror Layout is on at every open for a right-to-left default and off per window when turned
+  off (still view state, never persisted); moving, resizing and inline text editing work on the mirrored canvas through
+  `RightToLeftTransformMapping` (sign −1 for children their parent lays out and mirrors; mixed-direction selections refused).
+- OD-142 (lane E2M, schema 29): scoped variant text translations `locale.translation.v1.<locale>.variant.<target>.text`;
+  the `override.` scope is reserved for OD-090 part 2.
+- OD-080 part B and OD-090 part 2 (lane E3M, schema 29): item translations (`CollectionItem.translations`) and page-root
+  `page.*` translation keys (page name, title, description).
+- OD-189 (owner 2026-12-01 9:35 PM EST, lane QZ): per-language page titles and descriptions are edited in Website Settings ›
+  the page › Translations; Page scope › Search & Sharing shows a summary; page name translations stay in Page scope › Page.

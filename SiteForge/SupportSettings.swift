@@ -992,6 +992,15 @@ struct FeatureFlagID: Hashable, Comparable, Codable, Sendable, CustomStringConve
 
     /// Lane A batch A03 Component Libraries sheet (OD-046, ADR-0041).
     static let componentLibraries = FeatureFlagID(registered: "components.shared-libraries")
+
+    /// Wave E1 automatic snapshots on Save (OD-050a, ADR-0169).
+    static let automaticSnapshots = FeatureFlagID(registered: "versions.automatic-snapshots")
+
+    /// Wave E1 rendered (visual) comparison in Compare Versions (OD-050b, ADR-0169).
+    static let renderedComparison = FeatureFlagID(registered: "versions.rendered-compare")
+
+    /// Wave E1 staged File > Import Assets… sheet (OD-130, ADR-0170).
+    static let stagedAssetImport = FeatureFlagID(registered: "import.staged-assets")
 }
 
 /// A calendar day written `yyyy-MM-dd`, compared without time zones.
@@ -1056,6 +1065,18 @@ enum FeatureFlagRegistry {
               summary: "Shows File > Component Libraries… to export this project's components as a versioned library file and import, update, compare or detach libraries as read-only copies.",
               owner: "Code Forge; Codex verifies", introduced: FeatureFlagDate("2026-11-26")!,
               removeBy: FeatureFlagDate("2027-03-31")!, defaultEnabled: true, requirementIDs: ["SF-0906"]),
+        .init(id: .automaticSnapshots, title: "Automatic snapshots",
+              summary: "Shows the Snapshots sheet's \u{201C}Keep automatic snapshots when saving\u{201D} setting and its Automatic list. With the setting on for a project, Save keeps at most one automatic snapshot every 30 minutes and the 5 newest.",
+              owner: "Code Forge; Codex verifies", introduced: FeatureFlagDate("2026-12-01")!,
+              removeBy: FeatureFlagDate("2027-06-30")!, defaultEnabled: true, requirementIDs: ["SF-1301"]),
+        .init(id: .renderedComparison, title: "Visual comparison",
+              summary: "Shows the Visual view in Compare Versions: one page of both versions rendered like Local Preview at a chosen breakpoint and language, side by side, overlaid or with the changed areas marked.",
+              owner: "Code Forge; Codex verifies", introduced: FeatureFlagDate("2026-12-01")!,
+              removeBy: FeatureFlagDate("2027-06-30")!, defaultEnabled: true, requirementIDs: ["SF-1306"]),
+        .init(id: .stagedAssetImport, title: "Import Assets",
+              summary: "Shows File > Import Assets… to review images, fonts, video, audio and captions from files and folders before importing them together as one undoable change.",
+              owner: "Code Forge; Codex verifies", introduced: FeatureFlagDate("2026-12-01")!,
+              removeBy: FeatureFlagDate("2027-06-30")!, defaultEnabled: true, requirementIDs: ["SF-0309"]),
     ]
 
     enum Issue: Hashable, Sendable {

@@ -74,4 +74,27 @@ final class ArchitectureBoundaryTests: XCTestCase {
         )
         XCTAssertEqual(LaunchPreviewScenario.from(composition: enabled), .loadingDeterminate)
     }
+
+    // ADR-0165 (lane C3a): "is this a website page" is `PageRole.isWebsiteRoute`
+    // (or `allowsPageFlow` for page-flow rules), so the shared site header and
+    // footer graph is never mistaken for a page by a new raw comparison. The
+    // remaining call sites may only go down.
+    func testNoNewRawComponentDefinitionPageFilters() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let allowed: [String: Int] = [
+            "InsertionModel.swift": 3, "TransformModel.swift": 4,
+            "WorkspaceShellModel.swift": 2, "WorkspaceShellView.swift": 2,
+        ]
+        let sources = root.appendingPathComponent("SiteForge", isDirectory: true)
+        let names = try FileManager.default.contentsOfDirectory(atPath: sources.path).filter { $0.hasSuffix(".swift") }
+        XCTAssertTrue(names.contains("DocumentModel.swift"))
+        for name in names {
+            let text = try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+            let raw = text.components(separatedBy: "!= .componentDefinition").count - 1
+            let qualified = text.components(separatedBy: "!= PageRole.componentDefinition").count - 1
+            XCTAssertLessThanOrEqual(raw + qualified, allowed[name] ?? 0,
+                                     "\(name): use PageRole.isWebsiteRoute or PageRole.allowsPageFlow")
+        }
+    }
 }

@@ -796,6 +796,50 @@ final class CanvasTextRenderingTests: XCTestCase {
         }
     }
 
+    // SF-0403-002, SF-0407 (U6 with U2): each live-transform tick replaces the
+    // one preview outline and the handle at the new frame at zoom; re-delivering
+    // an unchanged tick (U2's change checks) keeps them correct, with no stale
+    // second outline left behind.
+    func testNativeTransformPreviewLayersFollowEachTickWithoutStaleOutlineAtZoom() throws {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 700, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        let root = try XCTUnwrap(view.layer)
+        let zoom = 2.0, origin = WorldPoint(x: -40, y: 25)
+        view.viewportState = try CanvasViewportState(worldOrigin: origin,
+            viewportSize: .init(width: 700, height: 500), zoom: CanvasZoom(zoom), pixelRatio: CanvasPixelRatio(2))
+        let nodeID = NodeID(), previewID = CanvasOverlayID(), handleID = CanvasOverlayID()
+        func overlays(_ frame: WorldRect) -> [CanvasEditorOverlay] {
+            [CanvasEditorOverlay(id: previewID, objectID: nodeID, frame: frame, kind: "transform-preview"),
+             CanvasEditorOverlay(id: handleID, objectID: nodeID,
+                frame: .init(origin: .init(x: frame.maxX - 2, y: frame.maxY - 2), size: .init(width: 4, height: 4)),
+                kind: "transform-handle-bottomRight")]
+        }
+        let container = try XCTUnwrap(root.sublayers?.first { $0.name == "renderer.editor-overlays" })
+        let start = WorldRect(origin: .init(x: 10, y: 20), size: .init(width: 100, height: 40))
+        let grown = WorldRect(origin: .init(x: 10, y: 20), size: .init(width: 124, height: 56))
+        for (tick, frame) in [start, grown, grown].enumerated() {
+            view.transformOverlays = overlays(frame)
+            let previews = container.sublayers?.filter { $0.name == "renderer.overlay.transform-preview" } ?? []
+            XCTAssertEqual(previews.count, 1, "tick \(tick): exactly one live outline")
+            let painted = container.convert(try XCTUnwrap(previews.first).frame, to: root)
+            XCTAssertEqual(painted.minX, (frame.origin.x - origin.x) * zoom, accuracy: 0.5, "tick \(tick)")
+            XCTAssertEqual(painted.minY, (frame.origin.y - origin.y) * zoom, accuracy: 0.5, "tick \(tick)")
+            XCTAssertEqual(painted.width, frame.size.width * zoom, accuracy: 0.5, "tick \(tick)")
+            XCTAssertEqual(painted.height, frame.size.height * zoom, accuracy: 0.5, "tick \(tick)")
+            let handle = try XCTUnwrap(view.subviews.first { $0.accessibilityIdentifier() == "canvas.transform.handle.bottomRight" })
+            XCTAssertEqual(handle.frame.midX, (frame.maxX - origin.x) * zoom, accuracy: 0.5, "tick \(tick)")
+            XCTAssertEqual(handle.frame.midY, (frame.maxY - origin.y) * zoom, accuracy: 0.5, "tick \(tick)")
+        }
+        view.transformOverlays = []
+        XCTAssertTrue(container.sublayers?.contains { $0.name == "renderer.overlay.transform-preview" } != true)
+        XCTAssertNil(view.subviews.first { $0.accessibilityIdentifier() == "canvas.transform.handle.bottomRight" })
+    }
+
     // SF-1102-001/006: Button surfaces must not suppress their authored text
     // subtree. Link and Button glyphs use the same upright layout at zoom.
     func testControlGlyphPixelsRemainVisibleWithinAuthoredBounds() throws {
@@ -899,6 +943,252 @@ final class CanvasTextRenderingTests: XCTestCase {
         }
     }
 
+    // SF-1601-007, SF-0407-003 (U2): SwiftUI re-delivers the same render plan
+    // on every published change, including each drag tick. A plan whose raster
+    // is already composed keeps its tile layers; a new plan replaces them.
+    func testNativeViewportReassignedUnchangedPlanKeepsComposedTileLayers() throws {
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        view.setFrameSize(view.bounds.size)
+        let viewport = try CanvasViewportState(viewportSize: .init(width: 700, height: 500))
+        view.viewportState = viewport
+        let documentID = DocumentID()
+        func makePlan(revision: UInt64, rgba: [Double]) throws -> CanvasRenderPlan {
+            let object = CanvasRenderObject(id: NodeID(),
+                frame: .init(origin: .init(x: 80, y: 60), size: .init(width: 240, height: 160)),
+                clipRect: nil, paintOrder: 0, style: .frameSurface, isVisible: true,
+                accessibilityLabel: "Authored Frame", fillRGBA: rgba)
+            let identity = CanvasRenderRequestIdentity(documentID: documentID, revision: revision,
+                sceneID: viewport.sceneID, sceneGeneration: revision, viewportGeneration: 1, scale: viewport.pixelRatio)
+            return try CanvasRendererCore().prepare(scene: .init(identity: identity, surfaceID: .init(), objects: [object]),
+                overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        }
+        let first = try makePlan(revision: 1, rgba: [0.6, 0.2, 0.8, 1])
+        view.renderPlan = first
+        let content = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "renderer.authored-content" })
+        let tiles = try XCTUnwrap(content.sublayers)
+        XCTAssertFalse(tiles.isEmpty)
+        for _ in 0..<3 {
+            view.viewportState = viewport
+            view.renderPlan = first
+        }
+        XCTAssertEqual(content.sublayers?.count, tiles.count)
+        for (retained, original) in zip(content.sublayers ?? [], tiles) {
+            XCTAssertTrue(retained === original, "An unchanged plan must not re-raster its tiles")
+        }
+        view.renderPlan = try makePlan(revision: 2, rgba: [0.1, 0.5, 0.3, 1])
+        XCTAssertFalse(content.sublayers?.isEmpty ?? true)
+        XCTAssertFalse(content.sublayers?.contains { layer in tiles.contains { $0 === layer } } ?? true,
+                       "A changed plan must compose new tiles")
+    }
+
+    // SF-1601-007, SF-0407-003 (U2): unchanged overlay inputs re-delivered by
+    // SwiftUI do not rebuild editor overlay layers; a changed input does.
+    func testNativeViewportUnchangedOverlayInputsKeepOverlayLayers() throws {
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        view.setFrameSize(view.bounds.size)
+        let viewport = try CanvasViewportState(viewportSize: .init(width: 700, height: 500))
+        view.viewportState = viewport
+        let documentID = DocumentID()
+        func makePlan(revision: UInt64, rgba: [Double]) throws -> CanvasRenderPlan {
+            let object = CanvasRenderObject(id: NodeID(),
+                frame: .init(origin: .init(x: 80, y: 60), size: .init(width: 240, height: 160)),
+                clipRect: nil, paintOrder: 0, style: .frameSurface, isVisible: true,
+                accessibilityLabel: "Authored Frame", fillRGBA: rgba)
+            let identity = CanvasRenderRequestIdentity(documentID: documentID, revision: revision,
+                sceneID: viewport.sceneID, sceneGeneration: revision, viewportGeneration: 1, scale: viewport.pixelRatio)
+            return try CanvasRendererCore().prepare(scene: .init(identity: identity, surfaceID: .init(), objects: [object]),
+                overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        }
+        view.renderPlan = try makePlan(revision: 1, rgba: [0.6, 0.2, 0.8, 1])
+        let overlays = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "renderer.editor-overlays" })
+        let preview = CanvasEditorOverlay(id: CanvasOverlayID(), objectID: NodeID(),
+            frame: .init(origin: .init(x: 20, y: 20), size: .init(width: 40, height: 30)), kind: "insertion-preview")
+        view.insertionPreviewOverlay = preview
+        let layers = try XCTUnwrap(overlays.sublayers)
+        XCTAssertTrue(layers.contains { $0.name == "renderer.overlay.insertion-preview" })
+        for _ in 0..<3 {
+            view.viewportState = viewport
+            view.selectionOverlayPlan = nil
+            view.selectionMarqueePresentation = nil
+            view.insertionPreviewOverlay = preview
+            view.transformOverlays = []
+            view.authoredGuides = []
+            view.guidePreview = nil
+            view.snapResolution = nil
+            view.selectedGuideID = nil
+        }
+        XCTAssertEqual(overlays.sublayers?.count, layers.count)
+        for (retained, original) in zip(overlays.sublayers ?? [], layers) {
+            XCTAssertTrue(retained === original, "Unchanged overlay inputs must not rebuild overlay layers")
+        }
+        view.insertionPreviewOverlay = CanvasEditorOverlay(id: CanvasOverlayID(), objectID: NodeID(),
+            frame: .init(origin: .init(x: 30, y: 20), size: .init(width: 40, height: 30)), kind: "insertion-preview")
+        let moved = try XCTUnwrap(overlays.sublayers?.first { $0.name == "renderer.overlay.insertion-preview" })
+        XCTAssertFalse(layers.contains { $0 === moved }, "A changed overlay input must rebuild")
+    }
+
+    // SF-0407-003/006, SF-0405-006 (U5): unselected authored bounds are
+    // editor-only outlines (solid for containers, dashed for text) in their
+    // own editor container. They lie fully inside each object, skip hidden
+    // objects, follow pan/zoom with the retained raster without a rebuild,
+    // honor View > Object Outlines and never enter authored tiles or text.
+    func testNativeObjectOutlinesAreEditorOnlyLayersThatFollowViewport() throws {
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        view.setFrameSize(view.bounds.size)
+        let initial = try CanvasViewportState(viewportSize: .init(width: 700, height: 500),
+            contentBounds: .init(origin: .init(x: 0, y: 0), size: .init(width: 700, height: 500)))
+        view.viewportState = initial
+        let section = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 80, y: 60), size: .init(width: 400, height: 120)),
+            clipRect: nil, paintOrder: 0, style: .sectionSurface, isVisible: true,
+            accessibilityLabel: "Header", fillRGBA: [0.89, 0.91, 0.94, 1])
+        let text = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 100, y: 80), size: .init(width: 120, height: 24)),
+            clipRect: nil, paintOrder: 1, style: .textPlaceholder, isVisible: true,
+            accessibilityLabel: "Text object", plainText: "Title")
+        let hidden = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 500, y: 300), size: .init(width: 100, height: 100)),
+            clipRect: nil, paintOrder: 2, style: .frameSurface, isVisible: false, accessibilityLabel: "Hidden")
+        let documentID = DocumentID()
+        func plan(_ viewport: CanvasViewportState) throws -> CanvasRenderPlan {
+            let identity = CanvasRenderRequestIdentity(documentID: documentID, revision: 1,
+                sceneID: viewport.sceneID, sceneGeneration: 1, viewportGeneration: 1, scale: viewport.pixelRatio)
+            return try CanvasRendererCore().prepare(scene: .init(identity: identity, surfaceID: .init(),
+                objects: [section, text, hidden]), overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        }
+        view.renderPlan = try plan(initial)
+        let root = try XCTUnwrap(view.layer)
+        let outlines = try XCTUnwrap(root.sublayers?.first { $0.name == "renderer.editor-outlines" })
+        func shape(_ name: String) -> CAShapeLayer? {
+            outlines.sublayers?.first { $0.name == "renderer.editor-outline.\(name)" } as? CAShapeLayer
+        }
+        func viewportRect(_ frame: WorldRect, in viewport: CanvasViewportState) throws -> CGRect {
+            let origin = try viewport.transform.worldToViewport(frame.origin)
+            return CGRect(x: origin.x, y: origin.y,
+                          width: frame.size.width * viewport.zoom.value, height: frame.size.height * viewport.zoom.value)
+        }
+        func assertPainted(_ candidate: CAShapeLayer?, _ expected: CGRect, _ message: String,
+                           line: UInt = #line) throws {
+            let layer = try XCTUnwrap(candidate, message, line: line)
+            let path = try XCTUnwrap(layer.path, message, line: line)
+            let painted = layer.convert(path.boundingBoxOfPath, to: root)
+            XCTAssertEqual(painted.minX, expected.minX, accuracy: 0.000001, message, line: line)
+            XCTAssertEqual(painted.minY, expected.minY, accuracy: 0.000001, message, line: line)
+            XCTAssertEqual(painted.width, expected.width, accuracy: 0.000001, message, line: line)
+            XCTAssertEqual(painted.height, expected.height, accuracy: 0.000001, message, line: line)
+        }
+        let containers = try XCTUnwrap(shape("containers"))
+        XCTAssertNil(containers.fillColor)
+        XCTAssertNil(containers.lineDashPattern, "Containers use a solid outline")
+        XCTAssertNotNil(containers.strokeColor)
+        XCTAssertEqual(containers.lineWidth, 1)
+        XCTAssertNotNil(shape("text")?.lineDashPattern, "Text boxes use a dashed outline")
+        // Inset by half the 1-pt stroke: the whole stroke lies inside the
+        // object, and the hidden object adds nothing to the union.
+        try assertPainted(containers, viewportRect(section.frame, in: initial).insetBy(dx: 0.5, dy: 0.5), "containers")
+        try assertPainted(shape("text"), viewportRect(text.frame, in: initial).insetBy(dx: 0.5, dy: 0.5), "text")
+        var raster = initial
+        for zoom in [0.5, 2.0] {
+            let live = try CanvasViewportState(sceneID: initial.sceneID, worldOrigin: .init(x: -20, y: 10),
+                viewportSize: initial.viewportSize, contentBounds: initial.contentBounds,
+                zoom: .init(zoom), pixelRatio: initial.pixelRatio)
+            let retained = try XCTUnwrap(shape("containers"))
+            view.viewportState = live
+            XCTAssertTrue(shape("containers") === retained, "A pan/zoom frame reprojects outlines without rebuilding them")
+            let ratio = zoom / raster.zoom.value
+            try assertPainted(retained, viewportRect(section.frame, in: live).insetBy(dx: 0.5 * ratio, dy: 0.5 * ratio),
+                              "reprojected at zoom \(zoom)")
+            view.renderPlan = try plan(live)
+            raster = live
+            try assertPainted(shape("containers"), viewportRect(section.frame, in: live).insetBy(dx: 0.5, dy: 0.5),
+                              "re-planned at zoom \(zoom)")
+            try assertPainted(shape("text"), viewportRect(text.frame, in: live).insetBy(dx: 0.5, dy: 0.5),
+                              "re-planned text at zoom \(zoom)")
+        }
+        view.showsObjectOutlines = false
+        XCTAssertTrue(outlines.sublayers?.isEmpty ?? true, "View > Object Outlines off removes every outline")
+        view.showsObjectOutlines = true
+        XCTAssertNotNil(shape("containers"))
+        XCTAssertNotNil(shape("text"))
+        for name in ["renderer.authored-content", "renderer.authored-text", "renderer.editor-overlays"] {
+            let container = try XCTUnwrap(root.sublayers?.first { $0.name == name })
+            XCTAssertFalse(container.sublayers?.contains { $0.name?.hasPrefix("renderer.editor-outline") == true } ?? false,
+                           "Outlines stay out of \(name)")
+        }
+    }
+
+    // SF-0407-003, SF-0403-002 (U5 with U6): only a live transform preview
+    // removes the transformed object's outline, with its descendants, so no
+    // outline stays at the pre-drag frame. Settled selection overlays and
+    // later ticks of the same drag keep the existing outline layers.
+    func testNativeObjectOutlinesSkipOnlyObjectsUnderLiveTransform() throws {
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        view.setFrameSize(view.bounds.size)
+        let viewport = try CanvasViewportState(viewportSize: .init(width: 700, height: 500))
+        view.viewportState = viewport
+        let section = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 80, y: 60), size: .init(width: 400, height: 120)),
+            clipRect: nil, paintOrder: 0, style: .sectionSurface, isVisible: true, accessibilityLabel: "Section")
+        let child = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 128, y: 80), size: .init(width: 120, height: 24)),
+            clipRect: nil, paintOrder: 1, style: .textPlaceholder, isVisible: true,
+            accessibilityLabel: "Child text", plainText: "Child", parentNodeID: section.id)
+        let frame = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 520, y: 300), size: .init(width: 100, height: 80)),
+            clipRect: nil, paintOrder: 2, style: .frameSurface, isVisible: true, accessibilityLabel: "Frame")
+        let identity = CanvasRenderRequestIdentity(documentID: DocumentID(), revision: 1,
+            sceneID: viewport.sceneID, sceneGeneration: 1, viewportGeneration: 1, scale: viewport.pixelRatio)
+        view.renderPlan = try CanvasRendererCore().prepare(scene: .init(identity: identity, surfaceID: .init(),
+            objects: [section, child, frame]), overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        let outlines = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "renderer.editor-outlines" })
+        func shape(_ name: String) -> CAShapeLayer? {
+            outlines.sublayers?.first { $0.name == "renderer.editor-outline.\(name)" } as? CAShapeLayer
+        }
+        func rect(_ object: CanvasRenderObject) throws -> CGRect {
+            let origin = try viewport.transform.worldToViewport(object.frame.origin)
+            return CGRect(x: origin.x, y: origin.y, width: object.frame.size.width * viewport.zoom.value,
+                          height: object.frame.size.height * viewport.zoom.value).insetBy(dx: 0.5, dy: 0.5)
+        }
+        func assertSameLayers(_ expected: [CALayer], _ message: String, line: UInt = #line) {
+            XCTAssertEqual(outlines.sublayers?.count, expected.count, message, line: line)
+            for (retained, original) in zip(outlines.sublayers ?? [], expected) {
+                XCTAssertTrue(retained === original, message, line: line)
+            }
+        }
+        let everything = try XCTUnwrap(shape("containers")?.path?.boundingBoxOfPath)
+        let expectedAll = try rect(section).union(rect(frame))
+        XCTAssertEqual(everything.minX, expectedAll.minX, accuracy: 0.000001)
+        XCTAssertEqual(everything.maxX, expectedAll.maxX, accuracy: 0.000001)
+        XCTAssertNotNil(shape("text"))
+        let settled = outlines.sublayers ?? []
+        let selection = CanvasEditorOverlay(id: CanvasOverlayID(), objectID: section.id, frame: section.frame,
+                                            kind: "transform-selection")
+        view.transformOverlays = [selection]
+        assertSameLayers(settled, "A settled selection keeps every outline without a rebuild")
+        let previewID = CanvasOverlayID()
+        func preview(dx: Double) -> CanvasEditorOverlay {
+            CanvasEditorOverlay(id: previewID, objectID: section.id,
+                frame: .init(origin: .init(x: section.frame.origin.x + dx, y: section.frame.origin.y),
+                             size: section.frame.size), kind: "transform-preview")
+        }
+        view.transformOverlays = [selection, preview(dx: 10)]
+        XCTAssertNil(shape("text"), "The transformed container's descendants drop their outlines too")
+        let remaining = try XCTUnwrap(shape("containers")?.path?.boundingBoxOfPath)
+        let frameOnly = try rect(frame)
+        XCTAssertEqual(remaining.minX, frameOnly.minX, accuracy: 0.000001, "No outline at the pre-drag frame")
+        XCTAssertEqual(remaining.minY, frameOnly.minY, accuracy: 0.000001)
+        XCTAssertEqual(remaining.width, frameOnly.width, accuracy: 0.000001)
+        XCTAssertEqual(remaining.height, frameOnly.height, accuracy: 0.000001)
+        let dragging = outlines.sublayers ?? []
+        view.transformOverlays = [selection, preview(dx: 24)]
+        assertSameLayers(dragging, "Later ticks of the same drag do not rebuild outlines")
+        view.transformOverlays = []
+        XCTAssertNotNil(shape("text"))
+        let restored = try XCTUnwrap(shape("containers")?.path?.boundingBoxOfPath)
+        XCTAssertEqual(restored.minX, expectedAll.minX, accuracy: 0.000001)
+        XCTAssertEqual(restored.maxX, expectedAll.maxX, accuracy: 0.000001)
+    }
+
     // SF-0401-003/004: the artboard mask belongs to the container's local
     // coordinates even while old valid raster is reprojected during pan/zoom.
     func testNativeViewportArtboardMaskSharesLiveViewportDuringReprojection() throws {
@@ -989,6 +1279,91 @@ final class CanvasTextRenderingTests: XCTestCase {
         XCTAssertTrue(content.sublayers?.isEmpty ?? true, "A new scene cannot reuse another scene's pixels")
         view.renderPlan = nil
         XCTAssertTrue(content.sublayers?.isEmpty ?? true)
+    }
+
+    // SF-0406-001/002/004 (U7): while a node is edited inline, its committed
+    // glyphs must not show through the transparent editor. Only that node's
+    // authored-text layer is hidden; re-delivered and rebuilt plans keep it
+    // hidden; Escape restores it without a new plan; a committed plan shows
+    // the new text exactly once.
+    func testNativeInlineEditingHidesOnlyEditedCommittedTextLayer() throws {
+        let view = NativeCanvasViewportView(frame: .init(x: 0, y: 0, width: 700, height: 500))
+        view.setFrameSize(view.bounds.size)
+        let initial = try CanvasViewportState(viewportSize: .init(width: 700, height: 500))
+        view.viewportState = initial
+        let edited = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 80, y: 60), size: .init(width: 240, height: 24)),
+            clipRect: nil, paintOrder: 0, style: .textPlaceholder, isVisible: true,
+            accessibilityLabel: "Edited text", plainText: "Hello old sentence")
+        let other = CanvasRenderObject(id: NodeID(),
+            frame: .init(origin: .init(x: 80, y: 120), size: .init(width: 240, height: 24)),
+            clipRect: nil, paintOrder: 1, style: .textPlaceholder, isVisible: true,
+            accessibilityLabel: "Other text", plainText: "Other")
+        let documentID = DocumentID()
+        func plan(_ objects: [CanvasRenderObject], revision: UInt64,
+                  viewport: CanvasViewportState) throws -> CanvasRenderPlan {
+            let identity = CanvasRenderRequestIdentity(documentID: documentID, revision: revision,
+                sceneID: viewport.sceneID, sceneGeneration: revision, viewportGeneration: 1,
+                scale: viewport.pixelRatio)
+            return try CanvasRendererCore().prepare(
+                scene: .init(identity: identity, surfaceID: .init(), objects: objects),
+                overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        }
+        let committed = try plan([edited, other], revision: 1, viewport: initial)
+        view.renderPlan = committed
+        let text = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "renderer.authored-text" })
+        func layers(_ id: NodeID) -> [CALayer] {
+            text.sublayers?.filter { $0.name == "renderer.authored-text.\(id.description)" } ?? []
+        }
+        func string(_ layer: CALayer?) -> String? {
+            ((layer as? CATextLayer)?.string as? NSAttributedString)?.string
+        }
+        func editors() -> [InlineCanvasTextView] { view.subviews.compactMap { $0 as? InlineCanvasTextView } }
+        XCTAssertEqual(layers(edited.id).map(\.isHidden), [false])
+        let identity = TextEditOperationIdentity(sessionID: TextEditSessionID(), documentID: documentID,
+            pageID: PageID(), revision: 1, sceneID: initial.sceneID, rendererGeneration: 1,
+            nodeID: edited.id)
+        func present(_ draft: String) {
+            view.textEditingPresentation = InlineTextEditorPresentation(identity: identity, text: draft,
+                selection: TextEditRange(location: (draft as NSString).length, length: 0),
+                frame: edited.frame)
+        }
+        func assertOnlyEditedHidden(_ message: String) {
+            XCTAssertEqual(layers(edited.id).map(\.isHidden), [true], message)
+            XCTAssertEqual(layers(other.id).map(\.isHidden), [false], message)
+            let visible = (text.sublayers ?? []).filter { !$0.isHidden }.compactMap { string($0) }
+            XCTAssertEqual(visible, ["Other"], message)
+        }
+        present("Hello old sentence")
+        assertOnlyEditedHidden("begin editing")
+        present("Hello") // Backspace removed " old sentence".
+        assertOnlyEditedHidden("after deleting")
+        present("Hello new words") // A new sentence typed after the deletion.
+        assertOnlyEditedHidden("after typing")
+        XCTAssertEqual(editors().map(\.string), ["Hello new words"])
+        view.renderPlan = committed // SwiftUI re-delivery of the same plan (U2 skips re-adoption).
+        assertOnlyEditedHidden("re-delivered plan")
+        let panned = try CanvasViewportState(sceneID: initial.sceneID, worldOrigin: .init(x: -30, y: 20),
+            viewportSize: initial.viewportSize, contentBounds: initial.contentBounds,
+            zoom: CanvasZoom(1.5), pixelRatio: initial.pixelRatio)
+        view.viewportState = panned
+        view.renderPlan = try plan([edited, other], revision: 1, viewport: panned) // Layers rebuilt.
+        assertOnlyEditedHidden("rebuilt plan while editing")
+        // Escape: committed text returns at once, without a new plan.
+        view.textEditingPresentation = nil
+        XCTAssertEqual(layers(edited.id).map(\.isHidden), [false])
+        XCTAssertEqual(string(layers(edited.id).first), "Hello old sentence")
+        XCTAssertTrue(editors().isEmpty)
+        // Commit: the next plan carries the committed draft, drawn once and visible.
+        present("Hello new words")
+        assertOnlyEditedHidden("second session")
+        view.textEditingPresentation = nil
+        let committedEdit = CanvasRenderObject(id: edited.id, frame: edited.frame, clipRect: nil,
+            paintOrder: 0, style: .textPlaceholder, isVisible: true,
+            accessibilityLabel: "Edited text", plainText: "Hello new words")
+        view.renderPlan = try plan([committedEdit, other], revision: 2, viewport: panned)
+        XCTAssertEqual(layers(edited.id).map(\.isHidden), [false])
+        XCTAssertEqual(layers(edited.id).compactMap { string($0) }, ["Hello new words"])
     }
 
     // SF-0401-001, SF-0401-004, SF-0402-006, SF-0405-006, SF-0406-001 —
@@ -1740,6 +2115,106 @@ final class CanvasTextRenderingTests: XCTestCase {
         XCTAssertGreaterThan(edge.red, edge.blue, "Four authored points cover the fourth inside pixel")
         XCTAssertEqual(Int(borderEdge.alpha), 128, accuracy: 2, "Fill and border share one object-opacity group")
         XCTAssertEqual(Int(middle.alpha), 128, accuracy: 2)
+    }
+
+    // MARK: OD-157 container opacity groups (owner 2026-12-01 11:53 AM, lane F2)
+
+    private func groupedOpacityTileBytes(_ objects: [CanvasRenderObject], viewport: CanvasViewportState) -> Data {
+        let width = 300, height = 120
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { rawBuffer in
+            let context = CGContext(
+                data: rawBuffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            let root = CALayer()
+            root.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            root.isGeometryFlipped = true
+            let container = CALayer()
+            container.frame = root.bounds
+            container.isGeometryFlipped = false
+            root.addSublayer(container)
+            let layer = CanvasContentTileLayer()
+            layer.frame = root.bounds
+            layer.contentsScale = 1
+            layer.viewportState = viewport
+            layer.objects = objects
+            layer.groupOpacity = CanvasGroupOpacityPlan.make(objects: objects)
+            layer.tileOrigin = layer.frame.origin
+            container.addSublayer(layer)
+            layer.setNeedsDisplay()
+            root.render(in: context)
+        }
+        return Data(bytes)
+    }
+
+    func testPageFlowContainerOpacityPaintsItsSubtreeAsOneGroupLikeBrowsers() throws {
+        let viewport = try CanvasViewportState(
+            worldOrigin: .init(x: 0, y: 0),
+            viewportSize: .init(width: 300, height: 120),
+            contentBounds: .init(origin: .init(x: -2_000, y: -2_000), size: .init(width: 8_000, height: 8_000)),
+            zoom: .actualSize,
+            pixelRatio: try CanvasPixelRatio(1)
+        )
+        let sectionID = NodeID()
+        let childID = NodeID()
+        let sectionFrame = WorldRect(origin: .init(x: 20, y: 20), size: .init(width: 200, height: 80))
+        let childFrame = WorldRect(origin: .init(x: 60, y: 40), size: .init(width: 60, height: 40))
+        func objects(pageFlow: Bool) -> [CanvasRenderObject] {
+            let section = CanvasRenderObject(
+                id: sectionID, frame: sectionFrame, clipRect: nil, paintOrder: 0,
+                style: .sectionSurface, isVisible: true, accessibilityLabel: "Section",
+                fillRGBA: [1, 0, 0, 1], opacity: 0.5, pageFlowRole: pageFlow ? .body : nil
+            )
+            let child = CanvasRenderObject(
+                id: childID, frame: childFrame, clipRect: nil, paintOrder: 1,
+                style: .frameSurface, isVisible: true, accessibilityLabel: "Frame",
+                fillRGBA: [0, 0, 1, 1], opacity: 1, parentNodeID: sectionID
+            )
+            return [section, child]
+        }
+        // The pure plan: only page-flow pages group; the container draws its own
+        // surface at full alpha inside the group; contents inherit the group.
+        XCTAssertEqual(CanvasGroupOpacityPlan.make(objects: objects(pageFlow: false)), .empty)
+        let plan = CanvasGroupOpacityPlan.make(objects: objects(pageFlow: true))
+        XCTAssertEqual(plan.groupOpacity, [sectionID: 0.5])
+        XCTAssertEqual(plan.groupChain(for: childID), [sectionID])
+        XCTAssertEqual(plan.groupChain(for: sectionID), [sectionID])
+        XCTAssertEqual(plan.inheritedOpacity(for: childID), 0.5, accuracy: 0.000_1)
+        XCTAssertEqual(plan.inheritedOpacity(for: sectionID), 1, accuracy: 0.000_1)
+        XCTAssertEqual(plan.ownAlpha(of: objects(pageFlow: true)[0]), 1, accuracy: 0.000_1)
+
+        let childOrigin = try viewport.transform.worldToViewport(childFrame.origin)
+        let sectionOrigin = try viewport.transform.worldToViewport(sectionFrame.origin)
+        let childCenter = (x: Int((childOrigin.x + 30).rounded()), y: Int((childOrigin.y + 20).rounded()))
+        let sectionOnly = (x: Int((sectionOrigin.x + 12).rounded()), y: Int((sectionOrigin.y + 10).rounded()))
+        let perObject = groupedOpacityTileBytes(objects(pageFlow: false), viewport: viewport)
+        let grouped = groupedOpacityTileBytes(objects(pageFlow: true), viewport: viewport)
+        // Static layout (per object): the opaque child stays opaque.
+        XCTAssertEqual(rgba(at: childCenter, in: perObject, width: 300, height: 120).alpha, 255)
+        // Page flow (one group): the child fades with its container and the red
+        // container does not show through it (composited first, then faded).
+        let child = rgba(at: childCenter, in: grouped, width: 300, height: 120)
+        XCTAssertTrue((125...131).contains(Int(child.alpha)), "group alpha \(child.alpha)")
+        XCTAssertLessThan(Int(child.red), 16, "the container must not bleed through its own contents")
+        // The container alone looks the same either way.
+        for bytes in [perObject, grouped] {
+            let alone = rgba(at: sectionOnly, in: bytes, width: 300, height: 120)
+            XCTAssertTrue((125...131).contains(Int(alone.alpha)), "container alpha \(alone.alpha)")
+        }
+        // Authored text is composited above the tiles: it takes the group factor.
+        let text = CanvasRenderObject(
+            id: NodeID(), frame: childFrame, clipRect: nil, paintOrder: 2,
+            style: .textPlaceholder, isVisible: true, accessibilityLabel: "Text object",
+            plainText: "Hello", opacity: 0.8, parentNodeID: sectionID
+        )
+        let textLayer = try XCTUnwrap(CanvasAuthoredTextLayerFactory.makeLayer(
+            for: text, viewport: viewport, contentsScale: 1,
+            inheritedOpacity: CanvasGroupOpacityPlan.make(objects: objects(pageFlow: true) + [text]).inheritedOpacity(for: text.id)))
+        XCTAssertEqual(Double(textLayer.opacity), 0.4, accuracy: 0.000_1)
+        let unaffected = try XCTUnwrap(CanvasAuthoredTextLayerFactory.makeLayer(for: text, viewport: viewport, contentsScale: 1))
+        XCTAssertEqual(Double(unaffected.opacity), 0.8, accuracy: 0.000_1)
     }
 
     private func rasterizedBytes(object: CanvasRenderObject, viewport: CanvasViewportState, backingScale: Double = 1, includeText: Bool = false) -> Data {

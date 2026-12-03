@@ -343,12 +343,14 @@ else:
         self.assertEqual(failures[0]["failureText"], "assertion")
 
     def _collect_with_fake_tools(self, build_fails=False, blocked=False, mode="full", root=None, ui_cases=None, selectors=(),
-                                 fail_ready_stages=True, ui_results=None, split_ui_result=False):
+                                 fail_ready_stages=True, ui_results=None, split_ui_result=False, failed_exports=(), ui_log=None):
         if root is None:
             folder = tempfile.TemporaryDirectory()
             self.addCleanup(folder.cleanup)
             root = Path(folder.name)
         run = Path(tempfile.mkdtemp(dir=root, prefix="run-"))
+        if ui_log is not None:
+            (run / "ui.log").write_text(ui_log)
         (root / "scripts").mkdir(exist_ok=True)
         shutil.copyfile(SOURCE.with_name("ci-test-accounting.py"), root / "scripts/ci-test-accounting.py")
         cases = {"code": ["Suite/testBad"], "ui": ["Suite/testExample"] if ui_cases is None else ui_cases}
@@ -411,6 +413,8 @@ else:
                                  for item, outcome, reasons in outcomes],
                 }]}
                 kwargs["stdout"].write(runner.json.dumps(results if "tests" in args else summary))
+                if "tests" in args and bundle_name in failed_exports:
+                    return SimpleNamespace(returncode=1)
             return SimpleNamespace(returncode=0)
         awake = SimpleNamespace(terminate=lambda: None, wait=lambda: 0)
         with patch.object(collector, "preflight", side_effect=preflight), patch.object(collector, "command", side_effect=command), \
@@ -456,6 +460,57 @@ else:
                                                        split_ui_result=True)
         self.assertEqual(code, 1)
         self.assertIn("duplicates=['SiteForgeUITests/Suite/testBeforePause']", state["stages"]["ui"]["detail"])
+
+    def test_local_gate_rejects_expected_failure_outcome(self):
+        code, state, _ = self._collect_with_fake_tools(mode="ui", ui_results=[("Suite/testExample", "Expected Failure", [])])
+        self.assertEqual(code, 1)
+        self.assertEqual(state["stages"]["ui"]["status"], "blocked")
+        self.assertIn("nonterminal or unknown result 'Expected Failure'", state["stages"]["ui"]["detail"])
+
+    def test_local_gate_rejects_policy_reason_on_a_selector_outside_the_skip_policy(self):
+        reason = "Requires the owner-open independent Dark Flow project"
+        code, state, _ = self._collect_with_fake_tools(mode="ui", ui_results=[("Suite/testExample", "Skipped", [reason])])
+        self.assertEqual(code, 1)
+        self.assertEqual(state["stages"]["ui"]["status"], "failed")
+        self.assertEqual([item["selector"] for item in state["stages"]["ui"]["unexpectedOutcomes"]],
+                         ["SiteForgeUITests/Suite/testExample"])
+        self.assertEqual([item["selector"] for item in runner.failed_selectors(state["stages"])],
+                         ["SiteForgeUITests/Suite/testExample"])
+
+    def test_local_gate_restores_skip_reason_only_from_the_exact_transcript_line(self):
+        item = "SiteForgeLaunchTests/testOwnerDarkFlowNativeThemeAndFlow"
+        transcript = ("/Users/owner/SiteForge/SiteForgeUITests/SiteForgeLaunchTests.swift:12: "
+                      "-[SiteForgeUITests.SiteForgeLaunchTests testOwnerDarkFlowNativeThemeAndFlow] : "
+                      "Test skipped - Requires the owner-open independent Dark Flow project\n")
+        for log, expected_code, expected_status in [(transcript, 0, "passed"),
+                                                    (transcript.replace("Dark Flow project", "fixture"), 1, "failed")]:
+            with self.subTest(expected_status=expected_status):
+                code, state, _ = self._collect_with_fake_tools(mode="ui", ui_cases=[item], ui_log=log,
+                                                               ui_results=[(item, "Skipped", [])])
+                self.assertEqual(code, expected_code)
+                self.assertEqual(state["stages"]["ui"]["status"], expected_status)
+                self.assertEqual(state["stages"]["ui"]["skipped"], 1)
+
+    def test_local_gate_rejects_equal_count_substitution_in_a_resumed_segment(self):
+        cases = ["Suite/testBeforePause", "Suite/testAfterPause"]
+        substituted = [(cases[0], "Passed", []), ("Suite/testUnexpected", "Passed", [])]
+        code, state, _ = self._collect_with_fake_tools(mode="ui", ui_cases=cases, ui_results=substituted,
+                                                       split_ui_result=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(state["stages"]["ui"]["status"], "blocked")
+        self.assertIn("missing=['SiteForgeUITests/Suite/testAfterPause'] unknown=['SiteForgeUITests/Suite/testUnexpected']",
+                      state["stages"]["ui"]["detail"])
+
+    def test_local_gate_requires_every_result_bundle_export_to_succeed(self):
+        cases = ["Suite/testBeforePause", "Suite/testAfterPause"]
+        for failed in ("ui.xcresult", "ui-resume.xcresult"):
+            with self.subTest(failed=failed):
+                code, state, _ = self._collect_with_fake_tools(mode="ui", ui_cases=cases, split_ui_result=True,
+                                                               failed_exports=(failed,))
+                self.assertEqual(code, 1)
+                self.assertEqual(state["stages"]["ui"]["status"], "blocked")
+                self.assertIn("per-test results were not exported from every result bundle",
+                              state["stages"]["ui"]["detail"])
 
     def test_collection_continues_after_repository_and_code_failures_and_retains_reports(self):
         code, state, calls = self._collect_with_fake_tools()

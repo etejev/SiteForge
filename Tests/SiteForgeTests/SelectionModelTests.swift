@@ -707,6 +707,82 @@ final class SelectionModelTests: XCTestCase {
         XCTAssertTrue(state.isEmpty)
     }
 
+    // Lane PBM / U4 (SF-0402-002/003): a click that misses every object of a
+    // drilled-in container climbs out one level at a time, so an enclosing
+    // container's empty area (Header, Footer, Section, nested Frame, a
+    // transparent row stretched over its owner) selects that container.
+    // Children stay first, hidden objects are skipped, page level never
+    // climbs, the climb never passes the isolation root, and a pass-through
+    // row (owner 2026-12-01 11:58: a Header/Footer's structural row) hands
+    // the click on to its Header.
+    func testEnclosingHitSelectsContainerEmptyAreaAndKeepsChildrenFirst() throws {
+        let pageID = PageID(UUID(uuidString: "22222222-2222-2222-2222-222222222222")!)
+        let identity = CanvasRenderRequestIdentity(documentID: DocumentID(UUID(uuidString: "11111111-1111-1111-1111-111111111111")!), revision: 3,
+            sceneID: CanvasViewportSceneID(UUID(uuidString: "33333333-3333-3333-3333-333333333333")!),
+            sceneGeneration: 5, viewportGeneration: 7, scale: try CanvasPixelRatio(2))
+        func id(_ n: Int) -> NodeID { NodeID(UUID(uuidString: "44444444-4444-4444-8444-\(String(format: "%012x", n))")!) }
+        let header = id(1), row = id(2), title = id(3), section = id(4), frame = id(5), text = id(6), footer = id(7)
+        let clip = WorldRect(origin: .init(x: 0, y: 0), size: .init(width: 1_440, height: 1_400))
+        func rect(_ x: Double, _ y: Double, _ width: Double, _ height: Double) -> WorldRect {
+            .init(origin: .init(x: x, y: y), size: .init(width: width, height: height))
+        }
+        func target(_ node: NodeID, _ parent: NodeID?, _ frame: WorldRect, _ order: Int) -> SelectionTargetSnapshot {
+            .init(id: node, pageID: pageID, parentID: parent, name: "Object \(order)", frame: frame, clipRect: clip,
+                  paintOrder: order, isVisible: true, isLocked: false, isAvailable: true)
+        }
+        let targets = [
+            target(header, nil, rect(0, 0, 960, 120), 0),
+            target(row, header, rect(48, 48, 864, 24), 1),
+            target(title, row, rect(48, 48, 200, 24), 2),
+            target(section, nil, rect(0, 120, 960, 320), 3),
+            target(frame, section, rect(100, 200, 400, 200), 4),
+            target(text, frame, rect(120, 220, 100, 24), 5),
+            target(footer, nil, rect(0, 440, 960, 200), 6),
+        ]
+        let objects = targets.map { CanvasRenderObject(id: $0.id, frame: $0.frame, clipRect: $0.clipRect, paintOrder: $0.paintOrder, style: .container, isVisible: $0.isVisible, accessibilityLabel: $0.name) }
+        let viewport = try CanvasViewportState(worldOrigin: .init(x: 0, y: 0), viewportSize: .init(width: 1_000, height: 700),
+            contentBounds: clip, pixelRatio: .init(2))
+        let plan = try CanvasRendererCore().prepare(
+            scene: .init(identity: identity, surfaceID: CanvasRenderSurfaceID(UUID(uuidString: "55555555-5555-5555-5555-555555555555")!), objects: objects),
+            overlays: .init(identity: identity, overlays: []), viewport: viewport)
+        func climb(_ container: NodeID?, _ x: Double, _ y: Double, ceiling: NodeID? = nil,
+                   passThrough: Set<NodeID> = [], in sceneTargets: [SelectionTargetSnapshot]? = nil) -> NodeID? {
+            SelectionSceneSnapshot(identity: identity, activePageID: pageID, activeContainerID: container,
+                                   targets: sceneTargets ?? targets)
+                .enclosingHit(ceiling: ceiling, passThrough: passThrough) {
+                    CanvasRendererCore().hitTest(.init(x: x, y: y), in: plan, eligibleIDs: $0)
+                }
+        }
+        // Page level has nothing to climb; a blank click stays a marquee/clear.
+        XCTAssertNil(climb(nil, 10, 10))
+        // Drilled into the Header's row: Header padding, Footer and Section select their owners.
+        XCTAssertEqual(climb(row, 10, 10), header)
+        XCTAssertEqual(climb(row, 10, 600), footer)
+        XCTAssertEqual(climb(row, 700, 300), section)
+        // The nearest enclosing level wins: the row's own empty part selects the row.
+        XCTAssertEqual(climb(row, 600, 60), row)
+        // A pass-through row is skipped: its empty part selects the Header, the
+        // Footer still selects from inside the row, and with the Header as the
+        // isolation ceiling nothing is left to select.
+        XCTAssertEqual(climb(row, 600, 60, passThrough: [row]), header)
+        XCTAssertEqual(climb(row, 10, 600, passThrough: [row]), footer)
+        XCTAssertNil(climb(row, 600, 60, ceiling: header, passThrough: [row]))
+        // Nested Frame inside a Section.
+        XCTAssertEqual(climb(frame, 450, 350), frame)
+        XCTAssertEqual(climb(frame, 50, 150), section)
+        // Children stay first: the existing in-scope hit still returns the child.
+        let inScope = Set(SelectionSceneSnapshot(identity: identity, activePageID: pageID, activeContainerID: frame,
+                                                 targets: targets).orderedSelectableTargets.map(\.id))
+        XCTAssertEqual(CanvasRendererCore().hitTest(.init(x: 130, y: 230), in: plan, eligibleIDs: inScope), text)
+        // Isolation root is the ceiling.
+        XCTAssertEqual(climb(frame, 450, 350, ceiling: section), frame)
+        XCTAssertNil(climb(frame, 10, 10, ceiling: section))
+        XCTAssertNil(climb(section, 10, 10, ceiling: section))
+        // Hidden enclosing objects are not selectable from the canvas.
+        let hiddenHeader = targets.map { $0.id == header ? $0.copy(isVisible: false) : $0 }
+        XCTAssertNil(climb(row, 10, 10, in: hiddenHeader))
+    }
+
     // SF-AUTHORING-097, SF-0402-002/003 — directional marquee selection
     // evaluates the visible clipped geometry in stable paint order. A
     // left-to-right gesture contains; a right-to-left gesture intersects.
@@ -1125,6 +1201,20 @@ final class SelectionModelTests: XCTestCase {
 
     private func apply(_ name: SelectionCommandName, _ id: NodeID?, _ provenance: SelectionProvenance, _ fixture: Fixture, _ state: inout SelectionState, _ registry: SelectionCommandRegistry = .init()) throws {
         try registry.apply(.init(name, targetID: id, expectedIdentity: fixture.identity, provenance: provenance), to: &state, scene: fixture.scene)
+    }
+
+    // ADR-0166 (lane E1U): Quick Open lists registry commands beside the
+    // legacy actions, which keep their own rows and identifiers.
+    @MainActor
+    func testQuickOpenListsRegistryCommandsBesideTheLegacyActions() {
+        XCTAssertTrue(WorkspaceCommandRegistry.quickOpenCommands("fonts").contains { $0.id == .projectFonts })
+        XCTAssertTrue(WorkspaceCommandRegistry.quickOpenCommands("history").contains { $0.id == .showHistory })
+        let header = WorkspaceCommandRegistry.quickOpenCommands("header").map(\.id)
+        XCTAssertTrue(header.contains(.siteHeaderMake) && header.contains(.siteHeaderUse))
+        XCTAssertEqual(QuickOpenSearchPolicy.results(pages: [], layers: [], query: "actual").actions, [.actualSize])
+        XCTAssertEqual(QuickOpenSearchPolicy.results(pages: [], layers: [], query: "new page", scope: .actions).pageActions, [.newPage])
+        XCTAssertFalse(WorkspaceCommandRegistry.quickOpenCommands("actual size").contains { $0.id == .actualSize },
+                       "Actual Size stays a QuickOpenViewAction row (quickOpen.action.actualSize)")
     }
 
     private func renderPlan(_ fixture: Fixture) throws -> CanvasRenderPlan {

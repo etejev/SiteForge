@@ -99,18 +99,84 @@ enum NativeMediaOpenPanel {
     }
 }
 
+/// OD-080 part A4: DEBUG-only UI-test hooks for the collection file panels.
+/// `-SiteForgeCollectionImportFixture <absolute path>` makes Choose File return
+/// that file without showing a panel and `-SiteForgeCollectionImportFixture
+/// cancel` acts as a canceled panel; `-SiteForgeCollectionExportDestination`
+/// does the same for the export save panel. Release builds never read them
+/// (`DebugTestComposition` is disabled outside DEBUG), so the panels show.
+enum CollectionFilePanelTestHook: Equatable {
+    case cancel
+    case file(URL)
+
+    static let importFixtureArgument = "-SiteForgeCollectionImportFixture"
+    static let exportDestinationArgument = "-SiteForgeCollectionExportDestination"
+
+    /// Nil when the argument is absent or is not `cancel` or an absolute path.
+    static func resolve(_ argument: String, in composition: DebugTestComposition) -> CollectionFilePanelTestHook? {
+        guard let value = composition.value(after: argument) else { return nil }
+        if value == "cancel" { return .cancel }
+        guard value.hasPrefix("/") else { return nil }
+        return .file(URL(fileURLWithPath: value))
+    }
+}
+
 /// OD-035: a CSV or JSON file to import into a collection. Callers receive only
 /// the URL; the project never stores the path. Kept here so this file stays the
 /// single owner of `NSOpenPanel` (scripts/check-architecture-boundaries.py).
 @MainActor
 enum NativeCollectionImportOpenPanel {
-    static func chooseFile() -> URL? {
+    static func chooseFile(composition: DebugTestComposition = .current()) -> URL? {
+        switch CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.importFixtureArgument, in: composition) {
+        case .some(.cancel): return nil
+        case .some(.file(let url)): return url
+        case .none: break
+        }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.commaSeparatedText, .json]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.message = "Choose a CSV or JSON file to import into this collection."
         return panel.runModal() == .OK ? panel.url : nil
+    }
+}
+
+/// OD-080 part A2: where a collection export is saved. Callers receive only
+/// the URL; the project never stores the path.
+@MainActor
+enum NativeCollectionExportSavePanel {
+    static func chooseDestination(suggestedName: String, format: CollectionImportFormat,
+                                  composition: DebugTestComposition = .current()) -> URL? {
+        switch CollectionFilePanelTestHook.resolve(CollectionFilePanelTestHook.exportDestinationArgument, in: composition) {
+        case .some(.cancel): return nil
+        case .some(.file(let url)): return url
+        case .none: break
+        }
+        let panel = NSSavePanel()
+        let type: UTType = format == .csv ? .commaSeparatedText : .json
+        panel.allowedContentTypes = [type]
+        panel.nameFieldStringValue = suggestedName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.message = "Choose where to save this collection's items as a file that Import can read back."
+        panel.prompt = "Export"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}
+
+/// OD-130 (ADR-0170): files and folders for File > Import Assets…. Callers
+/// receive only the URLs; the project never stores a path. Kept here so this
+/// file stays the single owner of `NSOpenPanel` (check-architecture-boundaries).
+@MainActor
+enum NativeAssetImportOpenPanel {
+    static func chooseFilesAndFolders() -> [URL]? {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.message = "Choose images, fonts, video, audio or captions files, or folders that contain them. You review everything before anything is imported."
+        panel.prompt = "Review"
+        return panel.runModal() == .OK ? panel.urls : nil
     }
 }
 

@@ -1287,6 +1287,40 @@ final class ClipboardTransferTests: XCTestCase {
         XCTAssertLessThan(definitionCopy.version, SiteForgeClipboardEnvelope.versionWithVariants)
     }
 
+    // SF-0308, OD-167: legacy Design padding migrates to Inner spacing,
+    // and re-encoding uses the version that supports the migrated fields.
+    func testLegacyClipboardWithDesignPaddingMigratesToInnerSpacingAndReencodesAsVersionNine() throws {
+        let fixture = try makeFixture()
+        let envelope = try ClipboardTransferRegistry().prepareCopy(
+            identity: operationIdentity(document: fixture.document, pageID: fixture.pageID, selected: [fixture.containerID]),
+            document: fixture.document, resourceData: { _ in throw ClipboardTransferError.invalidDependency })
+        var nodes = envelope.nodes
+        let index = try XCTUnwrap(nodes.firstIndex { $0.id == fixture.containerID })
+        nodes[index].properties.append(.init(key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey),
+                                             value: .number(20), origin: .authored))
+        func legacyEnvelope(version: Int, nodes: [DocumentNode]) -> SiteForgeClipboardEnvelope {
+            SiteForgeClipboardEnvelope(version: version, sourceDocumentID: envelope.sourceDocumentID,
+                                       sourcePageID: envelope.sourcePageID, roots: envelope.roots, nodes: nodes)
+        }
+        for version in 2...SiteForgeClipboardEnvelope.versionWithContainerQueries {
+            let legacy = legacyEnvelope(version: version, nodes: nodes)
+            let decoded = try SiteForgeClipboardCodec.decode(JSONEncoder().encode(legacy))
+            XCTAssertEqual(decoded.version, SiteForgeClipboardEnvelope.versionWithSchema29Data)
+            let card = try XCTUnwrap(decoded.nodes.first { $0.id == fixture.containerID })
+            XCTAssertFalse(card.properties.contains { $0.key.rawValue == CanonicalInnerSpacing.legacyBoxPaddingKey })
+            XCTAssertEqual(card.insertionNumberProperty(CanonicalInnerSpacing.paddingKey), 20)
+            XCTAssertTrue(CanonicalInnerSpacing.isContentBox(card))
+            XCTAssertEqual(try SiteForgeClipboardCodec.decode(SiteForgeClipboardCodec.encode(decoded)), decoded,
+                           "Version \(version) survives migration and a second decode")
+        }
+        nodes[index].properties.append(.init(key: .init(rawValue: CanonicalContainerQueries.namespace + "name"),
+                                             value: .string("card"), origin: .authored))
+        let mismatched = legacyEnvelope(version: SiteForgeClipboardEnvelope.versionWithVariants, nodes: nodes)
+        XCTAssertThrowsError(try SiteForgeClipboardCodec.decode(JSONEncoder().encode(mismatched))) {
+            XCTAssertEqual($0 as? ClipboardTransferError, .unsupportedVersion)
+        }
+    }
+
     /// Supplies `items` (kind, slot-local x, y; 100 × 24) to an instance on the
     /// first page and marks the slot as supplied.
     @discardableResult
@@ -1515,6 +1549,38 @@ final class ClipboardTransferTests: XCTestCase {
         try document.validate()
         XCTAssertEqual(pageID, document.pages[0].id)
         return .init(definitionID: definitionID, textPropertyID: textPropertyID, instanceID: instanceID)
+    }
+
+    // SF-0804-004 / OD-045 (lane Q08): only sanitized SVG bytes enter a
+    // project, so a clipboard SVG dependency must be the canonical sanitized
+    // form and must not travel under another image type; raster dependencies
+    // keep their integrity-only check.
+    func testClipboardSVGDependencyRequiresCanonicalSanitizedBytes() throws {
+        let hostile = Data(#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><rect width="4" height="4"/></svg>"#.utf8)
+        let clean = try SVGAssetSanitizer.sanitize(hostile).data
+        func svgDependency(_ bytes: Data, format: ImageAssetFormat = .svg,
+                           mediaType: String = ImageAssetFormat.svg.mediaType) -> ClipboardImageDependency {
+            let hash = ProjectResourceStore.digest(bytes)
+            let resourceID = ResourceID()
+            let asset = ImageAsset(resourceID: resourceID, displayName: "Icon", originalFilename: "icon.svg", format: format,
+                                   pixelWidth: 4, pixelHeight: 4, byteCount: bytes.count, contentHash: hash)
+            let descriptor = ProjectResourceDescriptor(id: resourceID, filename: "icon.svg", mediaType: mediaType,
+                                                       byteCount: bytes.count, sha256: hash)
+            return ClipboardImageDependency(asset: asset, descriptor: descriptor, bytes: bytes)
+        }
+        XCTAssertNoThrow(try svgDependency(clean).validate())
+        let refused: [ClipboardImageDependency] = [
+            svgDependency(hostile),
+            svgDependency(clean, format: .png),
+            svgDependency(clean, mediaType: "image/png"),
+        ]
+        for dependency in refused {
+            XCTAssertThrowsError(try dependency.validate()) { error in
+                XCTAssertEqual(error as? ClipboardTransferError, .invalidDependency)
+            }
+        }
+        let raster = Data("bounded-image-resource".utf8)
+        XCTAssertNoThrow(try svgDependency(raster, format: .png, mediaType: "image/png").validate())
     }
 
     private func makeFixture() throws -> Fixture {

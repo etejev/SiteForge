@@ -49,42 +49,98 @@ struct ImageAssetReference: Equatable, Sendable {
         case socialImage = "Social image"
         /// OD-038 (ADR-0087): an image one language shows instead of the element's own.
         case translation = "Translated images"
+        /// OD-035: an image field of a collection item (edited in Collections).
+        case collectionItem = "Collection items"
     }
     let kind: Kind
     let pageID: PageID?
     let nodeID: NodeID?
+    /// Stable identity of a collection item use (`.collectionItem` only).
+    var collectionID: CollectionID? = nil
+    var itemID: CollectionItemID? = nil
+    var fieldID: CollectionFieldID? = nil
+
+    /// Every use of one asset. Callers that ask about many assets build one
+    /// `ImageAssetReferenceIndex` instead (SF-0807-007).
     static func references(to assetID: AssetID, in document: CanonicalDocument) -> [Self] {
-        let raw = assetID.description
-        var result: [Self] = []
-        for page in document.pages {
-            for node in page.canonicalDepthFirstNodes() {
-                if node.insertionStringProperty(CanonicalImageStyle.namespace + "assetID") == raw {
-                    result.append(.init(kind: page.role == .componentDefinition ? .definition : .image, pageID: page.id, nodeID: node.id))
-                }
-                if node.insertionStringProperty(CanonicalImageFill.assetKey) == raw {
-                    result.append(.init(kind: .fill, pageID: page.id, nodeID: node.id))
-                }
-                for property in node.properties where CanonicalComponentMedia.overrideID(property.key.rawValue) != nil && property.value == .string(raw) {
-                    result.append(.init(kind: .mediaOverride, pageID: page.id, nodeID: node.id))
-                }
-                // OD-038 (ADR-0087): Replace Everywhere retargets translated images and
-                // delete is refused while one exists, so Reveal Usage lists them too
-                // (translations of removed languages included: they are still stored).
-                for entry in CanonicalTranslations.translations(on: node)
-                where entry.key.field == .imageAssetID && entry.property.value == .string(raw) {
-                    result.append(.init(kind: .translation, pageID: page.id, nodeID: node.id))
-                }
-            }
-        }
-        if document.websiteMetadata?.faviconAssetID == assetID { result.append(.init(kind: .favicon, pageID: nil, nodeID: nil)) }
-        if document.websiteMetadata?.socialImageAssetID == assetID { result.append(.init(kind: .socialImage, pageID: nil, nodeID: nil)) }
-        return result
+        ImageAssetReferenceIndex(document: document).references(to: assetID)
     }
     static func summary(_ references: [Self]) -> String {
         Kind.allCases.compactMap { kind -> String? in
             let count = references.filter { $0.kind == kind }.count
             return count == 0 ? nil : "\(kind.rawValue): \(count)"
         }.joined(separator: " · ")
+    }
+}
+
+/// SF-0807-001/003/007 (ADR-0144): every asset use in one pass over the
+/// document, keyed by the stored asset value. Uses, Reveal Usage, Replace
+/// Asset Everywhere and Delete build it once per document revision and look
+/// each asset up, instead of scanning every page once per asset. It lists the
+/// same uses `ImageAssetDependencies.usedAssetIDs` counts (collection items
+/// included, with their collection, item and field identity), in project
+/// order: pages and their layers, the favicon, the social image, then
+/// collection items. Derived only; never serialized.
+struct ImageAssetReferenceIndex: Sendable {
+    private var usesByStoredValue: [String: [ImageAssetReference]] = [:]
+
+    init(document: CanonicalDocument) {
+        for page in document.pages {
+            for node in page.canonicalDepthFirstNodes() {
+                if let raw = node.insertionStringProperty(CanonicalImageStyle.namespace + "assetID") {
+                    add(raw, ImageAssetReference(kind: page.role == .componentDefinition ? .definition : .image,
+                                                 pageID: page.id, nodeID: node.id))
+                }
+                if let raw = node.insertionStringProperty(CanonicalImageFill.assetKey) {
+                    add(raw, ImageAssetReference(kind: .fill, pageID: page.id, nodeID: node.id))
+                }
+                for property in node.properties where CanonicalComponentMedia.overrideID(property.key.rawValue) != nil {
+                    if case .string(let raw) = property.value {
+                        add(raw, ImageAssetReference(kind: .mediaOverride, pageID: page.id, nodeID: node.id))
+                    }
+                }
+                // OD-038 (ADR-0087): Replace Everywhere retargets translated images and
+                // delete is refused while one exists, so Reveal Usage lists them too
+                // (translations of removed languages included: they are still stored).
+                for entry in CanonicalTranslations.translations(on: node) where entry.key.field == .imageAssetID {
+                    if case .string(let raw) = entry.property.value {
+                        add(raw, ImageAssetReference(kind: .translation, pageID: page.id, nodeID: node.id))
+                    }
+                }
+            }
+        }
+        if let favicon = document.websiteMetadata?.faviconAssetID {
+            add(favicon.description, ImageAssetReference(kind: .favicon, pageID: nil, nodeID: nil))
+        }
+        if let social = document.websiteMetadata?.socialImageAssetID {
+            add(social.description, ImageAssetReference(kind: .socialImage, pageID: nil, nodeID: nil))
+        }
+        // OD-035: Use Another Asset Instead moves these and delete is refused
+        // while one exists, so Uses, Reveal Usage and replacement list them too.
+        for collection in document.collections {
+            for item in collection.items {
+                for value in item.values {
+                    guard case .image(let assetID) = value.value else { continue }
+                    add(assetID.description, ImageAssetReference(kind: .collectionItem, pageID: nil, nodeID: nil,
+                        collectionID: collection.id, itemID: item.id, fieldID: value.fieldID))
+                }
+            }
+            // OD-080 part A (schema 29): an image field default is a use too
+            // (`itemID` nil names the field's default, not an item).
+            for field in collection.fields {
+                guard case .image(let assetID)? = field.defaultValue else { continue }
+                add(assetID.description, ImageAssetReference(kind: .collectionItem, pageID: nil, nodeID: nil,
+                    collectionID: collection.id, itemID: nil, fieldID: field.id))
+            }
+        }
+    }
+
+    private mutating func add(_ storedValue: String, _ reference: ImageAssetReference) {
+        usesByStoredValue[storedValue, default: []].append(reference)
+    }
+
+    func references(to assetID: AssetID) -> [ImageAssetReference] {
+        usesByStoredValue[assetID.description] ?? []
     }
 }
 
@@ -100,6 +156,8 @@ enum ImageAssetDependencies {
         key == CanonicalImageStyle.namespace + "assetID" || key == CanonicalImageFill.assetKey
             || CanonicalComponentMedia.overrideID(key) != nil
             || SiteTranslationKey(rawValue: key)?.field == .imageAssetID
+            // OD-141 (review R10-F4): an inner copy's image set by path is a use too.
+            || CanonicalComponentPaths.parse(key).map({ CanonicalComponentPaths.kind(ofTyped: $0.typed) == .media }) == true
     }
 
     /// Library assets something uses: a node property above, the favicon or
@@ -127,6 +185,9 @@ enum ImageAssetDependencies {
                 for value in item.values {
                     if case .image(let id) = value.value, library[id.description] != nil { used.insert(id) }
                 }
+            }
+            for field in collection.fields {
+                if case .image(let id)? = field.defaultValue, library[id.description] != nil { used.insert(id) }
             }
         }
         return used
@@ -176,6 +237,11 @@ enum ImageAssetDependencies {
                     collectionUses += 1
                 }
             }
+            // OD-080 part A: a field default showing `source` moves too.
+            for f in collections[c].fields.indices where collections[c].fields[f].defaultValue == .image(source) {
+                collections[c].fields[f].defaultValue = .image(target)
+                collectionUses += 1
+            }
         }
         if collectionUses > 0 {
             commands.append(.setCollections(.init(documentID: document.id, collections: collections)))
@@ -215,6 +281,9 @@ enum ImageAssetDependencies {
 
 enum ImageImportError: Error, Equatable, LocalizedError, Sendable {
     case cancelled, permissionDenied, unsupported, corrupt, tooLarge, invalidDimensions, ioFailure
+    /// SF-0801-004 (lane Q08): the chosen file was moved, renamed or deleted,
+    /// or its drive went away, before it could be read.
+    case unavailable
     /// SF-0804: entity declarations, a non-SVG root, or an SVG that cannot be
     /// recolored as one icon.
     case unsupportedSVG
@@ -228,6 +297,7 @@ enum ImageImportError: Error, Equatable, LocalizedError, Sendable {
         case .tooLarge: "The selected image exceeds the 16 MB project-resource limit."
         case .invalidDimensions: "The selected image dimensions exceed the supported range."
         case .ioFailure: "The selected image could not be imported."
+        case .unavailable: "The selected image is no longer available. It may have been moved, renamed or deleted, or its drive is disconnected. Choose the file again."
         }
     }
     var diagnosticCategory: String {
@@ -240,6 +310,7 @@ enum ImageImportError: Error, Equatable, LocalizedError, Sendable {
         case .tooLarge: "resource-limit"
         case .invalidDimensions: "dimension-limit"
         case .ioFailure: "io-failure"
+        case .unavailable: "file-unavailable"
         }
     }
 }
@@ -260,9 +331,17 @@ actor ImageImportWorker {
         try Task.checkCancellation()
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        // SF-0801-004 (lane Q08): an oversized file is refused before it is
+        // read, as media import does; a file that is gone is named as such.
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           size > ProjectResourceIndex.maximumResourceBytes {
+            throw ImageImportError.tooLarge
+        }
         let data: Data
         do { data = try Data(contentsOf: url, options: [.mappedIfSafe]) }
         catch CocoaError.fileReadNoPermission { throw ImageImportError.permissionDenied }
+        catch CocoaError.fileReadNoSuchFile { throw ImageImportError.unavailable }
+        catch CocoaError.fileNoSuchFile { throw ImageImportError.unavailable }
         catch { throw ImageImportError.ioFailure }
         guard !data.isEmpty else { throw ImageImportError.corrupt }
         guard data.count <= ProjectResourceIndex.maximumResourceBytes else { throw ImageImportError.tooLarge }
@@ -376,6 +455,8 @@ actor ImageThumbnailWorker {
 
 enum FontImportError: Error, Equatable, LocalizedError, Sendable {
     case cancelled, permissionDenied, unsupported, corrupt, tooLarge, duplicateFile, duplicateFace, ioFailure
+    /// SF-0805-004 (lane Q08): the chosen file is gone (moved, deleted or offline).
+    case unavailable
     /// SF-0805-004 (lane V08): an intact WOFF2 header whose tables Core Text
     /// can't read, told apart from a damaged file so the recovery is specific.
     case unreadableWOFF2
@@ -390,6 +471,7 @@ enum FontImportError: Error, Equatable, LocalizedError, Sendable {
         case .duplicateFile: "This font file is already in the project."
         case .duplicateFace: "The project already has a face with this family, weight and style. Remove it first or change its weight or style."
         case .ioFailure: "The selected font could not be imported."
+        case .unavailable: "The selected font is no longer available. It may have been moved, renamed or deleted, or its drive is disconnected. Choose the file again."
         }
     }
     var diagnosticCategory: String {
@@ -403,6 +485,7 @@ enum FontImportError: Error, Equatable, LocalizedError, Sendable {
         case .duplicateFace: "duplicate-face"
         case .unreadableWOFF2: "unreadable-woff2"
         case .ioFailure: "io-failure"
+        case .unavailable: "file-unavailable"
         }
     }
 }
@@ -464,9 +547,16 @@ actor FontImportWorker {
         try Task.checkCancellation()
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        // SF-0805-004 (lane Q08): size before reading; a missing file is named.
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           size > ProjectResourceIndex.maximumResourceBytes {
+            throw FontImportError.tooLarge
+        }
         let data: Data
         do { data = try Data(contentsOf: url, options: [.mappedIfSafe]) }
         catch CocoaError.fileReadNoPermission { throw FontImportError.permissionDenied }
+        catch CocoaError.fileReadNoSuchFile { throw FontImportError.unavailable }
+        catch CocoaError.fileNoSuchFile { throw FontImportError.unavailable }
         catch { throw FontImportError.ioFailure }
         guard !data.isEmpty else { throw FontImportError.corrupt }
         guard data.count <= ProjectResourceIndex.maximumResourceBytes else { throw FontImportError.tooLarge }
@@ -599,6 +689,8 @@ enum ProjectFontOutput {
 
 enum MediaImportError: Error, Equatable, LocalizedError, Sendable {
     case cancelled, permissionDenied, unsupported, corrupt, tooLarge, duplicateFile, wrongKind, ioFailure
+    /// SF-0803-004 (lane Q08): the chosen file is gone (moved, deleted or offline).
+    case unavailable
     var errorDescription: String? {
         switch self {
         case .cancelled: "Video and audio import was cancelled."
@@ -609,6 +701,7 @@ enum MediaImportError: Error, Equatable, LocalizedError, Sendable {
         case .duplicateFile: "This file is already in the project."
         case .wrongKind: "The replacement must be the same kind of file (video, audio or captions)."
         case .ioFailure: "The selected file could not be imported."
+        case .unavailable: "The selected file is no longer available. It may have been moved, renamed or deleted, or its drive is disconnected. Choose the file again."
         }
     }
     var diagnosticCategory: String {
@@ -621,6 +714,7 @@ enum MediaImportError: Error, Equatable, LocalizedError, Sendable {
         case .duplicateFile: "duplicate-resource"
         case .wrongKind: "wrong-kind"
         case .ioFailure: "io-failure"
+        case .unavailable: "file-unavailable"
         }
     }
 }
@@ -687,6 +781,8 @@ actor MediaImportWorker {
         let data: Data
         do { data = try Data(contentsOf: url, options: [.mappedIfSafe]) }
         catch CocoaError.fileReadNoPermission { throw MediaImportError.permissionDenied }
+        catch CocoaError.fileReadNoSuchFile { throw MediaImportError.unavailable }
+        catch CocoaError.fileNoSuchFile { throw MediaImportError.unavailable }
         catch { throw MediaImportError.ioFailure }
         guard !data.isEmpty else { throw MediaImportError.corrupt }
         guard data.count <= ProjectResourceIndex.maximumResourceBytes else { throw MediaImportError.tooLarge }
@@ -720,10 +816,24 @@ enum ProjectMediaOutput {
         return playback.assetID == id || playback.captionsAssetID == id
     }
 
-    /// Files used by the given output nodes, in stable identity order.
+    /// Files used by the given output nodes, in stable identity order. One
+    /// pass over the nodes, then one lookup per file (SF-0807-007).
     static func exportCandidates(nodes: [DocumentNode], document: CanonicalDocument) -> [MediaAsset] {
-        document.mediaAssets.filter { asset in nodes.contains { references(asset.id, $0) } }
+        let used = firstUses(nodes: nodes)
+        return document.mediaAssets.filter { used[$0.id] != nil }
             .sorted { $0.id.description < $1.id.description }
+    }
+
+    /// The first node (in `nodes` order) that plays each video, audio or
+    /// captions file: the same node `references` finds first, in one pass.
+    static func firstUses(nodes: [DocumentNode]) -> [AssetID: NodeID] {
+        var result: [AssetID: NodeID] = [:]
+        for node in nodes {
+            guard let playback = CanonicalMediaPlayback.resolve(node) else { continue }
+            if result[playback.assetID] == nil { result[playback.assetID] = node.id }
+            if let captions = playback.captionsAssetID, result[captions] == nil { result[captions] = node.id }
+        }
+        return result
     }
 
     static func exportedPaths(media: [MediaAsset], entries: [StaticAssetExportEntry]) -> [AssetID: String] {
@@ -761,9 +871,12 @@ enum MediaAssetOperation: String, Equatable, Sendable {
     case fontImport = "font-import", fontUpdate = "font-update", fontRemove = "font-remove"
     case mediaImport = "media-import", mediaReplace = "media-replace", mediaUpdate = "media-update"
     case mediaRemove = "media-remove", mediaPlayback = "media-playback"
+    /// SF-0801-004 (review R3): a PNG, JPEG, GIF, TIFF or HEIC import that failed.
+    case imageImport = "image-import"
 
     var requirementID: String {
         switch self {
+        case .imageImport: "SF-0801-004"
         case .svgImport: "SF-0804-004"
         case .svgRecolor: "SF-0804-002"
         case .fontImport: "SF-0805-004"
@@ -1213,8 +1326,11 @@ enum SVGAssetSanitizer {
         return !(unsafeMarkers + ["\\", "</"]).contains(where: { compact.contains($0) }) && hasOnlyFragmentURLs(compact)
     }
 
-    /// Every `url(` must point inside the document (`url(#id)`).
+    /// Every `url(` must point inside the document (`url(#id)`). `image-set(`
+    /// (also `-webkit-image-set(`) loads bare string URLs, so it is never kept
+    /// (lane Q08).
     static func hasOnlyFragmentURLs(_ compact: String) -> Bool {
+        guard !compact.contains("image-set(") else { return false }
         var rest = Substring(compact)
         while let range = rest.range(of: "url(") {
             var after = rest[range.upperBound...]
@@ -1606,7 +1722,11 @@ enum StaticAssetExportPlanner {
             let svgType = ImageAssetFormat.svg.mediaType
             let fontTypes = Set(FontAssetFormat.allCases.map(\.mediaType))
             let mediaTypes = Set(MediaAssetFormat.allCases.map(\.mediaType))
-            guard resource.mediaType == "image/png" || resource.mediaType == "image/jpeg" || resource.mediaType == svgType
+            // OD-158: GIF is exported with its original bytes unchanged, like PNG and JPEG;
+            // TIFF and HEIC are not shown by every supported browser, so they stay unsupported.
+            let rasterTypes: Set<String> = [ImageAssetFormat.png.mediaType, ImageAssetFormat.jpeg.mediaType,
+                                            ImageAssetFormat.gif.mediaType]
+            guard rasterTypes.contains(resource.mediaType) || resource.mediaType == svgType
                     || fontTypes.contains(resource.mediaType) || mediaTypes.contains(resource.mediaType) else { throw StaticAssetExportError.unsupported }
             // SF-1206-004 (ADR-0121): over the per-file limit is oversized, not unsupported.
             guard resource.byteCount >= 0 else { throw StaticAssetExportError.corrupt }
@@ -1632,6 +1752,7 @@ enum StaticAssetExportPlanner {
             let ext = switch resource.mediaType {
             case "image/png": "png"
             case "image/jpeg": "jpg"
+            case "image/gif": "gif"
             case "font/woff2": "woff2"
             case "font/ttf": "ttf"
             case "video/mp4": "mp4"
@@ -1704,6 +1825,7 @@ enum ProjectResourceError: Error, Equatable, LocalizedError, Sendable {
     case missingBlob
     case corruptBlob
     case unsafeStore
+    case saveInProgress
     case ioFailure
 
     var errorDescription: String? {
@@ -1716,6 +1838,7 @@ enum ProjectResourceError: Error, Equatable, LocalizedError, Sendable {
         case .missingBlob: "A declared project resource is missing. Locate a complete project copy."
         case .corruptBlob: "A project resource failed its integrity check. Restore a valid copy."
         case .unsafeStore: "The resource store has unsafe ownership or link metadata."
+        case .saveInProgress: "Wait for SiteForge to finish saving before importing more resources."
         case .ioFailure: "A project resource could not be read or written."
         }
     }

@@ -92,6 +92,8 @@ struct WebsitePreviewHTTPContent: Sendable {
 
     /// One `bytes=` range (`a-b`, `a-` or `-n`) as a half-open range inside
     /// `count`, or nil when it is malformed, multiple or unsatisfiable.
+    /// SF-0803-004: every bound is clamped to the file before the half-open
+    /// conversion, so the largest positions (and digits past `Int.max`) cannot trap.
     static func byteRange(_ spec: String, count: Int) -> Range<Int>? {
         guard spec.hasPrefix("bytes="), count > 0 else { return nil }
         let value = spec.dropFirst(6)
@@ -99,13 +101,19 @@ struct WebsitePreviewHTTPContent: Sendable {
         let start = value[..<dash].trimmingCharacters(in: .whitespaces)
         let end = value[value.index(after: dash)...].trimmingCharacters(in: .whitespaces)
         if start.isEmpty {
-            guard let suffix = Int(end), suffix > 0 else { return nil }
-            return max(0, count - suffix)..<count
+            guard let suffix = rangePosition(end), suffix > 0 else { return nil }
+            return (count - min(suffix, count))..<count
         }
-        guard let lower = Int(start), lower >= 0, lower < count else { return nil }
+        guard let lower = rangePosition(start), lower < count else { return nil }
         if end.isEmpty { return lower..<count }
-        guard let upper = Int(end), upper >= lower else { return nil }
+        guard let upper = rangePosition(end), upper >= lower else { return nil }
         return lower..<(min(count - 1, upper) + 1)
+    }
+
+    /// RFC 9110 `1*DIGIT`. A value past `Int.max` saturates: no file is that large.
+    private static func rangePosition(_ text: String) -> Int? {
+        guard !text.isEmpty, text.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+        return Int(text) ?? Int.max
     }
 }
 
@@ -244,16 +252,35 @@ actor BrowserWebsiteBuilder {
         try? FileManager.default.removeItem(at: root)
     }
 
+    /// SF-1206-004, SF-1209-004: `approved` is the item confirmed in the panel.
     func export(_ plan: LocalStaticBuildPlan, to destination: URL, replacing: Bool,
+                approved: StaticExportDestinationIdentity? = nil,
                 target: StaticExportTarget = .folder) throws {
         try Task.checkCancellation()
         switch target {
         case .folder:
-            try LocalStaticBuildWriter.write(plan, to: destination, expectedRevision: plan.revision, replacingExisting: replacing)
+            try LocalStaticBuildWriter.write(plan, to: destination, expectedRevision: plan.revision,
+                                             replacingExisting: replacing, approvedDestination: approved)
         case .zipArchive:
             try LocalStaticBuildWriter.writeZipArchive(plan, to: destination, expectedRevision: plan.revision,
-                                                       replacingExisting: replacing)
+                                                       replacingExisting: replacing, approvedDestination: approved)
         }
+    }
+}
+
+/// SF-1003-003/004: the written page Preview opens for the page the canvas
+/// shows. A template page opens its first published item page; a page the
+/// build did not write (a template with no published item) opens Home, and
+/// the build's findings say why, so Preview never opens an absent file.
+enum WebsitePreviewEntry {
+    static let fallbackPath = "index.html"
+
+    static func path(for page: DocumentPage?, document: CanonicalDocument, plan: LocalStaticBuildPlan) throws -> String {
+        guard let page else { return fallbackPath }
+        let itemRoutes = CollectionTemplates.linkTargets(document)
+        let previewPage = itemRoutes[page.id].map { DocumentPage(id: page.id, name: page.name, route: $0) } ?? page
+        let planned = try MultiPageStaticBuildPlanner.outputPath(for: previewPage)
+        return plan.files.contains { $0.path == planned } ? planned : fallbackPath
     }
 }
 
@@ -365,10 +392,7 @@ struct WebsitePreviewExportRequest: Sendable {
                 guard !Task.isCancelled, requestID == request, isDocumentCurrent(document.id),
                       isCurrent(document.id, document.revision) else { throw WebsitePreviewError.cancelled }
                 let page = document.websitePages.first { $0.id == pageID } ?? document.websitePages.first { $0.role == .home }
-                // SF-1003: previewing a template page opens its first item page.
-                let itemRoutes = CollectionTemplates.linkTargets(document)
-                let previewPage = page.map { page in itemRoutes[page.id].map { DocumentPage(id: page.id, name: page.name, route: $0) } ?? page }
-                let pagePath = try previewPage.map { try MultiPageStaticBuildPlanner.outputPath(for: $0) } ?? "index.html"
+                let pagePath = try WebsitePreviewEntry.path(for: page, document: document, plan: nextPlan)
                 // OD-038 (ADR-0087): open the language the canvas shows, at its own address.
                 let path = SiteLanguageOutput.previewPath(pagePath, showing: localeID, in: document)
                 let oldServer = server, oldRoot = outputRoot
@@ -472,7 +496,8 @@ struct WebsitePreviewExportRequest: Sendable {
 
     @discardableResult
     func export(to destination: URL, request captured: WebsitePreviewExportRequest? = nil,
-                replacingExisting: Bool = false, target: StaticExportTarget = .folder) -> Task<Void, Never>? {
+                replacingExisting: Bool = false, approvedDestination: StaticExportDestinationIdentity? = nil,
+                target: StaticExportTarget = .folder) -> Task<Void, Never>? {
         guard let intent = captured ?? makeExportRequest(), !isBuilding, !isExporting,
               intent.buildID == requestID, intent.documentID == documentID,
               artifactDocumentIsCurrent?(intent.documentID) == true, intent.plan == plan else { return nil }
@@ -486,7 +511,8 @@ struct WebsitePreviewExportRequest: Sendable {
             defer { if exportRequestID == exportRequest { isExporting = false; exportTask = nil } }
             do {
                 try Task.checkCancellation()
-                try await builder.export(plan, to: destination, replacing: replacingExisting, target: target)
+                try await builder.export(plan, to: destination, replacing: replacingExisting,
+                                         approved: approvedDestination, target: target)
                 guard requestID == request, exportRequestID == exportRequest,
                       artifactDocumentIsCurrent?(intent.documentID) == true else { return }
                 lastExportDiagnostic = StaticExportDiagnostic(target: target, documentID: intent.documentID, plan: plan,
@@ -509,6 +535,12 @@ struct WebsitePreviewExportRequest: Sendable {
                 case .stale, .cancelled: status = "Export was cancelled or superseded. Choose Export again for the displayed successful website."
                 case .writeFailed: status = "Export did not finish. Choose a writable destination and retry."
                 case .archiveTooLarge: status = "The website is too large for one zip archive. Export it as a folder instead."
+                case .destinationChanged(let retainedItemPath):
+                    // Owner 2026-12-01 1:43 PM (OD-153 amendment, lane PB2M).
+                    status = "The export destination changed while exporting. The website is there now. The item that was there was not deleted: it is kept as \(retainedItemPath). Finder hides it; press Shift-Command-Period to show it."
+                case .destinationTakenDuringReplace(let movedAsidePath):
+                    // Review R21-F2 / R19-F1 (OD-153 amendment): no-exchange volumes only.
+                    status = "Something else took the export destination while exporting, so the website was not exported. Nothing was deleted: the item that was there before is kept as \(movedAsidePath). Finder hides it; press Shift-Command-Period to show it."
                 }
             }
         }
@@ -543,8 +575,10 @@ struct StaticBuildFindingRepairRow: View {
         case .policyBlocked: "lock.shield.fill"
         }
     }
+    // U1 (owner 2026-12-01 11:56): unsupported and policy-blocked findings use
+    // the standard warning color; their symbols keep them distinct.
     private var severityColor: Color {
-        switch finding.severity { case .error: .red; case .warning: .orange; case .information: .secondary; case .unsupported, .policyBlocked: .yellow }
+        switch finding.severity { case .error: SiteForgeVisualSystem.danger; case .warning, .unsupported, .policyBlocked: SiteForgeVisualSystem.warning; case .information: .secondary }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: SiteForgeVisualSystem.compactSpacing) {
@@ -682,8 +716,10 @@ struct BrowserPreviewPanel: View {
         panel.canCreateDirectories = true
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            controller.export(to: url, request: request,
-                              replacingExisting: FileManager.default.fileExists(atPath: url.path))
+            // SF-1206-004: bind the confirmed replacement to the item present now.
+            let approved = StaticExportDestinationIdentity.current(at: url)
+            controller.export(to: url, request: request, replacingExisting: approved != nil,
+                              approvedDestination: approved)
         }
     }
 
@@ -697,9 +733,9 @@ struct BrowserPreviewPanel: View {
         panel.canCreateDirectories = true
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            controller.export(to: url, request: request,
-                              replacingExisting: FileManager.default.fileExists(atPath: url.path),
-                              target: .zipArchive)
+            let approved = StaticExportDestinationIdentity.current(at: url)
+            controller.export(to: url, request: request, replacingExisting: approved != nil,
+                              approvedDestination: approved, target: .zipArchive)
         }
     }
 }

@@ -253,6 +253,38 @@ final class FileAccessBoundaryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
+    // SF-0301-004, SF-0306-004, SF-1504-004 — a coordinated write that has
+    // already committed cannot be undone by a late cancellation. Deliver its
+    // result (the caller's ownership proof) instead of a CancellationError so
+    // the next conditional write does not treat SiteForge's own bytes as foreign.
+    func testFoundationCoordinatorDeliversCommittedWriteResultAfterLateCancellation() async throws {
+        for intent in [FileAccessIntent.save, .autosave] {
+            let url = fixture("LateCancellation-\(intent.rawValue).siteforge")
+            try Data("last committed bytes".utf8).write(to: url)
+            let replacement = Data("committed before cancellation \(intent.rawValue)".utf8)
+            let barrier = CoordinatedOperationBarrier()
+
+            let task = Task {
+                try await FoundationProjectFileCoordinator().coordinate(
+                    at: url,
+                    intent: intent
+                ) { (coordinatedURL: URL) async throws -> Int in
+                    try replacement.write(to: coordinatedURL, options: .atomic)
+                    await barrier.enterAndWait()
+                    return replacement.count
+                }
+            }
+
+            await barrier.waitUntilEntered()
+            task.cancel()
+            await barrier.release()
+
+            let delivered = try await task.value
+            XCTAssertEqual(delivered, replacement.count, "intent \(intent.rawValue)")
+            XCTAssertEqual(try Data(contentsOf: url), replacement, "intent \(intent.rawValue)")
+        }
+    }
+
     // SF-1504-003, SF-1504-004, SF-1504-006
     func testFilePresenterReportsChangeMoveAndDeletionWithoutChangingContent() throws {
         let originalURL = fixture("Presented.siteforge")

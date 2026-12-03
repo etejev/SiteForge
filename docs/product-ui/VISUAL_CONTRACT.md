@@ -1,5 +1,40 @@
 # SiteForge Visual Contract
 
+## December 1, 2026 — AWS Quick lanes PB–PF (source only; visual acceptance pending on the Mac)
+
+Nothing below has been built or seen on a Mac; Codex's visual pass (Light, Dark, Increase Contrast; 1× and 2×) decides
+acceptance ([Mac checks](CODEX_MAC_CHECKS-2026-12-01.md)). Text taken from the lane reports' visual-contract lines.
+
+- **Editor colors (OD-173, lane PB2V):** the editor follows the system accent (selection, primary buttons, tool rail, tab
+  underline, Pages/Layers rows, focus, Start window); error text uses the system red; the component-editing bar uses the
+  canvas-bar gray; Check Website shows unsupported and policy-blocked findings in the standard warning color. Toolbar and
+  canvas context bars: see "Surface system" below.
+- **Object Outlines (OD-175, lane PBV):** unselected objects show editor-only outlines — solid for containers, dashed for text
+  and links, stronger with Increase Contrast — that follow pan and zoom; View › Object Outlines turns them off (view
+  preference). Never drawn in Preview, export or page snapshots.
+- **Inspector (OD-180, lane C1):** three panes Properties | Interactions | Accessibility; full order under "Application
+  navigation" below. Inspector scope header gains a small Name field under the title for one selected object (lane E1U).
+  Value Sources: a container on a page with page flow shows the caption "Applies to its contents" under Opacity (OD-157,
+  lane PF-F2).
+- **Navigator outline (OD-181, lane C2):** outline rows indent 12 pt per level, chevron 12 pt, kind icon 16 pt, badges in
+  caption2 secondary; bands (Header, Body, Footer) are headers; disclosure memory is editor-only (UserDefaults per document on
+  this Mac, never in the project). The Pages tab lists a Website section, grouped pages (Home first, /route folders, Collection
+  Templates, Utility) and the open page's contents (top-level objects by default).
+- **Shared site header/footer (OD-165, lanes C3a/C3b):** banner "Site header · used on N pages · edits change every page"
+  with Edit Site Header / Detach for This Page; Edit Site Header bar "Editing Site Header & Footer · Used on N pages · edits
+  change every page" [Done]; hint "N pages have the same header. Make it the site header?" [Review…] [Not Now]. New Page
+  shows "Header & footer: Site / None".
+- **Snapshots and Compare Versions (OD-050, lane E1S):** Snapshots sheet: Automatic section below the named list (toggle + rule
+  caption + rows with Restore/Compare/Keep as Named/Delete); sheet max height 640. Compare Versions: segmented Changes |
+  Visual above the version pickers; Visual = page/breakpoint/language pickers + Render, Side by Side | Overlay | Differences
+  (system red outlines).
+- **Import Assets sheet (OD-130, lane E1S):** at most 760×600: header bar, explanation, summary line, rows (checkbox, kind glyph,
+  name, kind·size·folder·status caption, licence picker for fonts), footer Add Files… / Cancel / Import N Assets (primary).
+- **Command registry and right-to-left editing (OD-166, OD-090, lane E1U):** View menu nudges ⌥⌘←/→/↑/↓ move 1 px and ⇧⌥⌘
+  + arrows 10 px; Quick Open has a "Commands" section (title · reason in secondary color when unavailable · shortcut). Mirror
+  Layout help: "Show the default language's right-to-left layout the way exported pages do. Turn off to see the authored
+  left-to-right layout. Moving, resizing and text editing follow the mirrored layout."
+
 ## November 21 — owner-selected native system grays
 
 The owner requested “use macos default grays instead of black backgrounds.”
@@ -358,8 +393,10 @@ remains a separate explicit action. Exact screenshots/limits are in the 005
 integration evidence; editor chrome never enters the exported page.
 
 New Page defaults to blank content. Its explicit Copy current page content
-choice produces independently editable structure and page settings, not a
-live-linked Header/Footer. Name, route and copy intent commit once; Cancel resets
+choice produces independently editable structure and page settings. When the
+site has a shared Site header or footer, a new page uses it by default (OD-165
+D3); editing a Site header on any page changes every page using it and shows
+"Site header · used on N pages". Detach for this page makes an independent copy. Name, route and copy intent commit once; Cancel resets
 the choice. Include All Pages belongs to the selected Header/Footer and preserves
 custom navigation labels/order. Full information remains in native controls at
 compact width with scrolling, not clipped targets. Text-only selection shows
@@ -856,6 +893,7 @@ at the practical-minimum window. Section, Stack, Grid, Button, Link, and Form
 use the adjacent native **More Tools** menu and retain equivalent Insert-menu
 and keyboard routes. The menu reports the selected additional tool, preserves
 native focus and pointer targets, and changes only scene-local tool choice.
+The More Tools cell uses the rail tools' glyph size and color and shows the same selected surface while an additional tool is active.
 Toolbar grouping never creates project data or bypasses the typed command
 registry.
 
@@ -885,8 +923,26 @@ geometry. Missing bytes preserve the Image and show an in-bounds editor
 placeholder. Components is a functional project-local definition/instance
 surface; cloud libraries, marketplaces, slots, and variants remain unavailable.
 
-The inspector order is Design, Layout, Content, Interactions, and
-Accessibility. Design provides bounded ordered solid and linear-gradient fill
+The inspector (owner decision 2026-12-01 2:11 PM, OD-180; lane C1) has a scope
+header (icon, name, kind/owner, breakpoint chip, breadcrumb Website › Page ›
+ancestors), Formatting transfer, Inspector Tools, then three panes.
+Properties: notices → <Type: Image | Text | Button & Link | Form Field |
+Section/Header/Footer | Component> → Position & Size (geometry summary, Sizing,
+Geometry X/Y/W/H, Positioning) → Layout (Container layout, inner spacing, Clip
+content) → Typography (+ Text Colors) → Fill → Border & Corners → Shadow &
+Effects (shadow, Website Effects) → Styles & States → Responsive (visibility,
+smooth scaling, container queries, value sources) → Translations.
+Interactions: Link → Interactions → Motion → Overlay & Conditions.
+Accessibility: Element & Role → Name & Description | Form Accessibility →
+Image Text. With nothing selected every pane shows the Page scope header and
+breadcrumb → Page, Background, Header & Footer, Page Flow, Search & Sharing,
+Page Variables, Page Interactions, Canvas. Collapsed by default: Border &
+Corners, Shadow & Effects, Styles & States, Responsive, Translations, Search &
+Sharing, Page Variables, Page Interactions, Canvas. Alt text is edited in
+Properties › Image; Accessibility shows a read-only mirror. (Before Dec 1 the
+order was Design, Layout, Content, Interactions, and Accessibility; the text
+below names the old Design tab where the controls now live in Properties.)
+Properties › Fill provides bounded ordered solid and linear-gradient fill
 editing for applicable structural containers. It exposes native
 `NSColorWell`/standard Colors-panel controls, hexadecimal RGBA, object opacity,
 layer add/enable/reorder/delete, gradient angle, and per-stop colour,
@@ -1007,10 +1063,16 @@ workflow.
   clipping, and never exposes a local path or authored project value.
 
 - The title bar and toolbar are unified native macOS chrome.
+- Every window-toolbar item is a native toolbar control. Preview is the one
+  prominent action, in the system accent, in its own primary-action item; on
+  macOS 26 and later the items use the native toolbar glass and only Preview
+  opts out of the shared glass. Website Settings and Preview keep their titles.
 - Navigator and inspector use native sidebar material blended behind the
   window so their frosted surfaces stay distinct from the canvas. Viewport
-  controls use a
-  header material; status uses under-window material; recovery has an
+  controls and the canvas context bars (component editing, isolation, canvas
+  language) use the opaque native window-background gray (owner decision of
+  November 21), small controls, a 34-point row, 12/4-point padding and a
+  divider under each bar; status uses under-window material; recovery has an
   emphasized material; launch uses a native popover-like material.
 - Materials are `NSVisualEffectView` based and pass through hit testing. Canvas
   input, scrolling, resizing, selection, and renderer overlays remain outside

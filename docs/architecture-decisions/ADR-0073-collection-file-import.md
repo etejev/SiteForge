@@ -99,3 +99,11 @@ are proposed in OD-080 / deferred by OD-037.
   `testCollectionImportRefusesBrokenFilesAndStaysBounded`).
 - The Import tab (ADR-0074) makes the capability reachable; see the lane V10
   review for the requirement table.
+
+## Amendments (2026-12-01, AWS Quick lanes; unverified)
+
+- Export (OD-080 A2, lane E1D): the mirror of import — columns `slug` + field keys, values written the way import reads
+  them; a re-import with Update changes nothing.
+- CSV cells are written as authored (exact round trip); a cell starting with =, +, - or @ may be evaluated as a formula by a
+  spreadsheet app, and the export UI says so in one sentence (`collections.export.formulaNote`). Owner 2026-12-01 9:35 PM
+  EST (OD-190), lane QZ.

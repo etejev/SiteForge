@@ -324,6 +324,33 @@ struct SelectionSceneSnapshot: Equatable, Sendable {
     }
 }
 
+extension SelectionSceneSnapshot {
+    /// Lane PBM / U4 (SF-0402-002/003): a pointer click that hits nothing in the
+    /// drilled-in container climbs out one level at a time, never past the
+    /// ceiling (the isolation root), and returns the first object under the
+    /// pointer at an enclosing level, so a container's empty area selects that
+    /// container. `passThrough` objects are never returned: a click on them
+    /// goes on to the level that encloses them (owner decision 2026-12-01
+    /// 11:58: a Header/Footer's structural row selects the Header/Footer). The
+    /// hit closure is the renderer's reverse-paint hit test limited to the
+    /// given identities. At page level nothing climbs.
+    func enclosingHit(ceiling: NodeID?, passThrough: Set<NodeID> = [],
+                      hit: (Set<NodeID>) -> NodeID?) -> NodeID? {
+        let byID = Dictionary(targets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var container = activeContainerID
+        var visited = Set<NodeID>()
+        while let current = container, current != ceiling, visited.insert(current).inserted,
+              let owner = byID[current] {
+            let level = SelectionSceneSnapshot(identity: identity, activePageID: activePageID,
+                                               activeContainerID: owner.parentID, targets: targets)
+            let eligible = Set(level.orderedSelectableTargets.map(\.id)).subtracting(passThrough)
+            if !eligible.isEmpty, let id = hit(eligible) { return id }
+            container = owner.parentID
+        }
+        return nil
+    }
+}
+
 struct SelectionState: Equatable, Sendable {
     private(set) var orderedIDs: [NodeID] = []
     private(set) var primaryID: NodeID?

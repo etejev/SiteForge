@@ -1257,11 +1257,13 @@ final class CanvasSettingsTests: XCTestCase {
 
     // SF-1803-001/002/003/004/005 (OD-047, ADR-0145): every shipped flag (zip
     // export, named snapshots, site languages, compare versions, component
-    // libraries) defaults on, turns off and back on independently, persists on
+    // libraries; wave E1: automatic snapshots, visual comparison, Import Assets)
+    // defaults on, turns off and back on independently, persists on
     // this Mac, yields to a debug launch argument, and Restore Defaults stores
     // nothing for it. Unknown identifiers are off and cannot be drafted.
     func testFeatureFlagRegistryEveryShippedFlagDefaultsTogglesPersistsAndYieldsToLaunchArguments() throws {
-        let shipped: [FeatureFlagID] = [.zipExport, .namedSnapshots, .siteLanguages, .versionComparison, .componentLibraries]
+        let shipped: [FeatureFlagID] = [.zipExport, .namedSnapshots, .siteLanguages, .versionComparison, .componentLibraries,
+                                        .automaticSnapshots, .renderedComparison, .stagedAssetImport]
         XCTAssertEqual(FeatureFlagRegistry.definitions.map(\.id).sorted(), shipped.sorted(),
                        "Add a new flag here with its own coverage")
         let suite = "SiteForgeShippedFeatureFlagTests.\(UUID().uuidString)"

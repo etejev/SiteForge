@@ -677,6 +677,8 @@ class Collector:
                         # and structured diagnostics are retained beside its raw bundle.
                         segments = self.state["stages"][name].get("segments") or [{"arguments": ["-resultBundlePath", str(bundle)]}]
                         test_results = []
+                        # Hosted parity: every bundle's per-test export must succeed.
+                        test_exports = []
                         for index, segment in enumerate(segments):
                             arguments = segment["arguments"]
                             if "-resultBundlePath" not in arguments: continue
@@ -690,6 +692,8 @@ class Collector:
                                                                 stdout=output, stderr=errors, env=self.env)
                                     receipt[kind + "ExitCode"] = result.returncode
                             test_results.append(self.run / (f"{name}-segment-{index}-tests.json" if index else f"{name}-tests.json"))
+                            test_exports.append(receipt.get("testsExitCode") if index else
+                                                self.state["stages"][name].get("artifactExportExitCodes", {}).get("tests"))
                             attachments = self.run / "attachments" / name / str(index)
                             attachments.mkdir(parents=True, exist_ok=True)
                             with (attachments / "export.log").open("w") as output:
@@ -724,6 +728,8 @@ class Collector:
                         stage = self.state["stages"][name]
                         if stage["status"] == "passed":
                             try:
+                                if any(code != 0 for code in test_exports):
+                                    raise ValueError(f"per-test results were not exported from every result bundle: exit codes {test_exports}")
                                 accounting = runpy.run_path(str(self.root / "scripts/ci-test-accounting.py"))
                                 entries = [entry for result in test_results
                                            for entry in accounting["records"](json.loads(result.read_text()))]

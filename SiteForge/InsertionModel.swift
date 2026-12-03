@@ -402,12 +402,12 @@ extension CanonicalContainerQueries {
                   let style = LocalColorTokenResolver.resolvedBoxStyle(for: container, tokens: [], reusableStyles: reusableStyles),
                   style.isValid else { return 0 }
             func written(_ value: Double?) -> Double { ((value ?? 0) * 1_000).rounded() / 1_000 }
-            return 2 * written(style.border?.width) + 2 * written(style.padding)
+            return 2 * written(style.border?.width) + 2 * written(CanonicalInnerSpacing.contentBoxPadding(container, breakpoint: breakpoint))
         }
         guard resolvedOutput != .fluidAdapter else { return 0 }
         // Connected rules are written once per breakpoint at its preset width.
         let presetWidth = CanonicalPageFlow.pageWidth(breakpoint, nil)
-        let boxPadding = DesignBoxStyleCommandRegistry.resolvedStyle(for: container)?.padding
+        let boxPadding = CanonicalInnerSpacing.contentBoxPadding(container, breakpoint: breakpoint)
         var padding = 0.0
         if container.kind.acceptsAuthoredChildren {
             let byID = nodesByID ?? Dictionary(uniqueKeysWithValues: page.nodes.map { ($0.id, $0) })
@@ -1125,6 +1125,17 @@ enum AuthoringElementTemplate: String, Sendable {
         case .submit: WorldSize(width: 160, height: 44)
         }
     }
+    /// Owner decision 2026-12-01 11:58 (lanes U5/PBC): a NEW Header/Footer
+    /// starts as a visible neutral band (#E2E7EF, ~1.2:1 against the light
+    /// website paper) instead of legacy `surface` (#F0F2F7, ~1.1:1). Default
+    /// black text on it is ~16.9:1 (WCAG AA needs 4.5:1). Stored `surface`
+    /// nodes keep resolving to `.legacySurface`.
+    static let pageChromeFill = CanonicalSolidColor(red: 226.0 / 255, green: 231.0 / 255, blue: 239.0 / 255, alpha: 1)
+    /// Owner decision 2026-12-01 12:52 (lanes U3/PBC): NEW Header/Footer inserts
+    /// use this inner spacing, so their navigation height floor is
+    /// 2 × 24 + 24 = 72 points. Stored documents keep their spacing and height.
+    static let pageChromeInnerSpacing = 24.0
+
     var semanticElement: SemanticHTMLElement? {
         switch self {
         case .divider, .input, .emailInput, .textArea, .checkbox, .selectField, .submit: nil
@@ -1553,6 +1564,22 @@ struct InsertionCommandRegistry: Sendable {
                 node.properties.removeAll { $0.key.rawValue == "style.border" }
                 node.properties.append(property(node.id, "style.border", .string("none"), .defaulted))
             }
+            if template == .header || template == .footer {
+                // New inserts only (owner 11:58/12:52): one deterministic v1
+                // solid layer (the representation a Design fill edit writes)
+                // replaces the legacy `surface` label, and inner spacing is 24.
+                // Documents that already hold `surface` or 48 are untouched.
+                node.properties.removeAll { $0.key.rawValue == "style.fill" }
+                let layer = CanonicalFillLayer.solid(
+                    id: FillLayerID(Self.derivedUUID(namespace: node.id.rawValue, label: "page-chrome.fill")),
+                    color: AuthoringElementTemplate.pageChromeFill)
+                for (key, value) in CanonicalFillLayerCodec.propertyValues(for: [layer]).sorted(by: { $0.key < $1.key }) {
+                    node.properties.append(property(node.id, key, value, .defaulted))
+                }
+                if let index = node.properties.firstIndex(where: { $0.key.rawValue == "layout.padding" }) {
+                    node.properties[index].value = .number(AuthoringElementTemplate.pageChromeInnerSpacing)
+                }
+            }
             if template == .heading {
                 // Heading is a semantic Text template, not a parallel node
                 // kind. Its defaults remain editable through the established
@@ -1939,15 +1966,21 @@ enum ComponentGraphResolver {
                                   geometry: InsertionGeometry, breakpoint: ResponsiveBreakpoint) -> [DocumentNode]? {
         guard let level = expand(instance, definition: definition, pageID: page.id,
                                  geometry: geometry, breakpoint: breakpoint) else { return nil }
+        // OD-141: Detach keeps path values on the inner copies it leaves.
+        func pushed(_ nodes: [DocumentNode]) -> [DocumentNode] {
+            CanonicalComponentPaths.pushingDown(nodes, from: instance, definition: definition) {
+                derivedID($0, in: instance)
+            }
+        }
         if instance.childIDs.isEmpty {
             // An explicit empty slot has no supplied children, but still
             // needs projection to remove the definition's fallback content.
-            return projectSlots(level, instance: instance, definition: definition, source: [:])
+            return pushed(projectSlots(level, instance: instance, definition: definition, source: [:]))
         }
         let frames = page.resolvedStructuralGeometry(breakpoint: breakpoint)
         let supplied = CanonicalComponentSlot.suppliedNodeIDs(in: page)
         let source = slotLocalSource(page.nodes.filter { supplied.contains($0.id) }, frames: frames)
-        return projectSlots(level, instance: instance, definition: definition, source: source)
+        return pushed(projectSlots(level, instance: instance, definition: definition, source: source))
     }
 
     /// The nodes of the instance's own slot contents that detaching replaces
@@ -1965,6 +1998,11 @@ enum ComponentGraphResolver {
     static func detachedNodes(_ instance: DocumentNode, definition: DocumentPage,
                               page: DocumentPage) -> [DocumentNode]? {
         guard CanonicalComponentText.unresolvedOverrides(on: instance, definition: definition).isEmpty,
+              // OD-141 / OD-019 (review R10-F5): a path whose first step is gone would be
+              // dropped by detaching; resolve the conflict first (deeper steps travel down).
+              CanonicalComponentPaths.entries(on: instance).allSatisfy({ entry in
+                  definition.nodes.contains(where: { $0.id == entry.key.steps[0] && $0.kind == .component })
+              }),
               CanonicalComponentVisibility.unresolvedOverrides(on: instance, definition: definition).isEmpty,
               Set(CanonicalComponentChoice.overrides(on: instance).keys).isSubset(of:
                 Set(CanonicalComponentChoice.properties(in: definition).map(\.id))),
@@ -2094,6 +2132,11 @@ enum ComponentGraphResolver {
             level.removeAll { innerSupplied.contains($0.id) }
         }
         level = projectSlots(level, instance: instance, definition: definition, source: source)
+        // OD-141: values the outer copy sets on inner copies by path win over
+        // the values authored inside this definition (push-down).
+        level = CanonicalComponentPaths.pushingDown(level, from: instance, definition: definition) {
+            Self.derivedID($0, in: instance)
+        }
         func placeholder(_ node: DocumentNode) -> DocumentNode {
             var copy = node
             copy.childIDs = []
@@ -2330,6 +2373,9 @@ enum ComponentGraphResolver {
                 let keys = Set(visibility.map(\.key))
                 properties.removeAll { keys.contains($0.key) }
                 properties += visibility
+                // ADR-0168 §B: each appearance group the copy sets replaces
+                // the root's whole group (after the variant, applied above).
+                properties = CanonicalInstanceAppearance.apply(instance, toRoot: properties, kind: node.kind, rootID: id)
             }
             // Internal definition links resolve to this instance's graph;
             // outbound stable references remain untouched.
@@ -2400,7 +2446,7 @@ enum ConnectedFluidOutputPolicy {
     static func spacing(_ node: DocumentNode, field: ContainerLayoutField,
                         policy: ResolvedContainerLayoutPolicy, breakpoint: ResponsiveBreakpoint) -> ConnectedOutputLength {
         let fallback = field == .padding ? policy.padding : policy.gap
-        if field == .padding, DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding != nil { return .fixed(fallback) }
+        if field == .padding, CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: breakpoint) != nil { return .fixed(fallback) }
         if field == .gap && [.section, .frame, .form].contains(node.kind) { return .fixed(0) }
         let width = CanonicalPageFlow.pageWidth(breakpoint, nil)
         if ResponsiveContainerLayoutResolver.value(for: field, node: node, breakpoint: breakpoint, viewportWidth: width)?.2 == .fluid,
@@ -2502,7 +2548,7 @@ enum ConnectedFluidOutputPolicy {
                     reject(node, "missing-geometry", "A fluid binding has no complete authored geometry.", "Restore the original geometry with Undo or remove the inapplicable binding explicitly.")
                 }
                 if node.kind == .form { reject(node, "form-containing-layout", "Fluid connected Form field placement is not represented by this adapter.", "Keep native Preview or move fluid content outside the Form; do not discard field data.") }
-                if node.kind == .frame && !page.rootNodeIDs.contains(node.id) && !p.naturalFlow && DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding == nil && !items.isEmpty {
+                if node.kind == .frame && !page.rootNodeIDs.contains(node.id) && !p.naturalFlow && CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: .desktop) == nil && !items.isEmpty {
                     reject(node, "free-containing-layout", "An unpadded free Frame retains world-positioned children; dynamic containing offsets are not a browser flow.", "Use the existing explicit padding/connected-layout controls, or keep native Preview. Child coordinates are not rewritten.")
                 }
                 let sizing = CanonicalSizingConstraints.resolved(for: node)
@@ -2650,7 +2696,7 @@ enum ConnectedPageOutput {
                         "left:\(localX)px", "top:\(localY)px", "width:\(frame.size.width)px", "height:\(frame.size.height)px"]
                     if let parent, let policy,
                        parent.kind == .grid || parent.kind == .stack || parent.kind == .section || parent.kind == .form
-                        || (parent.kind == .frame && !policy.naturalFlow && DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding != nil) {
+                        || (parent.kind == .frame && !policy.naturalFlow && CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint) != nil) {
                         let index = snapshot.childIndices[node.id] ?? 0
                         if parent.kind == .grid {
                             let cell = "calc(max(1px,calc(100% - \(2 * policy.padding + Double(policy.columns - 1) * policy.gap)px)) / \(policy.columns))"
@@ -2710,7 +2756,7 @@ enum ConnectedPageOutput {
                             wins = CanonicalSizingConstraints.dimensionResolution(target == .width ? .width : .height,
                                 node: node, breakpoint: breakpoint, width: width).numericSource == .fluid
                         case .padding:
-                            wins = DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding == nil
+                            wins = CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: breakpoint) == nil
                                 && ResponsiveContainerLayoutResolver.value(for: .padding, node: node, breakpoint: breakpoint, viewportWidth: width)?.2 == .fluid
                         case .gap:
                             wins = ResponsiveContainerLayoutResolver.value(for: .gap, node: node, breakpoint: breakpoint, viewportWidth: width)?.2 == .fluid
@@ -3001,7 +3047,7 @@ enum ConnectedPageOutput {
         if ownHeight == .hug, node.kind == .button { result += ["padding:8px 4px", "min-height:28px"] }
         if ownHeight == .hug, let policy = snapshot.policies[node.id] {
             if node.kind == .stack || node.kind == .section
-                || (node.kind == .frame && DesignBoxStyleCommandRegistry.resolvedStyle(for: node)?.padding != nil) {
+                || (node.kind == .frame && CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: breakpoint) != nil) {
                 let axis = node.kind == .stack && policy.axis == .horizontal ? "row" : "column"
                 let align = policy.alignment == .center ? "center" : policy.alignment == .end ? "flex-end"
                     : policy.alignment == .stretch ? "stretch" : "flex-start"
@@ -3024,7 +3070,7 @@ enum ConnectedPageOutput {
                 let padding = ResponsiveSizingLayout.padding(parent, policy: policy, breakpoint: breakpoint, width: width)
                 result += ["position:absolute", "top:\(padding)px", "bottom:\(padding)px", "height:auto"]
             } else if parent.kind == .stack || parent.kind == .section || parent.kind == .grid
-                || (parent.kind == .frame && DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding != nil) {
+                || (parent.kind == .frame && CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint) != nil) {
                 // Each breakpoint must reset the entire flex basis. A Desktop
                 // row's width basis otherwise cascades into Mobile's column
                 // as a height, stretching a fixed-height Button unexpectedly.
@@ -3092,7 +3138,7 @@ struct ResolvedContainerLayoutPolicy: Sendable {
 
     static func resolve(_ parent: DocumentNode, children: [DocumentNode], breakpoint: ResponsiveBreakpoint,
                         viewportWidth: Double?) -> Self {
-        let boxPadding = DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding
+        let boxPadding = CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint)
         let natural = parent.kind == .frame && children.contains { CanonicalPageFlow.role($0) != nil }
         let padding = natural ? (boxPadding ?? 0) : boxPadding ?? ResponsiveContainerLayoutResolver.value(
             for: .padding, node: parent, breakpoint: breakpoint, viewportWidth: viewportWidth)
@@ -3457,7 +3503,7 @@ extension DocumentPage {
                 // It is an authored override of the existing Section layout
                 // padding; other structural containers retain their own typed
                 // layout resolver and an unstyled Frame remains absolute.
-                let boxPadding = DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding
+                let boxPadding = CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint)
                 guard parent.kind != .frame || boxPadding != nil else { continue }
                 let padding = policy.padding
                 let gap = policy.gap
@@ -3666,7 +3712,7 @@ enum ResponsiveSizingLayout {
     }
     static func padding(_ parent: DocumentNode, policy: ResolvedContainerLayoutPolicy,
                         breakpoint: ResponsiveBreakpoint, width: Double?) -> Double {
-        if parent.kind == .frame, DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding == nil {
+        if parent.kind == .frame, CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint) == nil {
             return CanonicalPageFlow.role(parent) == nil ? 0
                 : CanonicalPageFlow.padding(parent, breakpoint: breakpoint, width: width)
         }
@@ -3698,7 +3744,7 @@ enum ResponsiveSizingLayout {
         }
         func free(_ parent: DocumentNode, _ policy: ResolvedContainerLayoutPolicy) -> Bool {
             parent.kind == .frame && !policy.naturalFlow
-                && DesignBoxStyleCommandRegistry.resolvedStyle(for: parent)?.padding == nil
+                && CanonicalInnerSpacing.contentBoxPadding(parent, breakpoint: breakpoint) == nil
         }
         func bounds(_ parent: DocumentNode) -> InsertionGeometry {
             result[parent.id] ?? .init(origin: .init(x: 0, y: 0),

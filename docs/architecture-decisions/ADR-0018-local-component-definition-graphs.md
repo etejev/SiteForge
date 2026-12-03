@@ -289,3 +289,9 @@ change cannot open new saves. Older schemas reopen unchanged.
 
 **Out of scope.** Supplying a slot of an instance nested inside a definition
 from the page; variants (OD-033); per-slot rules beyond type and count.
+
+## Amendments (2026-12-01, AWS Quick lanes; unverified)
+
+- Nested override paths and per-instance appearance (OD-141, document schema 29): see ADR-0168 (lane E2M).
+- Component library file version 2 (images and project fonts travel with the components): see ADR-0171 and OD-050c;
+  version 1 is unchanged (lane E3M).

@@ -220,6 +220,47 @@ final class DocumentLifecycleRaceTests: XCTestCase {
         XCTAssertFalse(context.controller.canSave)
     }
 
+    // SF-0301-004, SF-0306-004, SF-0306-005 (R1 finding 1) — Save drains an
+    // autosave that already published `.autosaving`. When that Save is then
+    // cancelled, the transient autosaving phase must not survive: nothing is
+    // autosaving, so the document reads Modified and Revert stays available.
+    func testCancelledSaveAfterDrainingExecutingAutosaveLeavesModifiedPhase() async throws {
+        let probe = LifecycleBackendProbe()
+        let debouncer = ManualLifecycleAutosaveDebouncer()
+        let context = try await makeContext("DrainedAutosaveCancelledSave", probe: probe, debouncer: debouncer)
+        try addPage("Autosave drained by a cancelled save", to: context.controller)
+        await debouncer.waitUntilPending()
+        await probe.block(.beforeFilesystemWrite, intent: .autosave)
+        debouncer.fireAll()
+        await probe.waitUntilBlocked()
+        XCTAssertEqual(context.controller.phase, .autosaving)
+        XCTAssertFalse(context.controller.canRevert)
+
+        let save = Task { await context.controller.save() }
+        save.cancel()
+        let saveResult = await save.value
+        await probe.release()
+        let autosaveWrites = await probe.writeCount(.autosave)
+        let saveWrites = await probe.writeCount(.save)
+
+        XCTAssertFalse(saveResult)
+        XCTAssertFalse(context.controller.hasPendingAutosaveWork)
+        XCTAssertEqual(context.controller.phase, .modified)
+        XCTAssertEqual(context.controller.statusText, "Modified")
+        XCTAssertTrue(context.controller.isModified)
+        XCTAssertTrue(context.controller.canRevert, "Revert must not stay disabled by a drained autosave")
+        XCTAssertTrue(context.controller.canSave)
+        XCTAssertEqual(autosaveWrites, 0)
+        XCTAssertEqual(saveWrites, 0)
+        XCTAssertEqual(try Data(contentsOf: context.durable), context.durableBytes)
+
+        let retried = await context.controller.save()
+        let durableDocument = try await ProjectPackageStore().read(from: context.durable).document
+        XCTAssertTrue(retried)
+        XCTAssertEqual(context.controller.phase, .clean)
+        XCTAssertEqual(durableDocument, context.controller.session.document)
+    }
+
     // SF-0301-005, SF-0306-003, SF-0306-004, SF-0306-005 — a cancelled
     // autosave that already committed bytes contributes its exact fingerprint
     // before a later revision attempts the next conditional replacement.
@@ -421,6 +462,122 @@ final class DocumentLifecycleRaceTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: context.durable), context.durableBytes)
             XCTAssertEqual(saveWrites, 0)
         }
+    }
+
+    // SF-0301-004, SF-0306-004, SF-0306-005 — cancellation that reaches a
+    // manual Save after its bytes became the durable file cannot undo that
+    // commit. The controller restores the unsaved presentation instead of
+    // leaving the saving phase, and learns the committed ownership proof so
+    // the next conditional Save does not report SiteForge's own bytes as a
+    // conflict.
+    func testPostCommitSaveCancellationRetainsCommittedOwnershipForNextSave() async throws {
+        let probe = LifecycleBackendProbe()
+        let context = try await makeContext("PostCommitSaveCancel", probe: probe)
+        try addPage("Committed before cancellation", to: context.controller)
+        let expected = context.controller.stateSnapshot
+        await probe.block(.afterFilesystemWrite, intent: .save)
+        let save = Task { await context.controller.save() }
+        await probe.waitUntilBlocked()
+
+        save.cancel()
+        await probe.release()
+        let saveResult = await save.value
+        let cancelled = context.controller.stateSnapshot
+        let committedDocument = try await ProjectPackageStore().read(from: context.durable).document
+        XCTAssertFalse(saveResult)
+        XCTAssertEqual(committedDocument, expected.document)
+        XCTAssertEqual(cancelled.document, expected.document)
+        XCTAssertEqual(cancelled.history, expected.history)
+        XCTAssertEqual(cancelled.fileURL, expected.fileURL)
+        XCTAssertEqual(cancelled.phase, expected.phase)
+        XCTAssertEqual(cancelled.failure, expected.failure)
+        XCTAssertEqual(cancelled.recoveryCandidate, expected.recoveryCandidate)
+        XCTAssertEqual(cancelled.lifecycleEpoch, expected.lifecycleEpoch)
+        XCTAssertNotNil(cancelled.durableFingerprint)
+        XCTAssertNotEqual(cancelled.durableFingerprint, expected.durableFingerprint)
+
+        let retried = await context.controller.save()
+        let retriedDocument = try await ProjectPackageStore().read(from: context.durable).document
+        XCTAssertTrue(retried)
+        XCTAssertNil(context.controller.failure)
+        XCTAssertEqual(context.controller.phase, .clean)
+        XCTAssertEqual(retriedDocument, expected.document)
+    }
+
+    // SF-0301-004, SF-0306-004, SF-0306-005, SF-1301-004 (prompt 02, R1 finding 3) — an interrupted
+    // Save of a project with a named snapshot and an imported resource. Cancellation before the
+    // filesystem write leaves the durable package untouched and writes no sidecar; cancellation after
+    // the commit leaves a package that reopens with the same document, snapshot and original bytes.
+    func testInterruptedSaveKeepsSnapshotAndResourceSidecarRoundTripExact() async throws {
+        let probe = LifecycleBackendProbe()
+        let context = try await makeContext("InterruptedSidecarSave", probe: probe)
+        let controller = context.controller
+        var bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        bytes.append(Data(repeating: 0x5A, count: 2_048))
+        let descriptor = ProjectResourceDescriptor(id: ResourceID(), filename: "photo.png", mediaType: "image/png",
+                                                   byteCount: bytes.count, sha256: ProjectResourceStore.digest(bytes))
+        let asset = ImageAsset(resourceID: descriptor.id, displayName: "Photo", originalFilename: "photo.png", format: .png,
+                               pixelWidth: 7, pixelHeight: 5, byteCount: bytes.count, contentHash: descriptor.sha256)
+        _ = try controller.installingProjectResource(descriptor, data: bytes) {
+            try controller.session.execute(.insertImageAsset(InsertImageAssetCommand(asset: asset, index: 0)))
+        }
+        let entry = try controller.createProjectSnapshot(named: "With photo")
+        try addPage("After snapshot", to: controller)
+        let sidecar = ProjectResourceStore.sidecarURL(for: context.durable)
+
+        await probe.block(.beforeFilesystemWrite, intent: .save)
+        let early = Task { await controller.save() }
+        await probe.waitUntilBlocked()
+        early.cancel()
+        await probe.release()
+        let earlyResult = await early.value
+        XCTAssertFalse(earlyResult)
+        XCTAssertEqual(try Data(contentsOf: context.durable), context.durableBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path), "Nothing is written before the commit point")
+        XCTAssertEqual(controller.phase, .modified)
+        XCTAssertEqual(try controller.projectResourceData(for: descriptor.id), bytes)
+        XCTAssertEqual(try controller.projectSnapshots(), [entry])
+
+        await probe.block(.afterFilesystemWrite, intent: .save)
+        let late = Task { await controller.save() }
+        await probe.waitUntilBlocked()
+        let concurrent = ProjectResourceDescriptor(id: ResourceID(), filename: "concurrent.png", mediaType: "image/png",
+                                                   byteCount: bytes.count, sha256: descriptor.sha256)
+        XCTAssertThrowsError(try controller.installingProjectResource(concurrent, data: bytes) {
+            XCTFail("A resource commit cannot run before the save adopts its package")
+        }) {
+            XCTAssertEqual($0 as? ProjectResourceError, .saveInProgress)
+        }
+        XCTAssertThrowsError(try controller.installingProjectResources([.init(descriptor: concurrent, data: bytes)]) {
+            XCTFail("A batch resource commit cannot run before the save adopts its package")
+        }) {
+            XCTAssertEqual($0 as? ProjectResourceError, .saveInProgress)
+        }
+        late.cancel()
+        await probe.release()
+        let lateResult = await late.value
+        XCTAssertFalse(lateResult)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path), "The committed package has its sidecar")
+        let committed = try await ProjectPackageStore().readSnapshot(from: context.durable).package
+        XCTAssertEqual(committed.document, controller.session.document)
+        XCTAssertEqual(try ProjectSnapshots.list(in: committed, documentID: committed.document.id), [entry])
+        XCTAssertEqual(try ProjectResourceIndex.decode(from: committed)?.resources, [descriptor])
+
+        let reader = makeController(
+            probe: LifecycleBackendProbe(),
+            debouncer: ManualLifecycleAutosaveDebouncer(),
+            recoveryDirectory: fixture("InterruptedSidecarSave-Reader-Recovery", isDirectory: true)
+        )
+        let opened = await reader.requestOpen(context.durable)
+        XCTAssertEqual(opened, .completed)
+        XCTAssertEqual(reader.session.document, controller.session.document)
+        XCTAssertEqual(try reader.projectResourceData(for: descriptor.id), bytes)
+        XCTAssertEqual(try reader.projectSnapshots(), [entry])
+
+        let retried = await controller.save()
+        XCTAssertTrue(retried)
+        XCTAssertNil(controller.failure)
+        XCTAssertEqual(controller.phase, .clean)
     }
 
     // SF-0301-004, SF-0306-003, SF-0306-004, SF-0306-005 — a newer

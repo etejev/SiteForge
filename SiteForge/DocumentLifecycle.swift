@@ -453,7 +453,8 @@ actor DocumentLifecycleBackend {
             let capacity = ProjectFileCapacity.opened(fileBytes: read.file.bytes.count, document: read.package.document)
             try Task.checkCancellation()
             await progress?(.validatingHistory)
-            let history = try await historyStore.load(from: package)
+            let storedHistory = try await historyStore.load(from: package)
+            let history = Self.historyAfterUpgrade(storedHistory, migration: migration, document: package.document)
             try Task.checkCancellation()
             await progress?(.preparingWorkspace)
             await observer?.reached(.afterRead, operation: identity)
@@ -487,6 +488,23 @@ actor DocumentLifecycleBackend {
         guard let last = lastMigrationRefusal, last.operation == operation else { return nil }
         lastMigrationRefusal = nil
         return last.refusal
+    }
+
+    /// Review R21-F3 / R14-F3 (OD-167): undo entries persisted before the
+    /// schema-29 upgrade can replay with a different meaning on a converted
+    /// content box (Design padding became Inner spacing: the same property IDs,
+    /// and a container value that used to be ignored now lays the content out).
+    /// Such a project opens with a clean history baseline instead; upgrades
+    /// that convert no Design padding and current-schema projects keep theirs.
+    static func historyAfterUpgrade(_ history: PersistedHistoryLoadResult, migration: DocumentMigrationCandidate?,
+                                    document: CanonicalDocument) -> PersistedHistoryLoadResult {
+        guard let migration, migration.report.sourceSchemaVersion < CanonicalInnerSpacing.documentSchema else { return history }
+        let converted = document.pages.contains { page in
+            page.nodes.contains { node in
+                node.properties.contains { $0.key.rawValue.hasSuffix(CanonicalInnerSpacing.contentBoxKey) }
+            }
+        }
+        return converted ? .cleanBaseline(.upgradedDocument(fromSchema: migration.report.sourceSchemaVersion)) : history
     }
 
     static func migrationCandidate(for read: ValidatedProjectPackageRead) throws -> DocumentMigrationCandidate? {
@@ -526,7 +544,10 @@ actor DocumentLifecycleBackend {
             }
             let (sourceURL, read, package) = accessed
             try Task.checkCancellation()
-            let history = try await historyStore.load(from: package)
+            let migration = try Self.migrationCandidate(for: read)
+            try Task.checkCancellation()
+            let storedHistory = try await historyStore.load(from: package)
+            let history = Self.historyAfterUpgrade(storedHistory, migration: migration, document: package.document)
             try Task.checkCancellation()
             await observer?.reached(.afterRead, operation: identity)
             try Task.checkCancellation()
@@ -1025,6 +1046,13 @@ private struct StableSavePresentation: Sendable {
     let failure: DocumentLifecycleFailure?
 }
 
+/// OD-130 (ADR-0170): one original-byte resource staged with others for a
+/// single commit boundary (`installingProjectResources`).
+struct StagedProjectResource: Sendable {
+    let descriptor: ProjectResourceDescriptor
+    let data: Data
+}
+
 typealias SaveDestinationProvider = @MainActor (_ suggestedFilename: String) -> URL?
 
 @MainActor
@@ -1070,7 +1098,13 @@ final class DocumentLifecycleController: ObservableObject {
 
     let session: DocumentSession
     let backend: DocumentLifecycleBackend
-    private var project: ProjectPackage
+    private var project: ProjectPackage { didSet { projectGeneration &+= 1 } }
+    /// Advances whenever the in-memory package (and so its resource blobs,
+    /// snapshots and library records) is replaced or changed: open, Save and
+    /// Save As adoption, Revert, recovery restore, external replacement,
+    /// resource import/replace and snapshot/library edits. Not persisted.
+    /// Main-actor caches of verified resource bytes key on it (U2, SF-1601-007).
+    private(set) var projectGeneration: UInt64 = 0
     private var durableFingerprint: PackageFingerprint?
     private(set) var fileURL: URL?
     private let recoveryDirectory: URL
@@ -1174,9 +1208,27 @@ final class DocumentLifecycleController: ObservableObject {
         data: Data,
         perform mutation: () throws -> Result
     ) throws -> Result {
+        try installingProjectResources([.init(descriptor: descriptor, data: data)], perform: mutation)
+    }
+
+    /// OD-130 (ADR-0170): several resources and one mutation as one commit
+    /// boundary. Every blob is staged first; if staging, validation or the
+    /// command fails, the prior package is restored, so a refused batch leaves
+    /// no orphaned resource member behind and the document is unchanged.
+    func installingProjectResources<Result>(
+        _ resources: [StagedProjectResource],
+        perform mutation: () throws -> Result
+    ) throws -> Result {
+        // A durable save will adopt its earlier package snapshot on return.
+        // Keep a competing import from committing an asset without its bytes.
+        guard resources.isEmpty || activeSaveOperation == nil else { throw ProjectResourceError.saveInProgress }
         let prior = project
         do {
-            project = try project.withResource(descriptor, data: data)
+            var staged = project
+            for resource in resources {
+                staged = try staged.withResource(resource.descriptor, data: resource.data)
+            }
+            project = staged
             return try mutation()
         } catch {
             project = prior
@@ -1236,6 +1288,7 @@ final class DocumentLifecycleController: ObservableObject {
     func deleteProjectSnapshot(_ id: ProjectSnapshotID) throws {
         try performSnapshotOperation(.delete, snapshotID: id) {
             project = try ProjectSnapshots.deleting(id, documentID: session.document.id, in: project)
+            if id == migrationBackupID { forgetMigrationBackup() }
             noteSnapshotsChanged()
         }
     }
@@ -1246,7 +1299,18 @@ final class DocumentLifecycleController: ObservableObject {
             let cleared = ProjectSnapshots.removingAll(in: project)
             guard cleared != project else { throw ProjectSnapshotError.notFound }
             project = cleared
+            if migrationBackupID != nil { forgetMigrationBackup() }
             noteSnapshotsChanged()
+        }
+    }
+
+    /// SF-0309-004 / SF-1301-004: once the snapshot keeping the upgrade's
+    /// original is deleted, Restore Original is no longer offered and the
+    /// notice stops saying the original was kept.
+    private func forgetMigrationBackup() {
+        migrationBackupID = nil
+        if let report = migrationReport {
+            migrationNotice = "Upgraded from schema \(report.sourceSchemaVersion); the kept original snapshot was deleted"
         }
     }
 
@@ -1257,8 +1321,17 @@ final class DocumentLifecycleController: ObservableObject {
         try performSnapshotOperation(.restore, snapshotID: id) {
             let current = session.document
             let snapshot = try ProjectSnapshots.document(for: id, documentID: current.id, in: project)
+            // Opening a package retains descriptors even when the sidecar
+            // is missing. Only blobs verified on attachment or installation
+            // can bring an absent asset back into the live document.
+            let attachedBlobs = Set(project.optionalMembers.lazy.filter { $0.role == .resource }.map(\.path))
+            let attachedResources = (try? ProjectResourceIndex.decode(from: project)).map { index in
+                ProjectResourceIndex(resources: index.resources.filter {
+                    attachedBlobs.contains(ProjectResourceIndex.blobMemberPath(for: $0.sha256))
+                })
+            }
             let command = try ProjectSnapshots.restoreCommand(
-                to: snapshot, from: current, resources: try? ProjectResourceIndex.decode(from: project))
+                to: snapshot, from: current, resources: attachedResources)
             let prior = project
             if let keepName {
                 project = try ProjectSnapshots.creating(named: keepName, from: current, in: project,
@@ -1272,6 +1345,91 @@ final class DocumentLifecycleController: ObservableObject {
             }
             if keepName != nil { noteSnapshotsChanged() }
         }
+    }
+
+    // MARK: Automatic snapshots (OD-050a, ADR-0169)
+    // Optional package members like named snapshots. Save records them (see
+    // `save`); the setting and deletions become durable with the next Save.
+
+    /// Shown once per session when Save had no room for an automatic snapshot.
+    private var hasReportedAutomaticSnapshotSkip = false
+
+    /// Oldest first.
+    func automaticProjectSnapshots() throws -> [ProjectSnapshotEntry] {
+        try ProjectAutoSnapshots.list(in: project, documentID: session.document.id)
+    }
+
+    /// The per-project setting (OD-050a D1 A); off by default.
+    var automaticSnapshotsEnabled: Bool {
+        ProjectAutoSnapshots.isEnabled(in: project, documentID: session.document.id)
+    }
+
+    func setAutomaticSnapshotsEnabled(_ enabled: Bool) throws {
+        try performSnapshotOperation(.setAutomatic, snapshotID: nil) {
+            let updated = try ProjectAutoSnapshots.settingEnabled(enabled, documentID: session.document.id, in: project)
+            guard updated.optionalMembers != project.optionalMembers else { return }
+            project = updated
+            noteSnapshotsChanged()
+        }
+    }
+
+    func deleteAutomaticProjectSnapshot(_ id: ProjectSnapshotID) throws {
+        try performSnapshotOperation(.deleteAutomatic, snapshotID: id) {
+            project = try ProjectAutoSnapshots.deleting(id, documentID: session.document.id, in: project)
+            noteSnapshotsChanged()
+        }
+    }
+
+    /// Keeps the setting. For damaged or foreign automatic storage it is the
+    /// recovery action (the storage and its setting are removed).
+    func deleteAllAutomaticProjectSnapshots() throws {
+        try performSnapshotOperation(.deleteAllAutomatic, snapshotID: nil) {
+            let cleared = ProjectAutoSnapshots.removingAll(documentID: session.document.id, in: project)
+            guard cleared.optionalMembers != project.optionalMembers else { throw ProjectSnapshotError.notFound }
+            project = cleared
+            noteSnapshotsChanged()
+        }
+    }
+
+    /// Moves an automatic snapshot into the named list (named limits apply).
+    @discardableResult
+    func keepAutomaticProjectSnapshot(_ id: ProjectSnapshotID, asNamed name: String) throws -> ProjectSnapshotEntry {
+        try performSnapshotOperation(.keep, snapshotID: id) {
+            let kept = try ProjectAutoSnapshots.keepingAsNamed(id, named: name, documentID: session.document.id, in: project)
+            project = kept.package
+            noteSnapshotsChanged()
+            return kept.entry
+        }
+    }
+
+    /// SF-1301-008: value-free records for what Save did with automatic
+    /// snapshots (skips that are the normal case are not recorded).
+    private func noteAutomaticSnapshotRecording(
+        _ recording: ProjectAutoSnapshots.Recording,
+        saved: Bool,
+        durationNanoseconds: UInt64
+    ) {
+        if saved, recording.skipped == .tooLarge, !hasReportedAutomaticSnapshotSkip {
+            hasReportedAutomaticSnapshotSkip = true
+            fileActionNotice = ProjectAutoSnapshots.tooLargeNotice
+        }
+        guard recording.entry != nil || recording.skipped == .tooLarge || recording.skipped == .unreadable else { return }
+        let recorded = saved && recording.entry != nil
+        snapshotDiagnostics.append(ProjectSnapshotDiagnosticRecord(
+            requirementID: "SF-1301-008",
+            operation: .automatic,
+            sanitizedSnapshotID: recording.entry.map {
+                DiagnosticStableIdentifier.sanitize($0.id.description, domain: .projectPackage, kind: "snapshot")
+            },
+            durationNanoseconds: durationNanoseconds,
+            result: recorded ? .success : .failure,
+            failureCategory: recorded ? nil : (saved ? recording.skipped?.rawValue : "save-not-completed")
+        ))
+        guard recorded, !recording.pruned.isEmpty else { return }
+        snapshotDiagnostics.append(ProjectSnapshotDiagnosticRecord(
+            requirementID: "SF-1301-008", operation: .prune, sanitizedSnapshotID: nil,
+            durationNanoseconds: 0, result: .success, failureCategory: nil
+        ))
     }
 
     @discardableResult
@@ -1318,10 +1476,19 @@ final class DocumentLifecycleController: ObservableObject {
     private(set) var libraryDiagnostics = BoundedDiagnosticBuffer<ComponentLibraryDiagnosticRecord>()
     var libraryDiagnosticRecords: [ComponentLibraryDiagnosticRecord] { libraryDiagnostics.snapshot() }
     private var libraryGuardBypassed = false
-    private var libraryProtectionCache: (data: Data, pages: [PageID: String], tokens: [ColorTokenID: String])?
+    private var libraryProtectionCache: (
+        documentID: DocumentID, members: [ProjectPackageMember], protection: ComponentLibraryProtection
+    )?
 
     func componentLibraryIndex() throws -> ComponentLibraryIndex? {
         try ComponentLibraries.index(in: project, documentID: session.document.id)
+    }
+
+    /// The package members holding library records. Cheap to compare, so the
+    /// workspace re-reads library damage after Revert or reopening a project
+    /// with the same document identity (SF-0906-004, R5-F4).
+    var componentLibraryRecordMembers: [ProjectPackageMember] {
+        project.optionalMembers.filter { $0.path.hasPrefix(ComponentLibraryIndex.memberPrefix) }
     }
 
     func componentLibraryRows() throws -> [ComponentLibraryRow] {
@@ -1337,8 +1504,10 @@ final class DocumentLifecycleController: ObservableObject {
         write: (Data) throws -> Void
     ) throws -> ComponentLibraryFile {
         try performLibraryOperation(.export, libraryID: nil) {
+            // OD-050c: images and project fonts the components use travel (version 2 file).
             let result = try ComponentLibraries.exporting(named: name, version: version, from: session.document,
-                                                          in: project, at: ProjectTimestamp(date: clock.now()))
+                                                          in: project, at: ProjectTimestamp(date: clock.now()),
+                                                          includingResources: true)
             do { try write(result.data) }
             catch { throw ComponentLibraryError.writeFailed }
             project = result.package
@@ -1354,8 +1523,13 @@ final class DocumentLifecycleController: ObservableObject {
             let (file, content) = try ComponentLibraries.reading(data)
             let result = try ComponentLibraries.importing(file, content, into: session.document, package: project,
                                                           at: ProjectTimestamp(date: clock.now()))
-            try session.execute(result.command)
-            project = result.package
+            // OD-050c: carried files are staged with the command as one commit boundary.
+            let staged = try ComponentLibraries.resourcesToInstall(content, into: session.document)
+                .map { StagedProjectResource(descriptor: $0.descriptor, data: $0.data) }
+            var package = result.package
+            for resource in staged { package = try package.withResource(resource.descriptor, data: resource.data) }
+            _ = try installingProjectResources(staged) { try session.execute(result.command) }
+            project = package
             noteSnapshotsChanged()
             return result.record
         }
@@ -1374,12 +1548,16 @@ final class DocumentLifecycleController: ObservableObject {
         try performLibraryOperation(.update, libraryID: nil) {
             let (file, content) = try ComponentLibraries.reading(data)
             let result = try ComponentLibraries.updating(file, content, in: session.document, package: project)
+            let staged = try ComponentLibraries.resourcesToInstall(content, into: session.document)
+                .map { StagedProjectResource(descriptor: $0.descriptor, data: $0.data) }
+            var package = result.package
+            for resource in staged { package = try package.withResource(resource.descriptor, data: resource.data) }
             if let command = result.command {
                 libraryGuardBypassed = true
                 defer { libraryGuardBypassed = false }
-                try session.execute(command)
+                _ = try installingProjectResources(staged) { try session.execute(command) }
             }
-            project = result.package
+            project = package
             noteSnapshotsChanged()
         }
     }
@@ -1404,22 +1582,22 @@ final class DocumentLifecycleController: ObservableObject {
 
     /// Installed as the session's commit guard in `init`; reads the current
     /// package, so it follows open, revert and Save As without re-installing.
+    /// SF-0906-004/005: a project without library records edits normally;
+    /// damaged, unsupported or foreign records keep every component definition
+    /// and color token protected until Remove All Library Records (audit finding 5).
     private func checkLibraryCopies(from old: CanonicalDocument, to new: CanonicalDocument) throws {
-        guard !libraryGuardBypassed,
-              let member = project.optionalMembers.first(where: { $0.path == ComponentLibraryIndex.memberPath }) else {
-            return
-        }
-        let protection: (pages: [PageID: String], tokens: [ColorTokenID: String])
-        if let cache = libraryProtectionCache, cache.data == member.data {
-            protection = (cache.pages, cache.tokens)
+        guard !libraryGuardBypassed else { return }
+        let members = project.optionalMembers.filter { $0.path.hasPrefix(ComponentLibraryIndex.memberPrefix) }
+        guard !members.isEmpty else { return }
+        let protection: ComponentLibraryProtection
+        if let cache = libraryProtectionCache, cache.documentID == old.id, cache.members == members {
+            protection = cache.protection
         } else {
-            protection = ComponentLibraries.protectedIdentifiers(
-                in: try? ComponentLibraries.index(in: project, documentID: old.id))
-            libraryProtectionCache = (member.data, protection.pages, protection.tokens)
+            protection = ComponentLibraries.protection(in: project, documentID: old.id)
+            libraryProtectionCache = (old.id, members, protection)
         }
-        if let violation = ComponentLibraries.readOnlyViolation(from: old, to: new, pages: protection.pages,
-                                                                tokens: protection.tokens) {
-            throw CommandExecutionError.disabled(violation.localizedDescription)
+        if let message = ComponentLibraries.readOnlyViolationMessage(from: old, to: new, under: protection) {
+            throw CommandExecutionError.disabled(message)
         }
     }
 
@@ -1488,6 +1666,11 @@ final class DocumentLifecycleController: ObservableObject {
         } catch {
             failureCategory = (error as? ProjectSnapshotError)?.diagnosticCategory ?? "backup"
             migrationNotice = "Upgraded from schema \(report.sourceSchemaVersion); no backup kept, use Save As to keep the original"
+        }
+        // Review R21-F1 (OD-167): imported library copies whose Design padding
+        // the upgrade converted keep their "Current" status.
+        if report.sourceSchemaVersion < CanonicalInnerSpacing.documentSchema {
+            project = ComponentLibraries.recordingUpgradedDigests(in: project, legacyDocument: migration.sourceDocument)
         }
         let elapsed = started.duration(to: .now).components
         let nanoseconds = UInt64(max(0, elapsed.seconds)) * 1_000_000_000
@@ -1781,6 +1964,12 @@ final class DocumentLifecycleController: ObservableObject {
             _ = await priorSave.value
         }
         await cancelAndDrainAutosave()
+        // A drained autosave may have been cancelled after it published
+        // `.autosaving`; nothing is autosaving now, so never capture or
+        // restore that transient phase (same rule as a transition boundary).
+        if phase == .autosaving, autosaveTask == nil {
+            phase = hasUnsavedChanges ? .modified : .clean
+        }
         guard lifecycleEpoch == invocationEpoch, !Task.isCancelled else { return false }
         guard let target = destination ?? fileURL else { return false }
         if userSelected {
@@ -1792,8 +1981,18 @@ final class DocumentLifecycleController: ObservableObject {
         let snapshot = session.document
         let historySnapshot = session.historySnapshot()
         let now = ProjectTimestamp(date: clock.now())
+        // OD-050a (ADR-0169): a due automatic snapshot travels in the written
+        // package only. `project` adopts it with the rest of the package when
+        // the write succeeds (performSave); a failed or cancelled save leaves
+        // `project` as it was. Recording never fails the save.
+        let recordingStarted = ContinuousClock.now
+        let automatic = ProjectAutoSnapshots.recordingIfDue(document: snapshot, in: project, at: now)
+        let recordingElapsed = recordingStarted.duration(to: .now).components
+        let recordingNanoseconds = UInt64(max(0, recordingElapsed.seconds)) * 1_000_000_000
+            + UInt64(max(0, recordingElapsed.attoseconds / 1_000_000_000))
         let package = ProjectPackage(projectID: project.projectID, createdAt: project.createdAt, modifiedAt: now,
-                                     document: snapshot, optionalMembers: project.optionalMembers, compatibility: project.compatibility)
+                                     document: snapshot, optionalMembers: automatic.package.optionalMembers,
+                                     compatibility: project.compatibility)
         let intent: LifecycleOperationIntent = destination == nil ? .save : .saveAs
         let identity = makeOperation(
             intent: intent,
@@ -1829,6 +2028,13 @@ final class DocumentLifecycleController: ObservableObject {
             activeSaveTask = nil
             activeSaveOperation = nil
         }
+        // Review R1-F5: a save can adopt the written package and still return
+        // false (a cancellation after the commit, or a refused recovery
+        // retirement): record what the project now holds, not only the result.
+        let keptAutomatic = automatic.entry.map { entry in
+            project.optionalMembers.contains { $0.path == ProjectAutoSnapshotIndex.memberPath(for: entry.id) }
+        } ?? saved
+        noteAutomaticSnapshotRecording(automatic, saved: keptAutomatic, durationNanoseconds: recordingNanoseconds)
         return saved
     }
 
@@ -1858,8 +2064,23 @@ final class DocumentLifecycleController: ObservableObject {
             // backend has already committed via the exact requested access
             // boundary, and the returned fingerprint binds the committed file.
             guard operationStillMatches(identity, requireRevision: false),
-                  activeSaveOperation == identity,
-                  !Task.isCancelled else {
+                  activeSaveOperation == identity else {
+                return false
+            }
+            guard !Task.isCancelled else {
+                // Cancellation reached this Save after its bytes became the
+                // durable file, so it cannot undo the commit. As for a
+                // recovery write, retain the exact ownership proof for the
+                // same destination so the next conditional Save does not
+                // report SiteForge's own bytes as an external change. Keep the
+                // unsaved presentation and owned recovery; never leave the
+                // transient saving phase behind.
+                if target == fileURL {
+                    project = package
+                    durableFingerprint = completed.fingerprint
+                    capacity = ProjectFileCapacity(completed.measurement)
+                }
+                restorePresentationIfCurrent(identity, stablePresentation)
                 return false
             }
             project = package

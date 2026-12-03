@@ -1,5 +1,115 @@
 # SiteForge Development Changelog
 
+## December 3 — AWS Quick Mac review follow-ups
+
+- Legacy clipboard copies that migrate Design padding can round-trip through
+  the current clipboard format. Recovered projects that migrate Design
+  padding start with a fresh undo history. (SF-0306-004, SF-0308-004, SF-0309-004)
+- During an active Save, SiteForge asks you to retry the resource import
+  when saving finishes. This keeps the resources and their references together.
+  (SF-0303-004, SF-0306-004)
+- Applying a page translation keeps an existing Website Settings draft
+  valid as long as the project has only changed through that sheet.
+  (SF-1207-004, OD-189)
+- Restoring a snapshot checks that the original files for assets it would
+  bring back are available. (SF-1301-004/005)
+- Website Preview and export accept authored page addresses containing
+  underscores. (SF-0303-003/004, SF-1201-004)
+- Editing a shared header now finds the site title in the active site
+  header graph. (SF-0303-004/006)
+- Fill controls fit the Inspector at compact widths, and Stack alignment
+  uses a menu when the segmented control cannot fit. Navigator section
+  headers expose the real button's keyboard focus to accessibility.
+  (SF-0202-006, SF-0503-006, SF-0508-002/006, SF-0702-002/006)
+
+## December 1 — AWS Quick lanes Q, PB–PF (unverified: not compiled or run; Codex reviews before committing)
+
+Storage, export and testing
+- Cancelling a save or autosave after its bytes were written no longer makes SiteForge report its own file or recovery
+  artifact as changed elsewhere, and no longer leaves the document stuck in the saving state; saving while recovery
+  autosave runs no longer leaves "Autosaving recovery…" with Revert disabled. (Q02, PBF; SF-0301-004, SF-0306-004)
+- Export no longer replaces a folder or zip archive that another app changed after you confirmed the export; if another app
+  changes the destination at the last moment SiteForge says so and keeps that item under a hidden name it shows you; on
+  disks without atomic exchange nothing that appeared meanwhile is deleted, and a destination removed during export no
+  longer reports "already exists". Website Preview answers extreme media byte ranges reliably. (Q03, PB2M, PF-F1; OD-153)
+- On disks without atomic exchange, if another app takes the export destination at the last moment, SiteForge now says the
+  website was not exported and where your earlier item is kept (hidden), instead of saying the website is there. (G1; OD-153)
+- Local testing no longer accepts a result bundle whose per-test export failed; its accounting matches the hosted gate for
+  skips, expected failures and equal-count substitutions across resumed segments. (QA; SF-1902-008)
+- Snapshots: deleting the snapshot that keeps a project's pre-upgrade original no longer leaves a Restore Original button
+  that fails; Compare Versions clears (and announces) the shown result when you choose a different version. (Q13, PB2V)
+
+Assets, media and website output
+- Uses, Reveal Usage, Replace Asset Everywhere and Delete count collection item images; Reveal Usage opens Collections on
+  the item; a collection template with no published item no longer leaves a link to a missing page. (Q05)
+- Importing a picture, font or video/audio file that was moved, deleted or is on a disconnected drive says so; oversized
+  pictures and fonts are refused before they are read; SVG cleaning also removes CSS `image-set()` links, and pasted SVG
+  must already be cleaned. (Q08)
+- Exported websites show GIF images, GIF backgrounds and GIF video posters unchanged; TIFF and HEIC are named as unsupported
+  with a repair; older SVGs that today's rules no longer allow are reported as needing a fresh import, not as damaged. (Q12, PBO; OD-158)
+- Check Website warns when a collection's address is also a language's address, and collection warnings stay attached to
+  their collection after you rename its address. (PBO)
+- File › Import Assets… reviews images, fonts, video, audio and captions from files and folders and imports them as one
+  undoable change ("Import N Assets"). (E1S, F2, E3M; OD-130)
+
+Styling, components and libraries
+- Style fields parse typed numbers the same way, accept the region's decimal comma, reject incomplete or hexadecimal text and
+  '1.000'-style grouping; editing one shadow value no longer rounds the others; unchanged opacity or type values no longer
+  attempt a commit in comma-decimal locales; container-query width fields use the same rules. (Q06, PBC, QU, PB2V)
+- Component libraries: damaged, newer-format or foreign library records keep imported components and color tokens read-only
+  until Remove All Library Records, are announced when a project opens and shown in Components with a repair button;
+  library files can carry their images and fonts (version 2). (Q04, QU, E3M, E3U; OD-050c)
+- Component copies: change values of components nested inside a copy from the Inspector or Layers, and give a copy its own
+  fill, border, corners and shadow with Reset to Original; variant text can be translated. (E2M, E2U; OD-141, OD-142, OD-183)
+- Inner spacing is one value: the Design inner-spacing field is gone and Layout › Inner spacing edits Frames and Sections;
+  older projects (including component variants with their own Design padding) upgrade with a report of any dropped value.
+  (E2M, E2U, F1; OD-167, schema 29)
+- After that upgrade, imported library components that had Design padding still show as the current library version; Undo
+  history saved before an upgrade that converted Design padding starts fresh instead of replaying with a new meaning; the
+  upgrade summary no longer calls lossless conversions "values that could not be kept"; older clipboard copies with Design
+  padding can be pasted and copied again. (G1; OD-167)
+
+Canvas and editor
+- Editor colors follow your Mac's accent color everywhere; error text uses the system red; the toolbar uses native buttons
+  with Preview as the one accent button; canvas bars match the viewport bar; Dark mode decorations stay readable; Check
+  Website shows unsupported and blocked findings in the warning color. (PB2V)
+- Canvas: less redrawing while panning/zooming and dragging handles (partial — not measured yet); inline text editing hides
+  the committed text so deleted characters disappear at once; editor-only Object Outlines (View › Object Outlines); colors
+  refresh on Light/Dark, accent and Increase Contrast changes. (PBV, PBM)
+- Canvas: clicking a Header's or Footer's empty area selects it; new Headers and Footers are a light gray-blue band with 24-pt
+  inner spacing and can be made as short as 72 pt, and a too-short height says why; resizing a text box no longer shows a
+  duplicate outline; objects placed by a container can be resized but not moved by pointer, arrow keys or menus; Tablet/Mobile
+  drags change only that screen size. (PBC, PBM, PB2M)
+- On pages with page flow a container's opacity fades its contents with it, as in the exported page. (F1, F2; OD-157)
+- Inspector reorganized into Properties, Interactions and Accessibility panes with collapsible sections in a fixed order;
+  nothing selected shows the page's settings in every pane; one name, Website Settings, everywhere. (C1)
+- Left sidebar: Pages lists a Website section, grouped pages and the open page's Header/Body/Footer contents; Layers is a
+  collapsible tree with kind icons, badges and reveal-to-selection; drop before, into or after a layer; layers can be renamed
+  and locked as single undoable steps. (C2, C4, C3b)
+- Shared site header and footer: Page › Header & Footer chooses Site, This page only or None; Make this the site header…
+  pre-selects matching pages; edits on any page change every page; Edit Site Header for moving and adding objects; export,
+  Preview and Check Website write it on every page; New Page can start with or without it. (C3a, C3b, E3U; ADR-0165, schema 28)
+- Command registry: every website sheet and the Rename Layer…, Lock, Header/Footer, Import Assets…, automatic snapshots and
+  visual comparison commands are in Quick Open (⇧⌘O) and the menus; menus update enablement as the selection changes;
+  View › Move Selection 1 px / 10 px use ⌥⌘ / ⇧⌥⌘ + arrow. (E1U, F2; ADR-0166)
+- Snapshots › Keep automatic snapshots when saving (per project; at most one every 30 minutes; 5 newest kept); Compare
+  Versions › Visual renders one page of two versions side by side, overlaid or with changed areas marked. (E1S, F1; ADR-0169)
+
+Collections and languages
+- Collections: export items to CSV or JSON in a form Import reads back; bound layers show their field on the canvas; field
+  defaults for new and imported items; item text can be translated per language with lists in the same order everywhere;
+  imports are bounded by the bytes actually read. (E1D, E2U, E3M, E3U, Q10; OD-080)
+- Languages: right-to-left websites can be edited directly on the mirrored canvas (Mirror Layout on by default); page names,
+  titles and descriptions can be translated; dates and numbers in collection pages follow each language's format (new
+  `formatNumber`), with a sample in Languages; adding a language whose address is a collection's address warns. (E1U, E3M, E3U, QU; OD-090, OD-091)
+- Page titles and descriptions are translated in Website Settings beside the page's own values (one undo step each); the
+  Inspector's Page scope › Search & Sharing shows how many languages have them. (QZ; OD-189)
+- Collection CSV export says that cells starting with =, +, - or @ are written as authored and spreadsheet apps may treat
+  them as formulas; the file itself is unchanged. (QZ; OD-190)
+- Footer: sections are built from typed content (heading, links, contact and address lines, optional local QR) in one
+  undoable change, including your own lines from Add Footer Section; links to removed sections and blank labels are refused;
+  the live Flow preview's resting gradient matches the exported site. (Q09, QU, PBC)
+
 ## Gradient ramp editing
 
 - Click a color dot on the active gradient to open macOS Colors, or drag it

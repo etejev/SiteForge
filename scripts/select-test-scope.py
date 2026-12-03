@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,9 +27,9 @@ SOURCE_TESTS = {
     "DecorativeEffectsInspector.swift": ("CanvasTextRenderingTests", "SiteForgeLaunchTests"),
     "FastStyleControls.swift": ("CanvasTextRenderingTests", "InsertionModelTests", "SiteForgeLaunchTests"),
     "FooterContent.swift": ("TransformModelTests", "ProjectResourceTests", "SiteForgeLaunchTests"),
-    "CanvasRendererCore.swift": ("CanvasRendererTests", "SelectionModelTests"),
+    "CanvasRendererCore.swift": ("CanvasRendererTests", "SelectionModelTests", "SiteChromeTests"),
     "CanvasViewport.swift": ("CanvasViewportTests", "CanvasRendererTests"),
-    "CommandKernel.swift": ("CommandKernelTests", "InsertionModelTests"),
+    "CommandKernel.swift": ("CommandKernelTests", "InsertionModelTests", "SiteChromeTests", "PersistedHistoryTests"),
     "ContentView.swift": ("ArchitectureBoundaryTests", "SiteForgeLaunchTests"),
     "DocumentLifecycle.swift": (
         "DocumentLifecycleTests",
@@ -38,6 +39,9 @@ SOURCE_TESTS = {
         "CommandKernelTests",
         "BlankProjectTests",
         "InsertionModelTests",
+        "SiteChromeTests",
+        "PersistedHistoryTests",
+        "ClipboardTransferTests",
     ),
     "StrictDecoding.swift": (
         "CommandKernelTests",
@@ -92,6 +96,9 @@ SOURCE_TESTS = {
         "CommandKernelTests",
         "SelectionModelTests",
         "InsertionModelTests",
+        "WorkspaceCommandRegistryTests",
+        "NavigatorOutlineTests",
+        "SiteChromeTests",
         "SiteForgeLaunchTests/testProductNavigatorProvidesTruthfulElementsAssetsAndComponentsDestinations",
     ),
     "WorkspaceShellView.swift": (
@@ -99,8 +106,38 @@ SOURCE_TESTS = {
         "SelectionModelTests",
         "InsertionModelTests",
         "CanvasTextRenderingTests",
+        "WorkspaceCommandRegistryTests",
+        "NavigatorOutlineTests",
         "SiteForgeLaunchTests/testProductNavigatorProvidesTruthfulElementsAssetsAndComponentsDestinations",
     ),
+    # Review R17-F7: files added on 2026-12-01 (lane Q).
+    "AssetImportSheet.swift": ("AssetImportStagingTests", "SiteForgeLaunchTests"),
+    "AssetImportStaging.swift": ("AssetImportStagingTests", "ProjectResourceTests"),
+    "CollectionExport.swift": ("LaunchExperienceTests", "PersistedHistoryTests"),
+    "ComponentOverridePaths.swift": ("CommandKernelTests", "TransformModelTests", "ClipboardTransferTests"),
+    "EditingGraph.swift": ("SiteChromeTests",),
+    "InspectorScope.swift": ("InspectorScopeSectionTests", "SiteChromeTests", "SiteForgeLaunchTests"),
+    "InspectorSection.swift": ("InspectorScopeSectionTests", "SiteForgeLaunchTests"),
+    "NavigatorOutline.swift": ("NavigatorOutlineTests", "SiteForgeLaunchTests"),
+    "NavigatorOutlineViews.swift": ("NavigatorOutlineTests", "SiteForgeLaunchTests"),
+    "PageInspectorView.swift": ("InspectorScopeSectionTests", "TransformModelTests", "SiteForgeLaunchTests"),
+    "RenderedComparison.swift": ("RenderedDiffTests",),
+    "SiteChrome.swift": ("SiteChromeTests", "CommandKernelTests"),
+    "SiteChromeCommands.swift": ("SiteChromeTests",),
+    "SiteChromeInspectorSection.swift": ("SiteChromeTests", "SiteForgeLaunchTests"),
+    "SiteChromeProjection.swift": ("SiteChromeTests",),
+    "SiteChromeSheets.swift": ("SiteChromeTests", "SiteForgeLaunchTests"),
+    "SiteValueFormatting.swift": ("BlankProjectTests",),
+    "WorkspaceCommandRegistry.swift": ("WorkspaceCommandRegistryTests", "SiteForgeLaunchTests"),
+}
+
+TEST_SUITES_BY_FILE = {
+    "Tests/SiteForgeTests/WorkspaceMaterialPolicyTests.swift": (
+        "WorkspaceMaterialPolicyTests", "InspectorScopeSectionTests",
+    ),
+}
+TEST_FILE_BY_SUITE = {
+    suite: path for path, suites in TEST_SUITES_BY_FILE.items() for suite in suites
 }
 
 FULL_SUITE_PREFIXES = (
@@ -156,7 +193,8 @@ def select_for_paths(paths: list[str], root: Path | None = None) -> tuple[str, .
         if direct_selector:
             if root is not None and not (root / path).is_file():
                 return None
-            selectors.add(direct_selector)
+            target, suite = direct_selector.split("/", 1)
+            selectors.update(f"{target}/{name}" for name in TEST_SUITES_BY_FILE.get(path, (suite,)))
             continue
 
         if path.startswith("SiteForge/") and path.endswith(".swift"):
@@ -169,7 +207,9 @@ def select_for_paths(paths: list[str], root: Path | None = None) -> tuple[str, .
                     if test_name.startswith("SiteForgeLaunchTests")
                     else "SiteForgeTests"
                 )
-                if root is not None and not (root / "Tests" / target / (test_name.split("/")[0] + ".swift")).is_file():
+                suite = test_name.split("/")[0]
+                test_path = TEST_FILE_BY_SUITE.get(suite, f"Tests/{target}/{suite}.swift")
+                if root is not None and not (root / test_path).is_file():
                     return None
                 selectors.add(f"{target}/{test_name}")
             continue
@@ -267,6 +307,30 @@ class SelectionTests(unittest.TestCase):
     def test_docs_only_and_no_change_use_smoke_coverage(self) -> None:
         self.assertEqual(select_for_paths(["docs/CHANGELOG.md"]), QUICK_SELECTORS)
         self.assertEqual(select_for_paths([]), QUICK_SELECTORS)
+
+    def test_files_added_on_dec_1_map_to_their_suites(self) -> None:
+        self.assertEqual(
+            select_for_paths(["SiteForge/SiteChromeCommands.swift"]),
+            ("SiteForgeTests/SiteChromeTests",),
+        )
+        self.assertIn(
+            "SiteForgeTests/SiteChromeTests",
+            select_for_paths(["SiteForge/DocumentModel.swift"]),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            material = "Tests/SiteForgeTests/WorkspaceMaterialPolicyTests.swift"
+            for path in (material, "Tests/SiteForgeUITests/SiteForgeLaunchTests.swift"):
+                (root / path).parent.mkdir(parents=True)
+                (root / path).touch()
+            self.assertEqual(
+                select_for_paths(["SiteForge/InspectorSection.swift"], root),
+                ("SiteForgeTests/InspectorScopeSectionTests", "SiteForgeUITests/SiteForgeLaunchTests"),
+            )
+            self.assertEqual(
+                select_for_paths([material], root),
+                ("SiteForgeTests/InspectorScopeSectionTests", "SiteForgeTests/WorkspaceMaterialPolicyTests"),
+            )
 
     def test_unknown_source_or_project_change_escalates_to_full(self) -> None:
         self.assertIsNone(select_for_paths(["SiteForge/FutureFeature.swift"]))

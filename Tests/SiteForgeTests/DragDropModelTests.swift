@@ -543,6 +543,72 @@ final class DragDropModelTests: XCTestCase {
         }
         return result == KERN_SUCCESS ? UInt64(info.resident_size) : 0
     }
+    // Lane C2 (S1 step 10): Layers drop zones before / into / after a row.
+    func testLayerDropZoneSplitsContainerRowsIntoBeforeIntoAfter() {
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 2, rowHeight: 30, acceptsChildren: true), .before)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 8.5, rowHeight: 30, acceptsChildren: true), .before)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 10, rowHeight: 30, acceptsChildren: true), .into)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 20, rowHeight: 30, acceptsChildren: true), .into)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 22, rowHeight: 30, acceptsChildren: true), .after)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 45, rowHeight: 30, acceptsChildren: true), .after)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: -4, rowHeight: 30, acceptsChildren: true), .before)
+    }
+
+    func testLayerDropZoneLeafAndUnmeasuredRowsKeepBeforeDefault() {
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 14, rowHeight: 30, acceptsChildren: false), .before)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 16, rowHeight: 30, acceptsChildren: false), .after)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 25, rowHeight: 0, acceptsChildren: true), .before)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: .nan, rowHeight: 30, acceptsChildren: true), .before)
+        XCTAssertEqual(LayerDropZone.resolve(locationY: 10, rowHeight: .infinity, acceptsChildren: true), .before)
+    }
+
+    func testDragDestinationFollowingIsTheNextSiblingSlot() {
+        let pageID = PageID(), nodeID = NodeID()
+        XCTAssertEqual(DragDestination.root(pageID, index: 2).following, .root(pageID, index: 3))
+        XCTAssertEqual(DragDestination.container(nodeID, index: 0).following, .container(nodeID, index: 1))
+    }
+
+    func testAfterZoneDestinationMovesLayerBehindTargetSiblingAndUndoRestores() async throws {
+        let session = DocumentSession(document: ProjectCreation.blank())
+        let state = WorkspaceShellState(documentSession: session)
+        state.resizeViewport(to: .init(width: 1000, height: 700), pixelRatio: 2)
+        try await waitForRenderPlan(in: state, revision: session.document.revision)
+        state.performDefaultInsertion(.text, provenance: .menu)
+        try await waitForRenderPlan(in: state, revision: session.document.revision)
+        let first = try XCTUnwrap(state.selectionState.primaryID)
+        state.performSelectionCommand(.clear, provenance: .menu)
+        state.performDefaultInsertion(.text, provenance: .menu)
+        try await waitForRenderPlan(in: state, revision: session.document.revision)
+        let second = try XCTUnwrap(state.selectionState.primaryID)
+        func siblings(_ document: CanonicalDocument) -> [NodeID] {
+            let page = document.pages[0]
+            switch node(first, in: document).parent {
+            case .page: return page.rootNodeIDs
+            case .node(let parentID): return page.nodes.first { $0.id == parentID }?.childIDs ?? []
+            }
+        }
+        let before = siblings(session.document)
+        let firstIndex = try XCTUnwrap(before.firstIndex(of: first))
+        let secondIndex = try XCTUnwrap(before.firstIndex(of: second))
+        // Move the earlier sibling to the "after" zone of the later one.
+        let source = firstIndex < secondIndex ? first : second
+        let target = firstIndex < secondIndex ? second : first
+        state.selectLayer(source)
+        let destination = try XCTUnwrap(state.dragDestination(before: target)).following
+        let availability = state.dragDropAvailability(sourceID: source, destination: destination,
+                                                       provenance: .contextualMenu)
+        XCTAssertTrue(availability.isEnabled, availability.disabledReason ?? "After-zone drop must be available")
+        state.performDragDrop(sourceID: source, destination: destination, provenance: .contextualMenu)
+        try await waitForRenderPlan(in: state, revision: session.document.revision)
+        let after = siblings(session.document)
+        let movedIndex = try XCTUnwrap(after.firstIndex(of: source))
+        let targetIndex = try XCTUnwrap(after.firstIndex(of: target))
+        XCTAssertEqual(movedIndex, targetIndex + 1)
+        state.undo()
+        try await waitForRenderPlan(in: state, revision: session.document.revision)
+        XCTAssertEqual(siblings(session.document), before)
+    }
+
     private func waitForRenderPlan(in state: WorkspaceShellState, revision: UInt64) async throws {
         for _ in 0..<400 {
             if state.canvasRenderPlan?.identity.revision == revision { return }

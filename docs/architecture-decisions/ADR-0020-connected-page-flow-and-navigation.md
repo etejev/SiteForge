@@ -173,3 +173,9 @@ Fill height, legacy direct navigation and other named combinations stay blocked,
 along with the existing positioning/root/menu/dependency boundaries. This is
 source scope only; browser and native visual acceptance plus verification are
 deferred under the owner hold. No universal output parity is implied.
+
+## Amendment — shared site header and footer (2026-12-01)
+
+Amended by ADR-0165 (owner 2026-12-01 2:27 PM EST, OD-165): a page may use the site's shared header/footer (a site chrome
+graph) instead of its own; independent copies (This page only, Copy Header/Footer to Pages…) remain available. This
+supersedes the "independent, not a master/global chrome relationship" clause above for pages that choose Site.

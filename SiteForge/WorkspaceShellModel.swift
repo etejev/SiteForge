@@ -373,7 +373,7 @@ struct LocalPreviewState: Equatable, Sendable {
             : "Multi-page Preview could not be prepared. The last valid page remains visible; try Refresh Preview."
     }
     mutating func rejectComponentRecovery() {
-        status = "Preview needs original component data or a decision about affected custom values. Inspect the component in Content; recover original data or explicitly remove affected values. The document is unchanged."
+        status = "Preview needs original component data or a decision about affected custom values. Inspect the component in Properties; recover original data or explicitly remove affected values. The document is unchanged."
             + (snapshot == nil ? "" : " The previous valid snapshot is unchanged.")
     }
 
@@ -436,16 +436,19 @@ actor StaticBuildWorker {
     }
 
     func write(plan: LocalStaticBuildPlan, destination: URL, expectedRevision: UInt64,
-               replacingExisting: Bool, target: StaticExportTarget = .folder) throws {
+               replacingExisting: Bool, approvedDestination: StaticExportDestinationIdentity? = nil,
+               target: StaticExportTarget = .folder) throws {
         try Task.checkCancellation()
         switch target {
         case .folder:
             try LocalStaticBuildWriter.write(plan, to: destination, expectedRevision: expectedRevision,
                                              replacingExisting: replacingExisting,
+                                             approvedDestination: approvedDestination,
                                              cancelled: Task.isCancelled)
         case .zipArchive:
             try LocalStaticBuildWriter.writeZipArchive(plan, to: destination, expectedRevision: expectedRevision,
                                                        replacingExisting: replacingExisting,
+                                                       approvedDestination: approvedDestination,
                                                        cancelled: Task.isCancelled)
         }
     }
@@ -671,7 +674,7 @@ enum ElementCatalogItem: String, CaseIterable, Identifiable {
         case .available(.image): "Inserts the selected local image asset through the transactional Image path."
         case .available(.button): "Arms transactional Button insertion with an editable label and navigation intent."
         case .available(.link): "Arms transactional Link insertion with an editable label and navigation intent."
-        case .available(.form): "Inserts a transactional Form container. Add Text children, then configure each field in Content Inspector."
+        case .available(.form): "Inserts a transactional Form container. Add Text children, then configure each field in Properties."
         case .available(.select), .available(.component): "No insertion capability is available for this tool."
         case .unavailable(let reason): reason
         }
@@ -851,7 +854,7 @@ struct ResponsiveLayoutFinding: Identifiable, Equatable, Sendable {
             + "X \(format(objectBounds.minX)), width \(format(objectBounds.size.width)); containing X \(format(containingBounds.minX)), width \(format(containingBounds.size.width)). \(widthSource)."
     }
     var nextAction: String {
-        "Review element in Layout. Inspect X, Width, responsive sizing and parent padding; no automatic fix is applied."
+        "Review element in Properties › Position & Size. Inspect X, Width, responsive sizing and parent padding; no automatic fix is applied."
     }
 }
 
@@ -866,6 +869,7 @@ enum ResponsiveLayoutReviewPolicy {
     static func inspect(origin: ResponsiveLayoutReviewOrigin, page: DocumentPage,
                         scene: CanvasRenderSceneSnapshot, artboard: WorldRect,
                         width: Double, isCurrentSample: Bool, selectedNodeIDs: [NodeID],
+                        drawnPage: DocumentPage? = nil,
                         checkpoint: () throws -> Void = {}) throws -> Result {
         guard origin.pageID == page.id, scene.identity.documentID == origin.documentID,
               scene.identity.revision == origin.revision, ViewportWidthPolicy.isValid(width),
@@ -877,7 +881,10 @@ enum ResponsiveLayoutReviewPolicy {
         let selected = Set(selectedNodeIDs)
         let ordered = page.canonicalDepthFirstNodes()
         let nodes = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0) })
-        let visible = page.effectiveVisibleNodeIDs(breakpoint: breakpoint)
+        // Lane Q07 (SF-0605-003): `drawnPage` is the page the scene was
+        // prepared from (container-query rules applied), so an object a Show
+        // rule reveals at this width is reviewed like the canvas draws it.
+        let visible = (drawnPage ?? page).effectiveVisibleNodeIDs(breakpoint: breakpoint)
         let chrome = Set(page.rootNodeIDs.filter { nodes[$0]?.insertionGeometry == nil } + page.nodes.flatMap { node in
             [CanonicalPageChrome.reference(CanonicalPageChrome.contentKey, on: node),
              CanonicalPageChrome.reference(CanonicalPageChrome.navigationKey, on: node)].compactMap { $0 }
@@ -997,22 +1004,46 @@ struct ResponsiveBreakpointReview: Identifiable, Equatable, Sendable {
 }
 
 enum ResponsiveBreakpointReviewPolicy {
-    static func reviews(page: DocumentPage, selectedNodeIDs: [NodeID], currentViewportWidth: Double? = nil) -> [ResponsiveBreakpointReview] {
+    /// Lane Q07 (SF-0605-003, SF-0602-003): the page a sample draws, prepared
+    /// as `WorkspaceScenePreparationWorker` prepares the canvas: components
+    /// expanded at the breakpoint, then container-query rules applied at that
+    /// breakpoint and width. With a document the shared site Header/Footer is
+    /// always composed first (ADR-0165, like the canvas); without a document,
+    /// or when no page has rules, nothing else changes. Stored identities are kept.
+    static func drawnPage(_ page: DocumentPage, document: CanonicalDocument?,
+                          breakpoint: ResponsiveBreakpoint, width: Double) -> DocumentPage {
+        // ADR-0165: samples draw the shared site Header/Footer like the canvas.
+        let shown = document.map { SiteChromeProjection.composed(page, in: $0) } ?? page
+        guard let document,
+              document.pages.contains(where: { $0.nodes.contains(where: CanonicalContainerQueries.hasRules) }) else { return shown }
+        let expanded = (try? ComponentGraphResolver.resolvedPage(shown, in: document, breakpoint: breakpoint)) ?? shown
+        return CanonicalContainerQueries.evaluated(expanded, breakpoint: breakpoint, viewportWidth: width,
+                                                   availablePageIDs: Set(document.websitePages.map(\.id)),
+                                                   styleSource: document).page
+    }
+
+    /// `document` (lane Q07): geometry and visibility come from the page each
+    /// sample draws (`drawnPage`); customization counts stay the stored ones.
+    static func reviews(page: DocumentPage, selectedNodeIDs: [NodeID], currentViewportWidth: Double? = nil,
+                        document: CanonicalDocument? = nil) -> [ResponsiveBreakpointReview] {
         let selected = Set(selectedNodeIDs)
         let authored = page.nodes.filter { $0.insertionGeometry != nil }
         let scoped = selected.isEmpty ? authored : authored.filter { selected.contains($0.id) }
-        let desktopGeometry = page.resolvedStructuralGeometry(
-            breakpoint: .desktop, viewportWidth: Double(ViewportPreset.desktop.width))
-        let desktopVisible = page.effectiveVisibleNodeIDs(breakpoint: .desktop)
+        let desktopWidth = Double(ViewportPreset.desktop.width)
+        let desktopPage = drawnPage(page, document: document, breakpoint: .desktop, width: desktopWidth)
+        let desktopGeometry = desktopPage.resolvedStructuralGeometry(
+            breakpoint: .desktop, viewportWidth: desktopWidth)
+        let desktopVisible = desktopPage.effectiveVisibleNodeIDs(breakpoint: .desktop)
         var samples = ViewportPreset.allCases.map { ($0.responsiveBreakpoint, Double($0.width), false) }
         if let width = currentViewportWidth, ViewportWidthPolicy.isValid(width) {
             samples.append((ResponsiveBreakpoint.resolving(width: width), width, true))
         }
         return samples.compactMap { breakpoint, reviewWidth, isCurrent -> ResponsiveBreakpointReview? in
             guard !Task.isCancelled else { return nil }
-            let geometry = page.resolvedStructuralGeometry(
+            let drawn = drawnPage(page, document: document, breakpoint: breakpoint, width: reviewWidth)
+            let geometry = drawn.resolvedStructuralGeometry(
                 breakpoint: breakpoint, viewportWidth: reviewWidth)
-            let visible = page.effectiveVisibleNodeIDs(breakpoint: breakpoint)
+            let visible = drawn.effectiveVisibleNodeIDs(breakpoint: breakpoint)
             let geometryOverrides = breakpoint == .desktop ? 0 : scoped.filter { node in
                 GeometryInspectorField.allCases.contains {
                     node.insertionProperty(ResponsiveGeometryResolver.key($0, breakpoint: breakpoint)) != nil
@@ -1090,9 +1121,10 @@ actor ResponsiveBreakpointReviewWorker {
     private let sceneWorker = WorkspaceScenePreparationWorker()
     func prepare(document: CanonicalDocument, pageID: PageID, selectedNodeIDs: [NodeID], width: Double) async throws -> [ResponsiveBreakpointReview] {
         try Task.checkCancellation()
-        guard let page = document.pages.first(where: { $0.id == pageID }) else { throw CanvasRendererError.staleResult }
+        guard let stored = document.pages.first(where: { $0.id == pageID }) else { throw CanvasRendererError.staleResult }
+        let page = SiteChromeProjection.composed(stored, in: document)
         var result = ResponsiveBreakpointReviewPolicy.reviews(page: page, selectedNodeIDs: selectedNodeIDs,
-            currentViewportWidth: width)
+            currentViewportWidth: width, document: document)
         let origin = ResponsiveLayoutReviewOrigin(documentID: document.id, revision: document.revision, pageID: pageID)
         for index in result.indices {
             try Task.checkCancellation()
@@ -1106,6 +1138,7 @@ actor ResponsiveBreakpointReviewWorker {
             let finding = try ResponsiveLayoutReviewPolicy.inspect(origin: origin, page: page,
                 scene: prepared.renderScene, artboard: bounds, width: sample.viewportWidth,
                 isCurrentSample: sample.isCurrentWidthSample, selectedNodeIDs: selectedNodeIDs,
+                drawnPage: prepared.resolvedPage,
                 checkpoint: { try Task.checkCancellation() })
             result[index].layoutFindings = finding.findings
             result[index].totalLayoutFindingCount = finding.totalCount
@@ -1163,7 +1196,8 @@ enum ShellFocusTraversal {
             + layerIDs.map(ShellFocus.navigatorLayer) + [
             .viewportPreset, .viewportWidth, .viewportCompare, .viewportGrid, .viewportZoomOut, .viewportZoomIn,
             .viewportFitCanvas, .viewportCanvas,
-            .inspectorDesign, .inspectorLayout, .inspectorContent, .inspectorInteractions, .inspectorAccessibility,
+            // Phase C1: three panes. `.inspectorDesign` is the Properties pane.
+            .inspectorDesign, .inspectorInteractions, .inspectorAccessibility,
         ]
     }
 
@@ -1205,9 +1239,8 @@ extension ShellFocus {
         case .viewportZoomIn: "canvas.zoom.in"
         case .viewportFitCanvas: "canvas.zoom.fitCanvas"
         case .viewportCanvas: "canvas.interaction"
-        case .inspectorDesign: "inspector.tab.design"
-        case .inspectorLayout: "inspector.tab.layout"
-        case .inspectorContent: "inspector.tab.content"
+        // Phase C1: Design, Layout and Content are destinations inside Properties.
+        case .inspectorDesign, .inspectorLayout, .inspectorContent: "inspector.tab.properties"
         case .inspectorInteractions: "inspector.tab.interactions"
         case .inspectorAccessibility: "inspector.tab.accessibility"
         case .inspectorOverflow: "inspector.tab.overflow"
@@ -1280,6 +1313,7 @@ enum NavigatorPageAccessibility {
         case .notFound: "Not Found page"
         case .standard: "Standard page"
         case .componentDefinition: "Component definition"
+        case .siteChrome: "Site header and footer"
         }
     }
 }
@@ -1743,7 +1777,11 @@ actor WorkspaceScenePreparationWorker {
             scale: request.viewport.pixelRatio
         )
 
+        // ADR-0165 (S4 step 7): the canvas, native Preview and selection see
+        // the page as composed (shared site Header first, Footer last, with
+        // canonical identities); edits route to the owning graph.
         let canonicalPage = request.document.pages.first { $0.id == request.activePageID }
+            .map { SiteChromeProjection.composed($0, in: request.document) }
         let expandedPage = try canonicalPage.map {
             try ComponentGraphResolver.resolvedPage($0, in: request.document, breakpoint: request.breakpoint,
                 maximumNodes: CanvasRendererPolicy.maximumObjects,
@@ -2189,7 +2227,8 @@ enum LocalPreviewRuntimeError: Error, Equatable, Sendable {
 enum ResponsiveAuditRunner {
     static func run(document: CanonicalDocument, pageID: PageID,
                     samples: [ResponsiveAuditSample] = ResponsiveAuditSample.standard) async throws -> ResponsiveAuditReport {
-        guard let page = document.pages.first(where: { $0.id == pageID }) else { throw CanvasRendererError.staleResult }
+        guard let stored = document.pages.first(where: { $0.id == pageID }) else { throw CanvasRendererError.staleResult }
+        let page = SiteChromeProjection.composed(stored, in: document)
         let worker = WorkspaceScenePreparationWorker()
         var findings: [ResponsiveAuditFinding] = []
         for sample in samples {
@@ -2271,7 +2310,7 @@ actor LocalPreviewRuntimeCompiler {
         breakpoint: ResponsiveBreakpoint = .desktop,
         viewportWidth: Double? = nil
     ) async throws -> LocalPreviewRuntimeSnapshot {
-        let pages = document.pages.filter { $0.role != .componentDefinition }
+        let pages = document.pages.filter { $0.role.isWebsiteRoute }
         guard !pages.isEmpty else { throw LocalPreviewRuntimeError.noWebsitePages }
         for instance in CanonicalComponentGraph.outputInstances(in: document) {
             guard !Task.isCancelled else { throw LocalPreviewRuntimeError.cancelled }
@@ -2289,7 +2328,8 @@ actor LocalPreviewRuntimeCompiler {
         for page in pages {
             guard !Task.isCancelled else { throw LocalPreviewRuntimeError.cancelled }
             let bounds = WorldRect(origin: .init(x: 0, y: 0), size: .init(width: width,
-                height: CanonicalPageFlow.contentHeight(page, breakpoint: resolvedBreakpoint, width: width)))
+                height: CanonicalPageFlow.contentHeight(SiteChromeProjection.composed(page, in: document),
+                    breakpoint: resolvedBreakpoint, width: width)))
             // Lane V14a: Preview shows the page from its top-left corner, as the
             // browser does; fixed, sticky and page-level absolute objects are
             // placed from there, not from the editor's default scroll origin.
@@ -2600,9 +2640,8 @@ struct ComponentDependencySnapshot: Equatable, Sendable {
                     node.insertionStringProperty($0).flatMap(AssetID.init(uuidString:))
                 }
             })
-            let referencedTokens = Set(definition.nodes.flatMap { node in
-                LocalColorTarget.allCases.compactMap { LocalColorTokenBinding.id(for: node, target: $0) }
-            })
+            // Review R10-F11: appearance overrides of inner copies name tokens too.
+            let referencedTokens = Set(definition.nodes.flatMap(CanonicalGraphReferences.tokens))
             let referencedStyles = Set(try definition.nodes.flatMap(CanonicalReusableStyleIndex.strictlyDecodedAppliedIDs))
             var issues: Set<Issue> = []
             if definition.nodes.filter({ $0.kind.isLinkControl }).contains(where: {
@@ -2876,10 +2915,22 @@ final class WorkspaceShellState: ObservableObject {
 
     @Published var selectedTool: CanvasTool = .select
     @Published var navigatorTab: NavigatorTab = .pages
+    /// Lane C2 (S1, owner 2:11 PM): editor-only Navigator disclosure memory and the
+    /// per-scene Layers/outline caches. Not published: only the outline views observe it.
+    /// R6-F9 (lane F2): UI-test launches never read or write disclosure memory.
+    let navigatorOutline = NavigatorOutlineStore(
+        persists: DebugTestComposition.current().boolValue(after: "-SiteForgeUITestMode") != true)
     @Published var selectedPageID: PageID?
     @Published var inspectorTab: InspectorTab = .design
     @Published var inspectorSectionQuery = ""
     @Published var pinnedInspectorSections: Set<InspectorTab> = []
+    /// Phase C1 (owner 2026-12-01 2:11 PM): the remembered collapsed Inspector
+    /// sections of this window (SceneStorage via InspectorSectionPersistence).
+    /// Editor presentation only; never document state.
+    @Published var collapsedInspectorSections: Set<InspectorSectionID> = InspectorSectionID.defaultCollapsed
+    /// Sections a reveal request opened without changing the saved preference.
+    @Published private(set) var revealedInspectorSections: Set<InspectorSectionID> = []
+    @Published private(set) var inspectorSectionRevealRequest: InspectorSectionRevealRequest?
     @Published var inspectorTransferField: GeometryInspectorField = .width
     @Published private(set) var inspectorWorkflowAnnouncement = "Inspector discovery is local to this window."
     @Published private(set) var formattingTransferStatus = "Base formatting only; geometry, content and existing state variants stay unchanged."
@@ -2953,6 +3004,11 @@ final class WorkspaceShellState: ObservableObject {
         let heightScope: LayoutInspectorDraftScope?
         var resizesHeight: Bool { heightScope != nil }
         var target: Double
+        /// Lane PBM / U3 (SF-0404): the Header/Footer height floor for this
+        /// scope, computed once at begin. A drag stops here instead of failing
+        /// document validation on release.
+        var minimumHeight = 1.0
+        var reachedMinimum = false
     }
     private var pageFlowGesture: PageFlowGesture?
     @Published private(set) var selectionMarqueePresentation: SelectionMarqueePresentation?
@@ -2973,6 +3029,12 @@ final class WorkspaceShellState: ObservableObject {
     @Published private(set) var transformSession = TransformSession()
     @Published private(set) var transformFailure: TransformError?
     @Published private(set) var lastTransformAnnouncement = "Transform inactive"
+    /// R16-F1 / R19-F2 (owner 2026-12-01 12:52, U3/U6): why the last canvas press
+    /// can't move or resize. Shown in the status bar and posted once to VoiceOver
+    /// when that press drags past the click slop; cleared by the next press.
+    @Published private(set) var canvasPointerRefusal: String?
+    /// The refused press whose drag has not been explained yet (a click says nothing).
+    private var refusedPointerPress: (start: WorldPoint, explanation: String)?
     @Published private(set) var geometryInspectorFailure: GeometryInspectorError?
     @Published private(set) var lastGeometryInspectorAnnouncement = "Layout Inspector inactive"
     @Published private(set) var lastSizingConstraintAnnouncement = "Sizing constraints inactive"
@@ -3053,6 +3115,11 @@ final class WorkspaceShellState: ObservableObject {
         // OD-033: variant editing belongs to the open definition.
         didSet { if editingComponentID != oldValue { endVariantEditing() } }
     }
+    /// ADR-0165 (OD-165 D4 first slice): Edit Site Header isolation. The site
+    /// chrome graph is the active page, so canvas drag, resize, insert and
+    /// reorder work on it unchanged. Editor-only state.
+    @Published private(set) var editingSiteChrome = false
+    private var siteChromeReturnPageID: PageID?
     private var componentReturnContext: ComponentDefinitionReturnContext?
     private var pendingAssetUsageReveal: (documentID: DocumentID, pageID: PageID, nodeID: NodeID)?
     private(set) var linkInspectorDiagnostics: [LinkInspectorDiagnostic] = []
@@ -3090,23 +3157,86 @@ final class WorkspaceShellState: ObservableObject {
     @Published var isWebsiteSettingsPresented = false
     @Published private(set) var websiteSettingsDraftIdentity: DesignInspectorOperationIdentity?
     @Published private(set) var websiteSettingsStatus = ""
+    /// OD-189 (lane QZ): page title/description translations are applied inside
+    /// Website Settings as their own undo steps while its form stays open. They
+    /// live on the page root, not in the website metadata, so the revision the
+    /// sheet's last one produced and the metadata the sheet opened with let
+    /// Apply follow that revision (`websiteSettingsApplyIdentity`).
+    private var websiteSettingsTranslationRevision: UInt64?
+    private var websiteSettingsOpeningMetadata: WebsiteMetadata?
 
     /// SF-1306 (OD-043, ADR-0040): the open Compare Versions sheet, or nil.
     @Published var projectComparisonRequest: ProjectComparisonRequest?
 
-    func presentProjectComparison(baseline: ProjectSnapshotID? = nil, target: ProjectSnapshotID? = nil) {
+    /// `visual` (OD-050b, registry `versions.compare.visual`) opens the Visual view.
+    func presentProjectComparison(baseline: ProjectSnapshotID? = nil, target: ProjectSnapshotID? = nil, visual: Bool = false) {
         guard FeatureFlagStore.shared.isEnabled(.versionComparison) else { return }
         guard prepareForWorkspaceAction(.context) else { return }
-        projectComparisonRequest = ProjectComparisonRequest(baseline: baseline, target: target)
+        projectComparisonRequest = ProjectComparisonRequest(
+            baseline: baseline, target: target,
+            startsVisual: visual && FeatureFlagStore.shared.isEnabled(.renderedComparison))
     }
 
-    /// SF-0906 (OD-046, ADR-0041): the Component Libraries sheet.
-    @Published var isComponentLibrariesPresented = false
+    /// SF-0906 (OD-046, ADR-0041): the Component Libraries sheet. Closing it
+    /// re-reads the records, so Remove All Library Records clears the notice.
+    @Published var isComponentLibrariesPresented = false {
+        didSet {
+            if oldValue && !isComponentLibrariesPresented { refreshComponentLibraryDamage(announce: false) }
+        }
+    }
+
+    /// SF-0906-004/005 (audit finding 5, LANE-Q04 follow-up): why this
+    /// project's component library records cannot be read, or nil. While set,
+    /// the lifecycle keeps every component definition and color token
+    /// read-only until File > Component Libraries… > Remove All Library
+    /// Records. Read when another document opens and when the sheet closes.
+    @Published private(set) var componentLibraryDamageMessage: String?
+    private var componentLibraryDamageDocumentID: DocumentID?
+    /// R5-F4: the package generation and library record members last read.
+    private var componentLibraryDamageGeneration: UInt64?
+    private var componentLibraryDamageMembers: [ProjectPackageMember] = []
 
     func presentComponentLibraries() {
         guard FeatureFlagStore.shared.isEnabled(.componentLibraries) else { return }
         guard prepareForWorkspaceAction(.context) else { return }
         isComponentLibrariesPresented = true
+    }
+
+    /// Re-reads the records with the same classification as the commit guard
+    /// (`ComponentLibraries.protection`). Announces damage only when it is new.
+    @discardableResult
+    func refreshComponentLibraryDamage(announce: Bool) -> String? {
+        componentLibraryDamageDocumentID = documentSession.document.id
+        componentLibraryDamageGeneration = lifecycle.projectGeneration
+        componentLibraryDamageMembers = lifecycle.componentLibraryRecordMembers
+        let message: String?
+        do {
+            _ = try lifecycle.componentLibraryIndex()
+            message = nil
+        } catch let error as ComponentLibraryError {
+            message = ComponentLibraries.unverifiableRecordsMessage(error)
+        } catch {
+            message = ComponentLibraries.unverifiableRecordsMessage(.corrupt)
+        }
+        let isNew = message != componentLibraryDamageMessage
+        componentLibraryDamageMessage = message
+        if announce, isNew, let message { announcementPoster.post(message) }
+        return message
+    }
+
+    /// A project opening replaces the document identity; edits keep it.
+    /// R5-F4 (SF-0906-004): Revert to Saved and opening a copy with the same
+    /// document identity replace the records too, so re-read (and announce new
+    /// damage) when the package changed and its library record members differ.
+    /// Ordinary edits leave the package generation alone and stay O(1).
+    private func synchronizeComponentLibraryDamage(_ document: CanonicalDocument) {
+        if document.id == componentLibraryDamageDocumentID {
+            let generation = lifecycle.projectGeneration
+            guard generation != componentLibraryDamageGeneration else { return }
+            componentLibraryDamageGeneration = generation
+            guard lifecycle.componentLibraryRecordMembers != componentLibraryDamageMembers else { return }
+        }
+        refreshComponentLibraryDamage(announce: true)
     }
 
     var websiteSettingsIdentity: DesignInspectorOperationIdentity? {
@@ -3122,23 +3252,41 @@ final class WorkspaceShellState: ObservableObject {
         guard let identity = websiteSettingsIdentity else { return }
         websiteSettingsDraftIdentity = identity
         websiteSettingsStatus = ""
+        websiteSettingsTranslationRevision = nil
+        websiteSettingsOpeningMetadata = authoringDocument.websiteMetadata
+        pageTranslationStatus = ""
+        pageTranslationFieldIsFocused = false
         isWebsiteSettingsPresented = true
+    }
+
+    /// The identity Website Settings' Apply uses: the opening one, or the
+    /// current one only when the document is exactly what the sheet's own last
+    /// page translation left and the website metadata is still the one the
+    /// form opened with (OD-189). Anything else keeps the opening identity,
+    /// which the registry refuses as stale, as before.
+    private func websiteSettingsApplyIdentity(_ identity: DesignInspectorOperationIdentity) -> DesignInspectorOperationIdentity {
+        guard let translated = websiteSettingsTranslationRevision, identity.revision < translated,
+              authoringDocument.revision == translated,
+              authoringDocument.websiteMetadata == websiteSettingsOpeningMetadata,
+              let current = websiteSettingsIdentity,
+              current.documentID == identity.documentID, current.pageID == identity.pageID else { return identity }
+        return current
     }
 
     @discardableResult
     func commitWebsiteSettings(_ metadata: WebsiteMetadata?, identity: DesignInspectorOperationIdentity) -> Bool {
         do {
-            let command = try WebsiteMetadataCommandRegistry().prepare(metadata, identity: identity,
+            let command = try WebsiteMetadataCommandRegistry().prepare(metadata, identity: websiteSettingsApplyIdentity(identity),
                 document: authoringDocument, context: transformValidationContext)
             _ = try documentSession.execute(command)
-            websiteSettingsStatus = "Site Settings updated."
+            websiteSettingsStatus = "Website Settings updated."
             announcementPoster.post(websiteSettingsStatus)
             return true
         } catch DesignInspectorError.noChanges {
             // The registry already validated the opening identity and draft.
             // A valid no-op closes Apply without a transaction or an unrelated
             // appearance error; stale drafts still follow the failure path.
-            websiteSettingsStatus = "Site Settings are unchanged."
+            websiteSettingsStatus = "Website Settings are unchanged."
             announcementPoster.post(websiteSettingsStatus)
             return true
         } catch {
@@ -3157,7 +3305,12 @@ final class WorkspaceShellState: ObservableObject {
 
     var canEditCollections: Bool { transformValidationContext.isLifecycleAvailable }
 
-    func presentCollectionsEditor() {
+    /// The item Collections opens on when Reveal Usage shows a collection
+    /// item's image (SF-0807-003), or the collection a Check Website finding
+    /// names (`itemID` nil, SF-1003-004). Editor UI state only; read when it opens.
+    private(set) var collectionsEditorRevealTarget: (collectionID: CollectionID, itemID: CollectionItemID?)?
+
+    func presentCollectionsEditor(revealing target: (collectionID: CollectionID, itemID: CollectionItemID?)? = nil) {
         guard canEditCollections else {
             collectionsStatus = CollectionEditError.busy.localizedDescription
             announcementPoster.post(collectionsStatus)
@@ -3169,7 +3322,22 @@ final class WorkspaceShellState: ObservableObject {
         guard prepareForWorkspaceAction(.context) else { return }
         collectionsOpeningRevision = authoringDocument.revision
         collectionsStatus = ""
+        collectionsEditorRevealTarget = target
+        collectionsEditorRevealPane = nil
         isCollectionsEditorPresented = true
+    }
+
+    /// Lane E2U (OD-080 part A3): the pane Edit in Collections… opens on for a
+    /// bound layer — Template for a template binding, Lists for a list binding.
+    /// Editor UI state only; read when the editor opens.
+    enum CollectionsEditorRevealPane: Equatable, Sendable { case template, lists, fields }
+    private(set) var collectionsEditorRevealPane: CollectionsEditorRevealPane?
+
+    /// Lane E2U (OD-080 part A3): Properties › <Type> "Edit in Collections…".
+    func presentCollectionsEditor(forBinding display: CollectionBindingDisplay) {
+        presentCollectionsEditor(revealing: (collectionID: display.collectionID, itemID: nil))
+        guard isCollectionsEditorPresented else { return }
+        collectionsEditorRevealPane = display.listID == nil ? .template : .lists
     }
 
     /// SF-1001-005: the whole editor draft is one undoable transaction.
@@ -3345,6 +3513,51 @@ final class WorkspaceShellState: ObservableObject {
             durationMilliseconds: max(0, Int(Date().timeIntervalSince(started) * 1_000)), error: error)
     }
 
+    // MARK: OD-090 part 2 page translations (lane E3U, LANE-PE-E3M)
+
+    /// The last page-translation result or refusal (Page scope › Page, and
+    /// Website Settings' page form since OD-189), announced; cleared when
+    /// Website Settings opens.
+    @Published private(set) var pageTranslationStatus = ""
+    /// R18-F3 (OD-189): a page translation field has keyboard focus. Website
+    /// Settings then gives up its Return/Escape shortcuts, so Return applies that
+    /// translation and Escape discards only its draft. Editor UI state only.
+    @Published var pageTranslationFieldIsFocused = false
+
+    /// Sets (`value`) or clears (`nil`) one page name/title/description
+    /// translation as one undoable edit (`SitePageTranslationEditing`). A
+    /// refused edit changes nothing and says why; an unchanged one is not an error.
+    @discardableResult
+    func commitPageTranslation(_ value: String?, field: SitePageTranslationField, pageID: PageID,
+                               localeID: SiteLocaleID, openingRevision: UInt64) -> Bool {
+        do {
+            let sheetRevision = websiteSettingsTranslationRevision ?? websiteSettingsDraftIdentity?.revision
+            let canAdvanceSheet = isWebsiteSettingsPresented && field != .name && openingRevision == sheetRevision
+            let command = try SitePageTranslationEditing.prepare(value, field: field, pageID: pageID, localeID: localeID,
+                                                                 openingRevision: openingRevision,
+                                                                 document: documentSession.document,
+                                                                 isLifecycleAvailable: canEditTranslations)
+            _ = try documentSession.execute(command)
+            // OD-189: only an uninterrupted chain of the sheet's translation
+            // edits can advance its draft. A later translation can't make
+            // an already-stale Website Settings draft current again.
+            if canAdvanceSheet { websiteSettingsTranslationRevision = documentSession.document.revision }
+            pageTranslationStatus = value == nil
+                ? "\(field.label) translation removed; the fallback value is shown again."
+                : "\(field.label) translation saved."
+            announcementPoster.post(pageTranslationStatus)
+            return true
+        } catch SiteTranslationEditError.unchanged {
+            pageTranslationStatus = SiteTranslationEditError.unchanged.localizedDescription
+            announcementPoster.post(pageTranslationStatus)
+            return true
+        } catch {
+            pageTranslationStatus = error.localizedDescription
+            announcementPoster.post(pageTranslationStatus)
+            return false
+        }
+    }
+
     // MARK: OD-038 / SF-1007 language shown on the canvas (ADR-0085)
 
     /// View state only: never saved and never undone; reset when another
@@ -3369,7 +3582,11 @@ final class WorkspaceShellState: ObservableObject {
     /// ADR-0087: view state only, like the shown language. While the default
     /// language reads right to left the author may mirror the canvas the way
     /// export writes it (Mirror Layout); reset when another document opens.
-    @Published private(set) var canvasMirrorsDefaultLanguage = false
+    /// OD-090 part 1b (owner 2026-12-01 3:47 PM, D-090-b A): Mirror Layout is on at
+    /// every open for a right-to-left default; turning it off lasts for this
+    /// window until the next open. View state only (ADR-0087), never persisted.
+    var canvasMirrorsDefaultLanguage: Bool { canvasDefaultReadsRightToLeft && !defaultMirrorTurnedOffInWindow }
+    @Published private var defaultMirrorTurnedOffInWindow = false
     /// Whether the adopted canvas plan is mirrored, so Preview and the Geometry
     /// Inspector never read a plan of the other layout.
     private var canvasRenderPlanMirrors = false
@@ -3391,13 +3608,32 @@ final class WorkspaceShellState: ObservableObject {
             && SiteRightToLeftCanvasLayout.defaultReadsRightToLeft(localization)
     }
 
-    /// Mirrored frames are not the frames a transform changes, so moving and
-    /// resizing are refused (with the recovery) while the canvas is mirrored.
-    private func refuseMirroredCanvasTransform() -> Bool {
-        guard canvasMirrorsRightToLeft else { return false }
-        lastTransformAnnouncement = canvasShownLocaleID == nil
-            ? SiteRightToLeftCanvasLayout.defaultMirrorRefusal : SiteRightToLeftCanvasLayout.transformRefusal
-        announcementPoster.post(lastTransformAnnouncement)
+    /// OD-090 part 1b (lane E1U, D-090-a A): moving and resizing work on the
+    /// mirrored canvas (a shown right-to-left language or a mirrored default).
+    /// The sign mapping of the current transform session; nil = identity.
+    private var rightToLeftTransformMapping: RightToLeftTransformMapping?
+
+    /// The mapping for the current selection on the adopted plan: the identity
+    /// when the plan is not mirrored, nil for a mixed-direction selection.
+    private func currentRightToLeftTransformMapping() -> RightToLeftTransformMapping? {
+        guard canvasRenderPlanMirrors, let page = activeDisplayedPage else { return .identity }
+        let breakpoint = viewportPreset.responsiveBreakpoint, width = viewportLayoutWidth
+        return RightToLeftTransformMapping(signs: selectionState.orderedIDs.map {
+            RightToLeftTransformMapping.horizontalSign(of: $0, in: page, breakpoint: breakpoint, viewportWidth: width)
+        })
+    }
+
+    /// Sets the session mapping; false (announced, nothing changes) for a
+    /// selection whose objects run in opposite directions.
+    private func prepareRightToLeftTransformMapping() -> Bool {
+        rightToLeftTransformMapping = nil
+        guard canvasRenderPlanMirrors else { return true }
+        guard let mapping = currentRightToLeftTransformMapping() else {
+            lastTransformAnnouncement = RightToLeftTransformMapping.mixedDirectionRefusal
+            announcementPoster.post(lastTransformAnnouncement)
+            return false
+        }
+        rightToLeftTransformMapping = mapping
         return true
     }
 
@@ -3424,6 +3660,23 @@ final class WorkspaceShellState: ObservableObject {
             : SiteCanvasLanguage.status(showing: canvasLanguageLocaleID, in: document)
         canvasLanguageStatusCache = (document.id, document.revision, canvasLanguageLocaleID, canvasMirrorsDefaultLanguage, status)
         return status
+    }
+
+    /// OD-080 part A3 (lane E1D): the canvas chip text of each bound layer on
+    /// the shown page. The canvas reads it on every update, so it is rebuilt
+    /// only when the document or the shown page changes.
+    private var collectionBindingChipCache: (documentID: DocumentID, revision: UInt64, pageID: PageID?, chips: [NodeID: String])?
+
+    var collectionBindingChipTexts: [NodeID: String] {
+        let document = documentSession.document
+        let pageID = effectiveSelectedPageID
+        if let cache = collectionBindingChipCache, cache.documentID == document.id, cache.revision == document.revision,
+           cache.pageID == pageID {
+            return cache.chips
+        }
+        let chips = pageID.map { CollectionBindingDisplays.chipTexts(onPage: $0, in: document) } ?? [:]
+        collectionBindingChipCache = (document.id, document.revision, pageID, chips)
+        return chips
     }
 
     var previewLanguageName: String? {
@@ -3497,7 +3750,7 @@ final class WorkspaceShellState: ObservableObject {
             }
         }
         let wasMirrored = canvasMirrorsRightToLeft
-        canvasMirrorsDefaultLanguage = isOn
+        defaultMirrorTurnedOffInWindow = !isOn
         let changed = wasMirrored != canvasMirrorsRightToLeft
         if changed {
             cancelTransform()
@@ -3643,7 +3896,10 @@ final class WorkspaceShellState: ObservableObject {
             announcementPoster.post(snapshotsStatus)
             return false
         }
-        let name = snapshotEntries.first(where: { $0.id == id })?.name ?? "the snapshot"
+        // OD-050a: an automatic snapshot is named by its date.
+        let name = snapshotEntries.first(where: { $0.id == id })?.name
+            ?? (try? lifecycle.automaticProjectSnapshots())?.first(where: { $0.id == id }).map(ProjectAutoSnapshots.displayName)
+            ?? "the snapshot"
         return performSnapshotAction {
             try lifecycle.restoreProjectSnapshot(id, keepingCurrentAs: keepName)
             guard let keepName else {
@@ -3684,6 +3940,61 @@ final class WorkspaceShellState: ObservableObject {
         guard let pending = pendingSnapshotComparison else { return }
         pendingSnapshotComparison = nil
         presentProjectComparison(baseline: pending.baseline, target: pending.target)
+    }
+
+    // MARK: OD-050a automatic snapshots command (ADR-0169) — lane E1S
+
+    /// The per-project setting, saved with the project (OD-050a D1 A).
+    var automaticSnapshotsEnabled: Bool { lifecycle.automaticSnapshotsEnabled }
+
+    /// Registry command `snapshots.automatic.toggle` (no shortcut): one project
+    /// change saved with the next Save; never edits the document.
+    @discardableResult
+    func toggleAutomaticSnapshots() -> Bool {
+        guard FeatureFlagStore.shared.isEnabled(.automaticSnapshots) else { return false }
+        let enabling = !lifecycle.automaticSnapshotsEnabled
+        return performSnapshotAction {
+            try lifecycle.setAutomaticSnapshotsEnabled(enabling)
+            return enabling
+                ? "Automatic snapshots are on for this project. Save the project to keep the setting."
+                : "Automatic snapshots are off for this project; the kept ones stay. Save the project to keep the setting."
+        }
+    }
+
+    // MARK: OD-130 staged Import Assets (ADR-0170) — lane E1S
+
+    /// The open Import Assets sheet (`AssetImportSheet`); nil when closed.
+    @Published var assetImportRequest: AssetImportRequest? = nil
+
+    /// Registry availability for `assets.import.present` (D9 A: no shortcut).
+    var canImportAssets: Bool { FeatureFlagStore.shared.isEnabled(.stagedAssetImport) && canReplaceProjectContent }
+
+    /// File > Import Assets…: choose files and folders, then review them in the
+    /// staged sheet. D8 A: Import Images…, Project Fonts › Import and Video &
+    /// Audio › Import stay immediate imports.
+    func presentAssetImport(urls: [URL]? = nil) {
+        guard canImportAssets, prepareForWorkspaceAction(.context) else { return }
+        // An empty list (e.g. a registry perform passing `urls: []`) means "ask", not "cancelled".
+        guard let chosen = (urls?.isEmpty == false ? urls : nil) ?? NativeAssetImportOpenPanel.chooseFilesAndFolders(),
+              !chosen.isEmpty else {
+            lastAssetAnnouncement = "Import Assets cancelled; the project is unchanged"
+            announcementPoster.post(lastAssetAnnouncement)
+            return
+        }
+        assetImportRequest = AssetImportRequest(
+            urls: chosen,
+            chooseMore: { NativeAssetImportOpenPanel.chooseFilesAndFolders() },
+            didImport: { [weak self] result in self?.noteStagedAssetImport(result) }
+        )
+    }
+
+    /// After a staged import committed: thumbnails, the first imported image
+    /// selected in the Assets panel, and the announcement.
+    func noteStagedAssetImport(_ result: AssetImportCommitResult) {
+        refreshImageThumbnails(for: authoringDocument)
+        if let first = result.firstImageAssetID { selectedAssetID = first }
+        lastAssetAnnouncement = result.announcement
+        announcementPoster.post(result.announcement)
     }
 
     private func performSnapshotAction(_ body: () throws -> String) -> Bool {
@@ -3988,6 +4299,8 @@ final class WorkspaceShellState: ObservableObject {
     private let designInspectorRegistry = DesignInspectorCommandRegistry()
     private let advancedStyleRegistry = AdvancedStyleCommandRegistry()
     private let designBoxStyleRegistry = DesignBoxStyleCommandRegistry()
+    /// Lane C4: the last Rename/Lock/Unlock layer announcement or refusal (menus, UI tests).
+    @Published private(set) var lastLayerEditAnnouncement = ""
     private let typographyRegistry = TypographyCommandRegistry()
     private let semanticElementRegistry = SemanticElementCommandRegistry()
     private let accessibilityMetadataRegistry = AccessibilityMetadataCommandRegistry()
@@ -4067,12 +4380,91 @@ final class WorkspaceShellState: ObservableObject {
         return true
     }
 
+    /// Phase C1: `InspectorTab` is a destination alias. `.design`, `.layout`
+    /// and `.content` open the Properties pane and reveal Fill, Position & Size
+    /// or the object's type section.
     @discardableResult
     func selectInspectorTab(_ tab: InspectorTab) -> Bool {
-        guard tab != inspectorTab else { return true }
+        guard tab != inspectorTab else { revealInspectorDestination(tab); return true }
         guard prepareForWorkspaceAction(.context) else { return false }
         inspectorTab = tab
+        revealInspectorDestination(tab)
         return true
+    }
+
+    /// Phase C1: the visible Inspector pane.
+    var inspectorPane: InspectorPane { inspectorTab.pane }
+
+    /// Choosing a pane keeps the current Properties destination and reveals nothing.
+    @discardableResult
+    func selectInspectorPane(_ pane: InspectorPane) -> Bool {
+        guard pane != inspectorTab.pane else { return true }
+        guard prepareForWorkspaceAction(.context) else { return false }
+        inspectorTab = pane.primaryTab
+        return true
+    }
+
+    func isInspectorSectionExpanded(_ section: InspectorSectionID) -> Bool {
+        !collapsedInspectorSections.contains(section) || revealedInspectorSections.contains(section)
+    }
+
+    /// A user toggle. Collapsing first commits (or keeps) open drafts through
+    /// the same gate as a pane switch, so a collapsed section never strands a
+    /// draft; a refused commit leaves the section open.
+    @discardableResult
+    func setInspectorSection(_ section: InspectorSectionID, expanded: Bool) -> Bool {
+        guard expanded != isInspectorSectionExpanded(section) else { return true }
+        if !expanded { guard prepareForWorkspaceAction(.context) else { return false } }
+        revealedInspectorSections.remove(section)
+        if expanded { collapsedInspectorSections.remove(section) } else { collapsedInspectorSections.insert(section) }
+        return true
+    }
+
+    /// Option-click on a section header: every listed section follows.
+    @discardableResult
+    func setInspectorSections(_ sections: [InspectorSectionID], expanded: Bool) -> Bool {
+        if !expanded { guard prepareForWorkspaceAction(.context) else { return false } }
+        for section in sections {
+            revealedInspectorSections.remove(section)
+            if expanded { collapsedInspectorSections.remove(section) } else { collapsedInspectorSections.insert(section) }
+        }
+        return true
+    }
+
+    /// Opens a section for this reveal only (the saved preference is kept)
+    /// and asks the Inspector to scroll to it.
+    func revealInspectorSection(_ section: InspectorSectionID) {
+        if collapsedInspectorSections.contains(section) { revealedInspectorSections.insert(section) }
+        inspectorSectionRevealRequest = InspectorSectionRevealRequest(section: section)
+    }
+
+    private func revealInspectorDestination(_ tab: InspectorTab) {
+        if let section = tab.revealSection { revealInspectorSection(section) }
+    }
+
+    /// Phase C1 (S3 plan step 1): what the Inspector is about.
+    var inspectorScope: InspectorScope {
+        guard let pageID = effectiveSelectedPageID else { return .none }
+        if selectionState.isEmpty { return editingComponentID == nil && !editingSiteChrome ? .page(pageID) : .none }
+        if isInspectingPageBackground { return .pageBackground(pageID) }
+        guard let primaryID = selectionState.primaryID else { return .page(pageID) }
+        return .object(pageID: pageID, primaryID: primaryID, count: selectionState.count)
+    }
+
+    /// Website › Page › ancestors › object for the scope header.
+    var inspectorBreadcrumb: [InspectorBreadcrumbItem] {
+        InspectorBreadcrumb.items(page: activeDisplayedPage,
+                                  primaryID: isInspectingPageBackground ? nil : selectionState.primaryID)
+    }
+
+    /// A crumb click: Website opens Website Settings, the page shows the Page
+    /// scope (clears the selection), an ancestor selects that object.
+    func selectInspectorBreadcrumb(_ item: InspectorBreadcrumbItem) {
+        switch item.target {
+        case .website: presentWebsiteSettings()
+        case .page: performSelectionCommand(.clear, provenance: .pointer)
+        case .node(let id): performSelectionCommand(.replace, targetID: id, provenance: .pointer)
+        }
     }
     private var selectionMarqueeDraft: SelectionMarqueeDraft?
     private var retainedTextEditingFrame: WorldRect?
@@ -4139,11 +4531,13 @@ final class WorkspaceShellState: ObservableObject {
                 self.synchronizeViewportDocumentBoundary(document)
                 self.synchronizeProjectPreferences(document)
                 self.registerProjectFontsForCanvas(document)
+                self.synchronizeComponentLibraryDamage(document)
             }
         }
         refreshImageThumbnails(for: authoringDocument)
         synchronizeProjectPreferences(authoringDocument)
         registerProjectFontsForCanvas(authoringDocument)
+        refreshComponentLibraryDamage(announce: false)
     }
 
     /// Preview snapshots are deliberately captured at an explicit user action.
@@ -4492,9 +4886,12 @@ final class WorkspaceShellState: ObservableObject {
         if !silent { announcementPoster.post(staticBuildStatus) }
     }
 
+    /// SF-1206-004, SF-1209-004: `approvedDestination` is the item confirmed in
+    /// the save panel; promotion replaces only that item (ADR-0007).
     func writeStaticBuild(to destination: URL, replacingExisting: Bool,
                           expectedCompilation: StaticBuildCompilation? = nil,
-                          target: StaticExportTarget = .folder) {
+                          target: StaticExportTarget = .folder,
+                          approvedDestination: StaticExportDestinationIdentity? = nil) {
         guard !isOpeningBuildFinding else {
             buildFindingRevealStatus = "Finish opening the repair location before exporting website files."
             return
@@ -4526,6 +4923,7 @@ final class WorkspaceShellState: ObservableObject {
                 try await staticBuildWorker.write(plan: plan, destination: destination,
                                                   expectedRevision: compilation.revision,
                                                   replacingExisting: replacingExisting,
+                                                  approvedDestination: approvedDestination,
                                                   target: target)
                 guard staticBuildRequestID == request else { return }
                 lastStaticExportDiagnostic = StaticExportDiagnostic(target: target, documentID: compilation.documentID,
@@ -4558,6 +4956,11 @@ final class WorkspaceShellState: ObservableObject {
                 case .permissionDenied: "SiteForge does not have permission to write that destination."
                 case .writeFailed: "Static output could not be written safely. Choose another destination."
                 case .archiveTooLarge: "The website is too large for one zip archive. Build it as a folder instead."
+                case .destinationChanged(let retainedItemPath):
+                    "Something else changed the destination while SiteForge was writing. The website is there now. The item that was there was not deleted: it is kept as \(retainedItemPath). Finder hides it; press Shift-Command-Period to show it."
+                case .destinationTakenDuringReplace(let movedAsidePath):
+                    // Review R21-F2 / R19-F1 (OD-153 amendment): no-exchange volumes only.
+                    "Something else took the destination while SiteForge was writing, so the website was not exported. Nothing was deleted: the item that was there before is kept as \(movedAsidePath). Finder hides it; press Shift-Command-Period to show it."
                 }
                 staticBuildPhase = error == .cancelled ? .cancelled : .failed(String(describing: error))
                 staticBuildStatus = message
@@ -4602,7 +5005,14 @@ final class WorkspaceShellState: ObservableObject {
     }
     func buildFindingRevealAvailability(_ finding: StaticBuildFinding, receipt: StaticBuildFindingReceipt,
                                         source: StaticBuildFindingSource) -> StaticBuildFindingRevealAvailability {
-        guard let id = finding.affectedNodeID else { return .noTarget }
+        guard let id = finding.affectedNodeID else {
+            // SF-1003-004 / SF-1007-004 (reviews R3, R5): a collection finding opens Collections.
+            guard finding.affectedCollectionID != nil else { return .noTarget }
+            guard ownsFindingReceipt(receipt, source: source), receipt.contains(finding, document: authoringDocument) else {
+                return .unavailable(source == .browserPreview ? "Refresh Preview to check this current page and revision." : "Choose Check Website to check this current page and revision.")
+            }
+            return canEditCollections ? .action("Open Collections") : .unavailable(CollectionEditError.busy.localizedDescription)
+        }
         guard !isRevealingBuildFinding, pendingFindingReveal == nil else { return .unavailable("") }
         guard !browserPreview.isExporting, staticBuildPhase != .writing else {
             return .unavailable("Wait for Export to finish, or cancel it before opening an editor.")
@@ -4647,6 +5057,19 @@ final class WorkspaceShellState: ObservableObject {
             if case .unavailable(let reason) = buildFindingRevealAvailability(finding, receipt: receipt, source: source) {
                 if !reason.isEmpty { buildFindingRevealStatus = reason; announcementPoster.post(reason) }
             }
+            return nil
+        }
+        if finding.affectedNodeID == nil, let collectionID = finding.affectedCollectionID {
+            // Collections is its own sheet: open it on the named collection,
+            // then close the report.
+            presentCollectionsEditor(revealing: (collectionID: collectionID, itemID: nil))
+            guard isCollectionsEditorPresented else { return nil }
+            switch source {
+            case .browserPreview: isBrowserPreviewPresented = false
+            case .checkWebsite: isBuildDiagnosticsPresented = false
+            }
+            buildFindingRevealStatus = "Opened Collections. Fix the collection at the address the finding named, then check the website again. No automatic repair was applied."
+            announcementPoster.post(buildFindingRevealStatus)
             return nil
         }
         guard prepareForWorkspaceAction(.context, requiresCleanEditors: true),
@@ -4700,9 +5123,9 @@ final class WorkspaceShellState: ObservableObject {
                 } else if effectiveSelectedPageID != page.id { adoptSelectedPage(page.id) }
                 navigatorTab = .layers; inspectorSectionQuery = ""
                 switch destination {
-                case .pageContents: inspectorTab = .content
-                case .layout: inspectorTab = .layout
-                case .designBox: inspectorTab = .design
+                case .pageContents: inspectorTab = .content; revealInspectorSection(.type)
+                case .layout: inspectorTab = .layout; revealInspectorSection(.positionSize)
+                case .designBox: inspectorTab = .design; revealInspectorSection(.borderCorners)
                 case .object: break
                 }
                 pendingFindingReveal = .init(receipt: receipt, finding: finding, source: source,
@@ -5033,7 +5456,7 @@ final class WorkspaceShellState: ObservableObject {
         imageAssetReferences(assetID).count
     }
     func imageAssetUsageSummary(_ assetID: AssetID) -> String {
-        let references = ImageAssetReference.references(to: assetID, in: authoringDocument)
+        let references = imageAssetReferences(assetID)
         return references.isEmpty ? "No canonical references" : ImageAssetReference.summary(references)
     }
 
@@ -5174,7 +5597,7 @@ final class WorkspaceShellState: ObservableObject {
 
     func revealImageUsage(_ assetID: AssetID) {
         guard prepareForWorkspaceAction(.context) else { return }
-        let references = ImageAssetReference.references(to: assetID, in: authoringDocument)
+        let references = imageAssetReferences(assetID)
         guard let reference = references.first else {
             lastAssetAnnouncement = "This image asset has no references"; announcementPoster.post(lastAssetAnnouncement); return
         }
@@ -5183,6 +5606,8 @@ final class WorkspaceShellState: ObservableObject {
             presentWebsiteSettings()
             return
         }
+        // OD-035: a collection item's image is edited in Collections.
+        if reference.kind == .collectionItem { revealCollectionItemImageUse(reference); return }
         guard let pageID = reference.pageID, let nodeID = reference.nodeID,
               let page = authoringDocument.pages.first(where: { $0.id == pageID }),
               page.nodes.contains(where: { $0.id == nodeID }) else { return }
@@ -5213,7 +5638,7 @@ final class WorkspaceShellState: ObservableObject {
         }
         let expectedDocumentID = authoringDocument.id
         let expectedRevision = authoringDocument.revision
-        let references = ImageAssetReference.references(to: assetID, in: authoringDocument)
+        let references = imageAssetReferences(assetID)
         let alert = NSAlert()
         alert.messageText = "Replace Asset Everywhere?"
         alert.informativeText = "This changes the shared asset, not just the selected Image. \(references.count) canonical references may change: \(ImageAssetReference.summary(references)). Existing fit, alt text, geometry and organization stay intact. One Undo restores the old resource; original bytes are retained."
@@ -5834,17 +6259,29 @@ final class WorkspaceShellState: ObservableObject {
 
     func addFooterContent(preset: FooterGroupPreset, footerID: NodeID, selectedGridID: NodeID?,
                           createColumnsConfirmed: Bool, payload: String) {
+        addFooterGroup(FooterGroupDraft(preset: preset, qrPayload: payload), footerID: footerID,
+                       selectedGridID: selectedGridID, createColumnsConfirmed: createColumnsConfirmed)
+    }
+
+    /// SF-0502-002/005: the Add Footer Section sheet's entry point for presets,
+    /// custom heading/address/contact lines and an optional QR. The content is
+    /// built from the document after pending edits commit, prepared off the
+    /// main actor by the one typed operation, cancellable until it commits,
+    /// and committed as one undoable change.
+    func addFooterGroup(_ draft: FooterGroupDraft, footerID: NodeID, selectedGridID: NodeID?,
+                        createColumnsConfirmed: Bool) {
         guard !isAddingFooterContent, prepareForWorkspaceAction(.context),
               let pageID = effectiveSelectedPageID, transformValidationContext.isLifecycleAvailable else { return }
         let document = authoringDocument, selection = selectionState.orderedIDs
+        let content = draft.content(in: document)
         isAddingFooterContent = true; lastFooterContentAnnouncement = "Preparing editable Footer content…"
         footerContentTask = Task { [weak self] in
             guard let self else { return }
             defer { isAddingFooterContent = false; footerContentTask = nil }
             do {
-                let prepared = try await footerContentWorker.prepare(preset: preset, footerID: footerID,
+                let prepared = try await footerContentWorker.prepareGroup(content: content, footerID: footerID,
                     selectedGridID: selectedGridID, createColumnsConfirmed: createColumnsConfirmed,
-                    document: document, pageID: pageID, payload: payload)
+                    document: document, pageID: pageID)
                 try Task.checkCancellation()
                 guard authoringDocument.id == document.id, authoringDocument.revision == document.revision,
                       effectiveSelectedPageID == pageID, selectionState.orderedIDs == selection,
@@ -5938,10 +6375,9 @@ final class WorkspaceShellState: ObservableObject {
                     lastFailure = .cancelled
                 } catch let error as ImageImportError {
                     lastFailure = error
-                    if isSVG || error == .unsupportedSVG {
-                        recordMediaAsset(.init(operation: .svgImport, assetID: nil, startedAt: started,
-                                               failureCategory: error.diagnosticCategory))
-                    }
+                    // SF-0801-004 (review R3): raster failures are recorded too.
+                    recordMediaAsset(.init(operation: isSVG || error == .unsupportedSVG ? .svgImport : .imageImport,
+                                           assetID: nil, startedAt: started, failureCategory: error.diagnosticCategory))
                 } catch {
                     lastFailure = .ioFailure
                 }
@@ -5986,6 +6422,13 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     func requestDeleteImageAsset(_ assetID: AssetID) {
+        // OD-035: delete is refused while a collection item shows the image,
+        // so say so before asking to detach uses that would not be enough.
+        if imageAssetReferences(assetID).contains(where: { $0.kind == .collectionItem }) {
+            lastAssetAnnouncement = "Collection items use this image. Change or clear those image fields in Collections, or choose Use Another Asset Instead, before deleting this asset."
+            announcementPoster.post(lastAssetAnnouncement)
+            return
+        }
         let uses = imageAssetUsageCount(assetID)
         if uses > 0 {
             let alert = NSAlert()
@@ -6311,7 +6754,7 @@ final class WorkspaceShellState: ObservableObject {
     func clearPageSearch() { pageSearchText = "" }
     // Website navigation excludes definitions, but authoring commands must
     // resolve the currently edited canonical graph, including definitions.
-    private var activeAuthoringPage: DocumentPage? {
+    var activeAuthoringPage: DocumentPage? {
         authoringDocument.pages.first { $0.id == effectiveSelectedPageID }
     }
     var artboardTitle: String { activeAuthoringPage?.name ?? "" }
@@ -6871,12 +7314,27 @@ final class WorkspaceShellState: ObservableObject {
         selectLayer(owner.id)
         _ = selectInspectorTab(.content)
     }
+    /// U3 (owner 11:59, handle-drag lag): the Header/Footer Inspector reads this
+    /// several times per body, and each read can lay the whole page out. A
+    /// height drag republishes the shell state per tick without changing the
+    /// document, so reuse the value while the document, selection, breakpoint
+    /// and width are unchanged (array equality is O(1) for unchanged storage).
+    private var pageStructureNavigationCache: (document: CanonicalDocument, pageID: PageID, nodeID: NodeID,
+        breakpoint: ResponsiveBreakpoint, width: Double, value: PageNavigationSnapshot?)?
     var pageStructureNavigation: PageNavigationSnapshot? {
         guard let node = selectedPageStructureNode, let page = activeAuthoringPage else { return nil }
+        let document = authoringDocument, breakpoint = viewportPreset.responsiveBreakpoint
+        let width = viewportState.contentBounds.size.width
+        if let cache = pageStructureNavigationCache, cache.nodeID == node.id, cache.pageID == page.id,
+           cache.breakpoint == breakpoint, cache.width == width, cache.document == document {
+            return cache.value
+        }
         let surface = CanonicalPageChrome.reference(CanonicalPageChrome.navigationKey, on: node)
             .flatMap { id in page.nodes.first { $0.id == id } } ?? node
-        return CanonicalPageFlow.navigation(owner: surface, page: page, document: authoringDocument,
-            breakpoint: viewportPreset.responsiveBreakpoint, width: viewportState.contentBounds.size.width)
+        let value = CanonicalPageFlow.navigation(owner: surface, page: page, document: document,
+            breakpoint: breakpoint, width: width)
+        pageStructureNavigationCache = (document, page.id, node.id, breakpoint, width, value)
+        return value
     }
     @discardableResult
     func commitPageStructureHeight(_ nodeID: NodeID, value: Double, scope: LayoutInspectorDraftScope,
@@ -6949,7 +7407,7 @@ final class WorkspaceShellState: ObservableObject {
         }
         guard editComponentDefinition(definitionID) else { return }
         pendingSelectionAfterInsertion = sourceID
-        navigatorTab = .layers; inspectorTab = .content
+        navigatorTab = .layers; inspectorTab = .content; revealInspectorSection(.type)
         componentAnnouncement = "Inspecting original properties. Missing property data must be recovered with Undo or the original saved project; no replacement was selected."
         announcementPoster.post(componentAnnouncement)
     }
@@ -6974,6 +7432,7 @@ final class WorkspaceShellState: ObservableObject {
         pendingSelectionAfterInsertion = destination.sourceNodeID
         navigatorTab = .layers
         inspectorTab = .content
+        revealInspectorSection(.type)
         componentAnnouncement = "Editing the property on the original component. Linked copies use its default unless changed separately. Back to this copy restores your exact selection."
         announcementPoster.post(componentAnnouncement)
         return true
@@ -7045,6 +7504,122 @@ final class WorkspaceShellState: ObservableObject {
     @discardableResult
     func commitComponentText(_ edit: ComponentEdit, identity: DesignInspectorOperationIdentity) -> Bool {
         performComponentEdit(edit, draftIdentity: identity)
+    }
+
+    /// OD-141 (lane E2U, ADR-0168): which inner copy of a selected copy the
+    /// Inspector edits (`steps` empty = the copy itself). View state only
+    /// (ADR-0087): never saved or undone; a scope for another copy is ignored.
+    struct ComponentOverrideScope: Equatable, Sendable {
+        let instanceID: NodeID
+        let steps: [NodeID]
+    }
+    @Published var componentOverrideScope: ComponentOverrideScope?
+
+    func componentOverrideSteps(for instanceID: NodeID) -> [NodeID] {
+        guard let scope = componentOverrideScope, scope.instanceID == instanceID else { return [] }
+        return scope.steps
+    }
+
+    /// OD-141 (lane E2U): Layers › inner component row and the Inspector
+    /// breadcrumb. Selects the outer copy when needed (the inner copy is
+    /// virtual, ADR-0018) and opens its Properties at that inner copy.
+    func editInnerComponent(_ steps: [NodeID], of instanceID: NodeID) {
+        if selectionState.orderedIDs != [instanceID] { selectLayer(instanceID) }
+        componentOverrideScope = .init(instanceID: instanceID, steps: steps)
+        revealInspectorSection(.type)
+    }
+
+    // MARK: Lane E2U — per-instance Fill / Border & Corners / Shadow & Effects (ADR-0168 §B)
+
+    private var presentedComponentRootCache: (documentID: DocumentID, revision: UInt64, pageID: PageID,
+                                              instanceID: NodeID, root: DocumentNode?)?
+
+    /// The selected copy's outer element as the canvas shows it (variant and
+    /// this copy's appearance applied); cached per revision.
+    var presentedSelectedComponentRoot: DocumentNode? {
+        guard let instance = selectedComponent, let pageID = effectiveSelectedPageID else { return nil }
+        let document = authoringDocument
+        if let cache = presentedComponentRootCache, cache.documentID == document.id, cache.revision == document.revision,
+           cache.pageID == pageID, cache.instanceID == instance.id {
+            return cache.root
+        }
+        var root: DocumentNode?
+        if let page = document.pages.first(where: { $0.id == pageID }),
+           let resolved = try? ComponentGraphResolver.resolvedPage(page, in: document, breakpoint: .desktop) {
+            root = resolved.nodes.first { $0.id == instance.id }
+        }
+        presentedComponentRootCache = (document.id, document.revision, pageID, instance.id, root)
+        return root
+    }
+
+    /// The selected copy's definition root ("the original").
+    var selectedComponentDefinitionRoot: DocumentNode? {
+        guard let instance = selectedComponent, let id = CanonicalComponentReference.definitionID(for: instance),
+              let definition = componentDefinitions.first(where: { $0.id == id }),
+              let rootID = definition.rootNodeIDs.first else { return nil }
+        return definition.nodes.first { $0.id == rootID }
+    }
+
+    /// Why the selected copy's appearance can't be changed now, or nil.
+    var instanceAppearanceUnavailableReason: String? {
+        guard let instance = selectedComponent else { return "Select a component copy." }
+        guard transformValidationContext.isLifecycleAvailable else { return "Appearance editing is unavailable right now." }
+        guard variantEditingTarget == nil else { return "Finish editing the variant first." }
+        guard !instance.selectionBooleanProperty("locked"), !instance.selectionBooleanProperty("hidden") else {
+            return "Unlock and show this copy to change its appearance."
+        }
+        return nil
+    }
+
+    /// R11-F3 (lane E3U, E1 §B3): why the selected copy's `group` is read-only
+    /// because its original's outer element can't show it, or nil. Reset to
+    /// Original stays available so a stored, undrawn value can be cleared.
+    func instanceAppearanceGroupUnavailableReason(_ group: CanonicalInstanceAppearance.Group) -> String? {
+        guard let root = selectedComponentDefinitionRoot else { return nil }
+        return InstanceAppearanceAvailability.unsupportedReason(group, rootKind: root.kind)
+    }
+
+    /// One edit (`values` = the whole group as edited on the presented root)
+    /// or Reset to original (`values == nil`) of the selected copy's `group`;
+    /// one undo entry. Values equal to the original reset the group.
+    @discardableResult
+    func commitInstanceAppearance(_ group: CanonicalInstanceAppearance.Group, values: [String: PropertyValue]?) -> Bool {
+        if let reason = instanceAppearanceUnavailableReason {
+            componentAnnouncement = reason + " Nothing changed."
+            announcementPoster.post(componentAnnouncement)
+            return false
+        }
+        guard let instance = selectedComponent, let pageID = effectiveSelectedPageID else { return false }
+        let command: DocumentCommand?
+        if let values {
+            if let reason = instanceAppearanceGroupUnavailableReason(group) {
+                componentAnnouncement = reason + " Nothing changed."
+                announcementPoster.post(componentAnnouncement)
+                return false
+            }
+            guard let root = selectedComponentDefinitionRoot else { return false }
+            command = CanonicalInstanceAppearance.editCommand(group, values: values, definitionRoot: root,
+                                                              instance: instance, pageID: pageID)
+        } else {
+            command = CanonicalInstanceAppearance.resetCommand(group, instance: instance, pageID: pageID)
+        }
+        guard let command else {
+            componentAnnouncement = "No \(group.title.lowercased()) value changed"
+            announcementPoster.post(componentAnnouncement)
+            return true
+        }
+        do {
+            _ = try documentSession.execute(command)
+            scheduleScenePreparation()
+            componentAnnouncement = values == nil ? "\(group.title) uses the original again on this copy"
+                : "\(group.title) changed on this copy only"
+        } catch {
+            componentAnnouncement = error.localizedDescription
+            announcementPoster.post(componentAnnouncement)
+            return false
+        }
+        announcementPoster.post(componentAnnouncement)
+        return true
     }
     func commitComponentVisibility(_ edit: ComponentEdit, identity: DesignInspectorOperationIdentity) {
         performComponentEdit(edit, draftIdentity: identity)
@@ -7433,30 +8008,242 @@ final class WorkspaceShellState: ObservableObject {
         announcementPoster.post(componentAnnouncement)
     }
 
+    // MARK: ADR-0165 shared site header and footer (lane C3b, S4 steps 7-8)
+
+    /// The open Header & Footer confirmation or promote sheet (editor-only).
+    @Published var siteChromeSheet: SiteChromeSheetRequest?
+    /// The last mode-change result or refusal (shown in the sheets, announced).
+    @Published private(set) var siteChromeStatus = ""
+    /// D2: the one-time "N pages have the same header" hint; nil once dismissed.
+    @Published private(set) var siteChromeHint: SiteChromeHint?
+
+    /// The active page as the canvas shows it (shared Header/Footer spliced in).
+    private var activeDisplayedPage: DocumentPage? {
+        activeAuthoringPage.map { SiteChromeProjection.composed($0, in: authoringDocument) }
+    }
+
+    var siteChromeGraphID: PageID? { CanonicalSiteChrome.graph(in: authoringDocument)?.id }
+
+    /// The shared role of the first shared object in `ids` on the active page
+    /// (nil in Edit Site Header, while a component definition is open, or
+    /// when the page shows no shared object).
+    func sharedChromeRole(of ids: [NodeID]) -> PageFlowRole? {
+        guard editingComponentID == nil, !editingSiteChrome, !ids.isEmpty,
+              let page = activeAuthoringPage else { return nil }
+        let document = authoringDocument
+        guard CanonicalSiteChrome.graph(in: document) != nil else { return nil }
+        for id in ids {
+            if let role = EditingGraphResolver.sharedRole(of: id, on: page, in: document) { return role }
+        }
+        return nil
+    }
+
+    var selectedSharedChromeRole: PageFlowRole? { sharedChromeRole(of: selectionState.orderedIDs) }
+
+    func siteChromeUsageCount(_ role: PageFlowRole) -> Int {
+        CanonicalSiteChrome.usage(authoringDocument)[role]?.count ?? 0
+    }
+
+    /// "Site header · used on N pages · edits change every page" while shared objects are selected.
+    var siteChromeBannerText: String? {
+        guard let role = selectedSharedChromeRole else { return nil }
+        return EditingGraphResolver.bannerText(role, usedOn: siteChromeUsageCount(role))
+    }
+
+    private func sharedChromeDirectManipulationRefusal(_ ids: [NodeID]) -> String? {
+        guard let role = sharedChromeRole(of: ids) else { return nil }
+        return EditingGraphResolver.sharedDirectManipulationMessage(role, usedOn: siteChromeUsageCount(role))
+    }
+
+    /// Edit Site Header (D4 first slice): the site chrome graph becomes the
+    /// active page and its `role` section is selected; Done returns.
+    @discardableResult
+    func editSiteChrome(selecting role: PageFlowRole = .header) -> Bool {
+        guard editingComponentID == nil, let graphID = siteChromeGraphID,
+              prepareForWorkspaceAction(.context) else { return false }
+        if !editingSiteChrome {
+            siteChromeReturnPageID = effectiveSelectedPageID
+            editingSiteChrome = true
+        }
+        adoptSelectedPage(graphID)
+        let document = authoringDocument
+        let other: PageFlowRole = role == .footer ? .header : .footer
+        pendingSelectionAfterInsertion = (CanonicalSiteChrome.siteRoot(role, in: document)
+            ?? CanonicalSiteChrome.siteRoot(other, in: document))?.id
+        siteChromeStatus = "Editing the site header and footer. Changes update every page that uses them."
+        announcementPoster.post(siteChromeStatus)
+        return true
+    }
+
+    func exitSiteChromeEditing() {
+        guard editingSiteChrome, prepareForWorkspaceAction(.context) else { return }
+        let destination = siteChromeReturnPageID
+        editingSiteChrome = false
+        siteChromeReturnPageID = nil
+        pendingSelectionAfterInsertion = nil
+        if let destination, pages.contains(where: { $0.id == destination }) {
+            adoptSelectedPage(destination)
+        } else if let first = pages.first?.id {
+            adoptSelectedPage(first)
+        }
+        siteChromeStatus = "Returned to the page."
+        announcementPoster.post(siteChromeStatus)
+    }
+
+    /// One Header & Footer mode change (Make site, Use site, Detach, None,
+    /// Delete site) as ONE undoable transaction (ADR-0165). `revision` makes
+    /// a sheet opened at an older revision fail as stale instead of guessing.
+    @discardableResult
+    func performSiteChromeEdit(_ edit: SiteChromeEdit, revision: UInt64? = nil) -> Bool {
+        guard editingComponentID == nil, pageEditingIsAvailable,
+              prepareForWorkspaceAction(.context, requiresCleanEditors: true) else {
+            siteChromeStatus = "Finish the current edit, then try again. Nothing changed."
+            announcementPoster.post(siteChromeStatus)
+            return false
+        }
+        let document = authoringDocument
+        do {
+            let prepared = try SiteChromeCommandRegistry().prepare(edit, document: document,
+                                                                   revision: revision ?? document.revision)
+            pendingSelectionAfterInspectorEdit = selectionState
+            do { _ = try documentSession.execute(prepared.command) }
+            catch { pendingSelectionAfterInspectorEdit = nil; throw error }
+            let count = prepared.affectedPageIDs.count
+            siteChromeStatus = "\(prepared.title): \(count) \(count == 1 ? "page" : "pages") changed."
+            announcementPoster.post(siteChromeStatus)
+            return true
+        } catch {
+            siteChromeStatus = error.localizedDescription
+            announcementPoster.post(siteChromeStatus)
+            return false
+        }
+    }
+
+    /// A picker choice in Inspector › Page › Header & Footer.
+    /// Returns false when nothing was done or the choice was refused (R7-F14).
+    @discardableResult
+    func chooseSiteChromeMode(_ choice: SiteChromeModeChoice, role: PageFlowRole, pageID: PageID) -> Bool {
+        guard let page = authoringDocument.pages.first(where: { $0.id == pageID }) else { return false }
+        let document = authoringDocument
+        switch SiteChromeModeAction.resolve(from: CanonicalSiteChrome.mode(role, page: page, document: document),
+                                            to: choice, role: role, pageID: pageID,
+                                            hasSite: CanonicalSiteChrome.siteRoot(role, in: document) != nil) {
+        case .nothing: return false
+        case .perform(let edit): performSiteChromeEdit(edit)
+        case .confirm(let kind): presentSiteChromeSheet(kind)
+        case .refuse(let reason):
+            siteChromeStatus = reason
+            announcementPoster.post(siteChromeStatus)
+            return false
+        }
+        return true
+    }
+
+    func presentSiteChromeSheet(_ kind: SiteChromeSheetKind) {
+        guard editingComponentID == nil else { return }
+        let document = authoringDocument
+        siteChromeStatus = ""
+        var request = SiteChromeSheetRequest(kind: kind, documentID: document.id, revision: document.revision)
+        if case .promote(let role, let source) = kind {
+            request.promoteCandidates = SiteChromePromotePlan.candidates(role, source: source, document: document)
+            if CanonicalSiteChrome.siteRoot(role, in: document) != nil {
+                request.siteUsageCount = CanonicalSiteChrome.usage(document)[role]?.count ?? 0
+            }
+        }
+        siteChromeSheet = request
+    }
+
+    func dismissSiteChromeHint() {
+        guard let hint = siteChromeHint else { return }
+        UserDefaults.standard.set(true, forKey: SiteChromeHintPolicy.defaultsKey(hint.documentID))
+        siteChromeHint = nil
+    }
+
+    func reviewSiteChromeHint() {
+        guard let hint = siteChromeHint else { return }
+        dismissSiteChromeHint()
+        presentSiteChromeSheet(.promote(hint.role, from: hint.sourcePageID))
+    }
+
+    /// D2: computed once when a document opens (bounded; never in UI-test launches).
+    private func refreshSiteChromeHint(for document: CanonicalDocument) {
+        guard DebugTestComposition.current().boolValue(after: "-SiteForgeUITestMode") != true,
+              !UserDefaults.standard.bool(forKey: SiteChromeHintPolicy.defaultsKey(document.id)) else {
+            siteChromeHint = nil
+            return
+        }
+        siteChromeHint = SiteChromeHintPolicy.hint(for: document)
+    }
+
     // MARK: SF-0807 asset dependencies
 
-    /// Uses found for the current authoring document, per asset. The Assets
-    /// list asks for every row on each render; one scan per asset per
-    /// revision keeps large libraries responsive (SF-0807-007).
-    private var imageAssetReferenceCache: (key: String, references: [AssetID: [ImageAssetReference]])?
+    /// One reference index for the current authoring document. The Assets
+    /// list asks for every row on each render; building the index once per
+    /// revision and looking each asset up keeps large libraries responsive
+    /// (SF-0807-007), and Uses, Reveal Usage, Replace Asset Everywhere and
+    /// Delete all read the same uses, collection items included (SF-0807-003).
+    private var imageAssetReferenceCache: (key: String, index: ImageAssetReferenceIndex)?
 
-    /// Every use of an asset, for the Uses list (SF-0807-001/003).
-    func imageAssetReferences(_ assetID: AssetID) -> [ImageAssetReference] {
+    func imageAssetReferenceIndex() -> ImageAssetReferenceIndex {
         let document = authoringDocument
         // The authoring document of a variant has the project's identity and
         // revision, so the open definition and variant are part of the key.
         let key = "\(document.id):\(document.revision):\(editingComponentID?.description ?? "-"):\(String(describing: variantEditingTarget))"
-        if imageAssetReferenceCache?.key != key { imageAssetReferenceCache = (key, [:]) }
-        if let cached = imageAssetReferenceCache?.references[assetID] { return cached }
-        let references = ImageAssetReference.references(to: assetID, in: document)
-        imageAssetReferenceCache?.references[assetID] = references
-        return references
+        if let cache = imageAssetReferenceCache, cache.key == key { return cache.index }
+        let index = ImageAssetReferenceIndex(document: document)
+        imageAssetReferenceCache = (key, index)
+        return index
+    }
+
+    /// Every use of an asset, for the Uses list (SF-0807-001/003).
+    func imageAssetReferences(_ assetID: AssetID) -> [ImageAssetReference] {
+        imageAssetReferenceIndex().references(to: assetID)
+    }
+
+    /// The Uses menu title of one use; a collection item use names its
+    /// collection and item, so two item uses can be told apart.
+    func imageAssetReferenceTitle(_ reference: ImageAssetReference) -> String {
+        // OD-080 part A (lane E2U): a field default is a use without an item.
+        if reference.kind == .collectionItem, reference.itemID == nil, let collectionID = reference.collectionID,
+           let collection = documentSession.document.collections.first(where: { $0.id == collectionID }) {
+            return "\(reference.kind.rawValue): \(collection.name) \u{203A} field default"
+        }
+        guard reference.kind == .collectionItem, let collectionID = reference.collectionID, let itemID = reference.itemID,
+              let collection = documentSession.document.collections.first(where: { $0.id == collectionID }),
+              let item = collection.items.first(where: { $0.id == itemID }) else { return reference.kind.rawValue }
+        return "\(reference.kind.rawValue): \(collection.name) › \(CollectionEditing.displayTitle(item, in: collection))"
+    }
+
+    /// OD-035: opens Collections on the item whose image field uses the asset.
+    private func revealCollectionItemImageUse(_ reference: ImageAssetReference) {
+        // OD-080 part A (lane E2U): a field default (no item) opens the Fields pane.
+        if reference.itemID == nil, let collectionID = reference.collectionID,
+           documentSession.document.collections.contains(where: { $0.id == collectionID }) {
+            presentCollectionsEditor(revealing: (collectionID: collectionID, itemID: nil))
+            guard isCollectionsEditorPresented else { return }
+            collectionsEditorRevealPane = .fields
+            lastAssetAnnouncement = "Opened the collection's fields; a field default uses this image."
+            announcementPoster.post(lastAssetAnnouncement)
+            return
+        }
+        guard let collectionID = reference.collectionID, let itemID = reference.itemID,
+              documentSession.document.collections.contains(where: { collection in
+                  collection.id == collectionID && collection.items.contains { $0.id == itemID }
+              }) else {
+            lastAssetAnnouncement = "This use no longer exists."
+            announcementPoster.post(lastAssetAnnouncement); return
+        }
+        presentCollectionsEditor(revealing: (collectionID: collectionID, itemID: itemID))
+        guard isCollectionsEditorPresented else { return }
+        lastAssetAnnouncement = "Opened the collection item that uses this image in Collections."
+        announcementPoster.post(lastAssetAnnouncement)
     }
 
     /// Reveals one specific use (Reveal Usage reveals the first).
     func revealImageAssetReference(_ reference: ImageAssetReference) {
         guard prepareForWorkspaceAction(.context) else { return }
         if reference.kind == .favicon || reference.kind == .socialImage { presentWebsiteSettings(); return }
+        if reference.kind == .collectionItem { revealCollectionItemImageUse(reference); return }
         guard let pageID = reference.pageID, let nodeID = reference.nodeID,
               let page = authoringDocument.pages.first(where: { $0.id == pageID }),
               page.nodes.contains(where: { $0.id == nodeID }) else {
@@ -7572,6 +8359,14 @@ final class WorkspaceShellState: ObservableObject {
 
     var valueTraceSettings: [ValueTraceSetting] { valueTraceNode.map(ValueTraceSetting.applicable(to:)) ?? [] }
 
+    /// OD-157 (lane F2): on a page with page flow a container's opacity fades
+    /// it together with its contents, as one group (canvas and export agree).
+    var valueTraceOpacityAppliesToContents: Bool {
+        guard let node = valueTraceNode, !node.childIDs.isEmpty, let pageID = effectiveSelectedPageID,
+              let page = authoringDocument.pages.first(where: { $0.id == pageID }) else { return false }
+        return CanvasGroupOpacityPlan.groupsOpacity(page)
+    }
+
     /// SF-0704-002: removes the winning value so the next source shows.
     @discardableResult
     func clearWinningValue(_ setting: ValueTraceSetting) -> Bool {
@@ -7622,8 +8417,10 @@ final class WorkspaceShellState: ObservableObject {
             valueTraceAnnouncement = selectionState.primaryID == containerID
                 ? "Selected the container this rule queries." : "The container is unavailable for selection."
         case .linkedStyle(_, let name):
+            // R5-F6 (lane F2): reusable styles live in Properties › Styles & States.
             _ = selectInspectorTab(.design)
-            valueTraceAnnouncement = "\(name) is listed under Reusable Styles in Design."
+            revealInspectorSection(.stylesStates)
+            valueTraceAnnouncement = "\(name) is listed in Properties › Styles & States."
         case .containerQuery(_, nil):
             valueTraceAnnouncement = "This rule has no container above it, so it never applies."
         case .defaultValue, .desktop, .local, .fluid, .layout:
@@ -7785,7 +8582,8 @@ final class WorkspaceShellState: ObservableObject {
     var containerQueryEvaluation: ContainerQueryEvaluation {
         let document = authoringDocument
         guard let pageID = effectiveSelectedPageID,
-              let page = document.pages.first(where: { $0.id == pageID }) else { return .empty }
+              let page = document.pages.first(where: { $0.id == pageID })
+                  .map({ SiteChromeProjection.composed($0, in: document) }) else { return .empty }
         let breakpoint = viewportPreset.responsiveBreakpoint
         let key = "\(document.id):\(document.revision):\(pageID):\(breakpoint.id):\(viewportLayoutWidth)"
         if let cache = containerQueryCache, cache.key == key { return cache.evaluation }
@@ -8026,6 +8824,11 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     func completeQuickOpenDismissal() {
+        // ADR-0166: a registry command chosen in Quick Open runs once the sheet has closed.
+        if let pending = pendingQuickOpenCommand {
+            pendingQuickOpenCommand = nil
+            if authoringDocument.id == pending.documentID { WorkspaceCommandRegistry.perform(pending.id, in: self) }
+        }
         guard let expectedDocumentID = pendingQuickOpenPageCreationDocumentID else { return }
         pendingQuickOpenPageCreationDocumentID = nil
         guard authoringDocument.id == expectedDocumentID,
@@ -8162,6 +8965,7 @@ final class WorkspaceShellState: ObservableObject {
         if let editingComponentID, componentDefinitions.contains(where: { $0.id == editingComponentID }) {
             return editingComponentID
         }
+        if editingSiteChrome, let graph = CanonicalSiteChrome.graph(in: authoringDocument) { return graph.id }
         guard let selectedPageID, pages.contains(where: { $0.id == selectedPageID }) else {
             return pages.first?.id
         }
@@ -8177,7 +8981,14 @@ final class WorkspaceShellState: ObservableObject {
     /// already completed it; do not ask old SwiftUI fields to commit again
     /// after the active graph has changed.
     private func adoptSelectedPage(_ pageID: PageID) {
-        guard pages.contains(where: { $0.id == pageID }) || editingComponentID == pageID else { return }
+        let siteChromeGraphID = editingSiteChrome ? CanonicalSiteChrome.graph(in: authoringDocument)?.id : nil
+        guard pages.contains(where: { $0.id == pageID }) || editingComponentID == pageID
+                || (siteChromeGraphID != nil && siteChromeGraphID == pageID) else { return }
+        // Choosing a website page ends Edit Site Header.
+        if editingSiteChrome, siteChromeGraphID != pageID {
+            editingSiteChrome = false
+            siteChromeReturnPageID = nil
+        }
         cancelDragDrop()
         cancelInsertion(resetTool: true)
         cancelTransform()
@@ -8343,13 +9154,10 @@ final class WorkspaceShellState: ObservableObject {
 
     var layerTargets: [SelectionTargetSnapshot] {
         guard let scene = selectionScene else { return [] }
-        return scene.targets
-            .filter { $0.pageID == scene.activePageID && $0.isAvailable }
-            .sorted {
-                $0.paintOrder == $1.paintOrder
-                    ? $0.id.description < $1.id.description
-                    : $0.paintOrder < $1.paintOrder
-            }
+        // Lane C2 (S1 §1.6): same filter and paint-order sort as before
+        // (NavigatorOutlineIndex.layerOrder), computed once per selection scene
+        // instead of on every access (NavigatorView read it several times per body).
+        return navigatorOutline.layerTargets(for: scene)
     }
 
     var isCurrentPageGenuinelyEmpty: Bool {
@@ -8439,7 +9247,7 @@ final class WorkspaceShellState: ObservableObject {
         // Negative/off-top content cannot be exposed by inventing page origin.
         if selectionOutsideActiveArtboard {
             guard object.frame.maxX > 0, object.frame.maxY > 0 else {
-                lastViewportAnnouncement = "Selection is before the artboard origin. Inspect X/Y in Layout to place it on the page."
+                lastViewportAnnouncement = "Selection is before the artboard origin. Inspect X/Y in Properties › Position & Size to place it on the page."
                 announcementPoster.post(lastViewportAnnouncement)
                 return
             }
@@ -8983,7 +9791,12 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     var hasContainerLayoutSelection: Bool {
-        selectedCanonicalNodes.contains { [.section, .stack, .grid].contains($0.kind) }
+        // OD-167 (lane E2U): content boxes (Frames) edit their one Inner
+        // spacing value in the same Layout field.
+        selectedCanonicalNodes.contains {
+            [.section, .stack, .grid].contains($0.kind)
+                || ContainerLayoutCommandRegistry.usesContentBoxInnerSpacing(.padding, node: $0)
+        }
     }
 
     /// Operation feedback belongs to the exact selection and breakpoint that
@@ -9169,6 +9982,10 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     func containerLayoutResponsiveSource(for field: ContainerLayoutField) -> String? {
+        // OD-167 (lane E2U): a content box has one Inner spacing at every screen size.
+        if selectedCanonicalNodes.contains(where: { ContainerLayoutCommandRegistry.usesContentBoxInnerSpacing(field, node: $0) }) {
+            return CanonicalInnerSpacing.oneValueNote
+        }
         let values = selectedCanonicalNodes.filter { ContainerLayoutCommandRegistry.supports(field, kind: $0.kind) }
             .compactMap { ResponsiveContainerLayoutResolver.value(for: field, node: $0,
                 breakpoint: viewportPreset.responsiveBreakpoint,
@@ -9188,6 +10005,7 @@ final class WorkspaceShellState: ObservableObject {
         guard let target else { return false }
         return selectedCanonicalNodes.contains {
             ContainerLayoutCommandRegistry.supports(field, kind: $0.kind)
+                && !ContainerLayoutCommandRegistry.usesContentBoxInnerSpacing(field, node: $0)
                 && CanonicalFluidValueCodec.value(for: target, node: $0) != nil
         }
     }
@@ -9414,6 +10232,181 @@ final class WorkspaceShellState: ObservableObject {
         }
     }
 
+    /// Lane C4 (owner 2026-12-01 3:14 PM EST): Rename / Lock / Unlock from the
+    /// layer context menu and the Inspector. One history entry; a refusal is
+    /// announced and changes nothing. `pageID` defaults to the effective page; a
+    /// shared site header/footer object resolves to its graph in the registry.
+    @discardableResult
+    func commitLayerEdit(_ edit: LayerEdit, pageID: PageID? = nil) -> Bool {
+        guard let pageID = pageID ?? effectiveSelectedPageID else {
+            lastLayerEditAnnouncement = LayerEditError.missingPage.localizedDescription
+            announcementPoster.post(lastLayerEditAnnouncement)
+            return false
+        }
+        do {
+            let prepared = try LayerCommandRegistry().prepare(edit, pageID: pageID, in: authoringDocument)
+            _ = try documentSession.execute(prepared.command)
+            lastLayerEditAnnouncement = prepared.announcement
+        } catch {
+            lastLayerEditAnnouncement = error.localizedDescription
+            announcementPoster.post(lastLayerEditAnnouncement)
+            return false
+        }
+        announcementPoster.post(lastLayerEditAnnouncement)
+        return true
+    }
+
+    // MARK: Lane E1U (ADR-0166 / OD-166): workspace command hooks
+
+    /// Rename… (Layers/Pages rows, canvas, Selection menu, Quick Open); the
+    /// sheet is hosted by `LayerRenameSheetHost`. Editor state only.
+    @Published var layerRenameRequest: LayerRenameRequest?
+    /// A registry command chosen in Quick Open; it runs after the sheet closes.
+    private var pendingQuickOpenCommand: (id: WorkspaceCommandID, documentID: DocumentID)?
+
+    /// The one selected object as the Layers list shows it (name, owning page).
+    var renamableSelectionTarget: SelectionTargetSnapshot? {
+        guard selectionState.count == 1, let id = selectionState.primaryID else { return nil }
+        return layerTargets.first { $0.id == id }
+    }
+
+    /// C4's refusal (navigation links, page structure, instances, shared
+    /// content from a page that does not use it) or "select one object".
+    func layerRenameAvailability(_ target: SelectionTargetSnapshot? = nil) -> CommandAvailability {
+        guard let target = target ?? renamableSelectionTarget else {
+            return .disabled(reason: "Select one object to rename it.")
+        }
+        if let refusal = LayerCommandRegistry.renameRefusal(nodeID: target.id, pageID: target.pageID, in: authoringDocument) {
+            return .disabled(reason: refusal)
+        }
+        return .enabled
+    }
+
+    /// Opens the Rename Layer sheet; a refusal is announced and nothing opens.
+    @discardableResult
+    func requestLayerRename(_ target: SelectionTargetSnapshot? = nil) -> Bool {
+        let availability = layerRenameAvailability(target)
+        guard let target = target ?? renamableSelectionTarget, availability.isEnabled else {
+            lastLayerEditAnnouncement = availability.disabledReason ?? "Select one object to rename it."
+            announcementPoster.post(lastLayerEditAnnouncement)
+            return false
+        }
+        lastLayerEditAnnouncement = ""
+        layerRenameRequest = LayerRenameRequest(nodeID: target.id, pageID: target.pageID, currentName: target.name)
+        return true
+    }
+
+    /// The selected objects in selection order as the Layers list shows them.
+    private var selectedLayerTargets: [SelectionTargetSnapshot] {
+        let byID = Dictionary(layerTargets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return selectionState.orderedIDs.compactMap { byID[$0] }
+    }
+
+    /// Every selected object is locked (the Lock command then reads Unlock).
+    var selectionIsLocked: Bool {
+        let targets = selectedLayerTargets
+        return !targets.isEmpty && targets.allSatisfy(\.isLocked)
+    }
+
+    func layerLockAvailability() -> CommandAvailability {
+        let targets = selectedLayerTargets
+        guard let pageID = targets.first?.pageID else { return .disabled(reason: "Select an object to lock it.") }
+        let locked = !targets.allSatisfy(\.isLocked)
+        if let refusal = LayerCommandRegistry.lockRefusal(nodeIDs: targets.map(\.id), locked: locked,
+                                                          pageID: pageID, in: authoringDocument) {
+            return .disabled(reason: refusal)
+        }
+        return .enabled
+    }
+
+    /// Lock, or Unlock when every selected object is locked (one history entry).
+    @discardableResult
+    func toggleSelectionLock() -> Bool {
+        let targets = selectedLayerTargets
+        guard let pageID = targets.first?.pageID else { return false }
+        return commitLayerEdit(.setLocked(targets.map(\.id), locked: !targets.allSatisfy(\.isLocked)), pageID: pageID)
+    }
+
+    func selectParentAvailability() -> CommandAvailability {
+        guard selectionState.count == 1, let id = selectionState.primaryID else {
+            return .disabled(reason: "Select one object first.")
+        }
+        return navigatorOutlineIndex.row(id)?.outlineParentID == nil
+            ? .disabled(reason: "This object is not inside another object.") : .enabled
+    }
+
+    @discardableResult
+    func selectParentOfSelection() -> Bool {
+        guard selectionState.count == 1, let id = selectionState.primaryID,
+              let parentID = navigatorOutlineIndex.row(id)?.outlineParentID else { return false }
+        selectLayer(parentID)
+        return true
+    }
+
+    /// Quick Open queues a command and closes; `completeQuickOpenDismissal` runs it.
+    func queueQuickOpenCommand(_ id: WorkspaceCommandID) -> Bool {
+        guard WorkspaceCommandRegistry.availability(id, in: self).isEnabled else { return false }
+        pendingQuickOpenCommand = (id: id, documentID: authoringDocument.id)
+        return true
+    }
+
+    /// Page › Header/Footer commands (ADR-0165): availability from the page's
+    /// current mode; the edits go through `chooseSiteChromeMode` / the sheets.
+    func siteChromeCommandAvailability(_ action: WorkspaceSiteChromeAction, role: PageFlowRole) -> CommandAvailability {
+        guard pageEditingIsAvailable, !editingSiteChrome else {
+            return .disabled(reason: "Finish editing the component or the site header and footer first.")
+        }
+        guard let pageID = effectiveSelectedPageID, let page = pages.first(where: { $0.id == pageID }) else {
+            return .disabled(reason: "Choose a page first.")
+        }
+        let document = authoringDocument
+        let noun = role == .footer ? "footer" : "header"
+        let current = SiteChromeModeChoice(CanonicalSiteChrome.mode(role, page: page, document: document))
+        let hasSite = CanonicalSiteChrome.siteRoot(role, in: document) != nil
+        switch action {
+        case .make:
+            return current == .thisPageOnly ? .enabled : .disabled(reason: "This page has no \(noun) of its own to share.")
+        case .use:
+            if current == .site { return .disabled(reason: "This page already uses the site \(noun).") }
+            return hasSite ? .enabled : .disabled(reason: "There is no site \(noun) yet. Make this page's \(noun) the site \(noun) first.")
+        case .detach:
+            return current == .site ? .enabled : .disabled(reason: "This page does not use the site \(noun).")
+        case .removeFromPage:
+            return current == .none ? .disabled(reason: "This page already has no \(noun).") : .enabled
+        case .delete:
+            return hasSite ? .enabled : .disabled(reason: "There is no site \(noun).")
+        }
+    }
+
+    @discardableResult
+    func performSiteChromeCommand(_ action: WorkspaceSiteChromeAction, role: PageFlowRole) -> Bool {
+        guard siteChromeCommandAvailability(action, role: role).isEnabled, let pageID = effectiveSelectedPageID else { return false }
+        switch action {
+        case .make: presentSiteChromeSheet(.promote(role, from: pageID))
+        // R7-F14 (lane F2): a refused choice (announced, nothing changed) is not a success.
+        case .use: return chooseSiteChromeMode(.site, role: role, pageID: pageID)
+        case .detach: return chooseSiteChromeMode(.thisPageOnly, role: role, pageID: pageID)
+        case .removeFromPage: return chooseSiteChromeMode(.none, role: role, pageID: pageID)
+        case .delete: presentSiteChromeSheet(.removeSite(role))
+        }
+        return true
+    }
+
+    /// LANE-PD-C3b remaining work: a selection that mixes shared site header/
+    /// footer objects with objects of this page only can't take one property
+    /// edit (the shared part changes every page). Shown in the canvas banner.
+    var mixedSiteChromeSelectionMessage: String? {
+        guard selectionState.count > 1, let role = sharedChromeRole(of: selectionState.orderedIDs),
+              let page = activeAuthoringPage else { return nil }
+        let document = authoringDocument
+        guard selectionState.orderedIDs.contains(where: {
+            EditingGraphResolver.sharedRole(of: $0, on: page, in: document) == nil
+        }) else { return nil }
+        let noun = role == .footer ? "footer" : "header"
+        return "This selection mixes the site \(noun), shared by every page that uses it, with objects on this page only. "
+            + "Select them separately to change their properties. Nothing changed."
+    }
+
     private func recordResponsiveVisibilityDiagnostic(
         _ command: ResponsiveVisibilityCommand,
         started: UInt64,
@@ -9433,7 +10426,9 @@ final class WorkspaceShellState: ObservableObject {
     // Read-only projection shared with native Inspector groups, never a write path.
     var selectedCanonicalNodes: [DocumentNode] {
         guard let pageID = effectiveSelectedPageID,
-              let page = authoringDocument.pages.first(where: { $0.id == pageID }) else { return [] }
+              let stored = authoringDocument.pages.first(where: { $0.id == pageID }) else { return [] }
+        // ADR-0165: shared site Header/Footer objects are read from the composed page.
+        let page = SiteChromeProjection.composed(stored, in: authoringDocument)
         return selectionState.orderedIDs.compactMap { id in page.nodes.first(where: { $0.id == id }) }
     }
 
@@ -9555,7 +10550,7 @@ final class WorkspaceShellState: ObservableObject {
             return .mixed(applicableCount: applicable.count, skippedCount: nodes.count - applicable.count)
         }
         let origin: PropertyOrigin = applicable.contains { node in
-            node.properties.contains { $0.key.rawValue.hasPrefix(DesignBoxStyleCommandRegistry.namespace)
+            node.properties.contains { DesignBoxStyleCommandRegistry.isBoxAppearanceKey($0.key.rawValue)
                 || $0.key.rawValue.hasPrefix(LocalColorTokenBinding.prefix) }
         } ? .authored : .defaulted
         return .single(first, origin)
@@ -10489,6 +11484,11 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     func geometryInspectorAvailability(for field: GeometryInspectorField) -> TransformAvailability {
+        // Owner 2026-12-01 2:18 PM (lane C1): X/Y of an object its container
+        // lays out would write layout.x/y the layout ignores.
+        if field == .x || field == .y, geometryPositionIsContainerLaidOut {
+            return .disabled(Self.containerLaidOutMoveExplanation)
+        }
         guard let plan = canvasRenderPlan,
               let pageID = effectiveSelectedPageID,
               !selectionState.isEmpty else {
@@ -10532,6 +11532,12 @@ final class WorkspaceShellState: ObservableObject {
         draftScope: LayoutInspectorDraftScope? = nil,
         relativeDelta: Double? = nil
     ) -> Bool {
+        // Owner 2026-12-01 2:18 PM (lane C1): refused, announced, nothing written.
+        if field == .x || field == .y, geometryPositionIsContainerLaidOut {
+            lastGeometryInspectorAnnouncement = Self.containerLaidOutMoveExplanation
+            announcementPoster.post(lastGeometryInspectorAnnouncement)
+            return false
+        }
         if let draftScope, draftScope != layoutInspectorDraftScope || !layoutInspectorHasCurrentScene {
             geometryInspectorFailure = draftScope == layoutInspectorDraftScope ? .staleRenderer : .selectionMismatch
             lastGeometryInspectorAnnouncement = draftScope == layoutInspectorDraftScope
@@ -10729,7 +11735,11 @@ final class WorkspaceShellState: ObservableObject {
         }
         guard selectedTool == .select, let plan = canvasRenderPlan, let scene = selectionScene,
               plan.identity == scene.identity else { return false }
-        let eligible = Set(scene.orderedSelectableTargets.map(\.id))
+        // Owner 2026-12-01 11:58 (U4): a plain click passes through a Header's or
+        // Footer's structural row; the click then selects the Header/Footer on
+        // mouse-up (commitCanvasSelectionMarquee). Shift/Command are unchanged.
+        let passThrough: Set<NodeID> = modifier == .replace ? canvasClickThroughChromeRowIDs : []
+        let eligible = Set(scene.orderedSelectableTargets.map(\.id)).subtracting(passThrough)
         if let id = CanvasRendererCore().hitTest(point, in: plan, eligibleIDs: eligible) {
             let command: SelectionCommandName = switch modifier {
             case .replace: .replace
@@ -10750,6 +11760,7 @@ final class WorkspaceShellState: ObservableObject {
     }
 
     func updateCanvasSelectionMarquee(to point: WorldPoint) {
+        explainRefusedPointerDrag(to: point)
         guard var draft = selectionMarqueeDraft, let scene = selectionScene,
               draft.identity == scene.identity else { cancelCanvasSelectionMarquee(); return }
         draft.current = point
@@ -10761,9 +11772,47 @@ final class WorkspaceShellState: ObservableObject {
                                               candidateCount: count)
     }
 
+    /// Owner decision 2026-12-01 11:58 (U4): a Header's or Footer's managed
+    /// Content row and automatic Navigation stack (`CanonicalPageChrome.ownsFrame`)
+    /// are structure, not objects to click: a plain canvas click passes through
+    /// them to their Header/Footer. Layers can still select them.
+    private var canvasClickThroughChromeRowIDs: Set<NodeID> {
+        // ADR-0165: a shared site Header/Footer is spliced into the displayed page.
+        guard let page = activeDisplayedPage else { return [] }
+        var rows = Set<NodeID>()
+        for owner in page.nodes where [PageFlowRole.header, .footer].contains(CanonicalPageFlow.role(owner)) {
+            if let content = CanonicalPageChrome.reference(CanonicalPageChrome.contentKey, on: owner) {
+                rows.insert(content)
+            }
+            if !CanonicalPageChrome.isCustom(owner),
+               let navigation = CanonicalPageChrome.reference(CanonicalPageChrome.navigationKey, on: owner) {
+                rows.insert(navigation)
+            }
+        }
+        return rows
+    }
+
     func commitCanvasSelectionMarquee() {
         guard let draft = selectionMarqueeDraft, let scene = selectionScene else {
             cancelCanvasSelectionMarquee(); return
+        }
+        // Lane PBM / U4 (SF-0402-002/003): a click (no drag) that missed every
+        // object of a drilled-in container selects the enclosing object under the
+        // pointer, so a Header/Footer/Section/Frame's empty area selects it. It
+        // never climbs past the isolation root. Shift/Command clicks, real
+        // marquee drags and page-level clicks are unchanged.
+        let clickSlop = 2 / viewportState.zoom.value
+        if draft.modifier == .replace, draft.identity == scene.identity,
+           draft.frame.size.width <= clickSlop, draft.frame.size.height <= clickSlop,
+           let plan = canvasRenderPlan, plan.identity == scene.identity,
+           let id = scene.enclosingHit(ceiling: isolationRootID, passThrough: canvasClickThroughChromeRowIDs, hit: { eligible in
+               CanvasRendererCore().hitTest(draft.start, in: plan, eligibleIDs: eligible)
+           }) {
+            selectionMarqueeDraft = nil
+            selectionMarqueePresentation = nil
+            adoptSelectionScope(for: id)
+            performSelectionCommand(.replace, targetID: id, provenance: .pointer)
+            return
         }
         let prior = selectionState
         let start = DispatchTime.now().uptimeNanoseconds
@@ -10825,7 +11874,8 @@ final class WorkspaceShellState: ObservableObject {
             text: draft.text,
             selection: draft.selection,
             frame: frame,
-            typography: renderObject?.typography
+            typography: renderObject?.typography,
+            baseDirection: canvasDefaultReadsRightToLeft ? .rightToLeft : .natural
         )
     }
 
@@ -10871,12 +11921,15 @@ final class WorkspaceShellState: ObservableObject {
             announcementPoster.post(lastTextEditingAnnouncement)
             return false
         }
-        // ADR-0087: the mirrored default layout is not where the editor places text.
-        if canvasMirrorsRightToLeft {
-            lastTextEditingAnnouncement = SiteRightToLeftCanvasLayout.defaultMirrorRefusal
+        // ADR-0165 (D4 first slice): shared text is edited in Edit Site Header.
+        if let refusal = sharedChromeDirectManipulationRefusal([nodeID]) {
+            lastTextEditingAnnouncement = refusal
             announcementPoster.post(lastTextEditingAnnouncement)
             return false
         }
+        // OD-090 part 1b (D-090-c A): text is edited on the mirrored default too;
+        // the editor sits at the drawn frame with the exported alignment and the
+        // default language's base direction (`textEditingPresentation`).
         if textEditingSession.isActive {
             guard textEditingSession.draft?.activation.identity.nodeID != nodeID else {
                 return true
@@ -11379,16 +12432,32 @@ final class WorkspaceShellState: ObservableObject {
         case .previewing(let value), .committing(let value): value
         default: nil
         }
+        let page = activeAuthoringPage
+        // U2: selectedCanonicalNodes composes the site chrome projection on every
+        // read; read it once per overlay pass, not once per handle.
+        let selectedNodes = selectedCanonicalNodes
+        // U6 (owner 2026-12-01 12:52): a child its container places keeps only
+        // the handles that layout honors. Handles exist for one selection only.
+        let laidOutIDs: Set<NodeID> = selectionState.count == 1 ? Set(page.map { page in
+            selectedNodes.filter { containerLaysOutPosition(of: $0, in: page) }.map(\.id)
+        } ?? []) : []
+        // OD-090 part 1b: on the mirrored canvas those handles are drawn on the left.
+        let honoredDrawnHandles = !laidOutIDs.isEmpty && (currentRightToLeftTransformMapping()?.sign ?? 1) < 0
+            ? Self.layoutHonoredHandles.map(RightToLeftTransformMapping.mirroredHorizontally) : Self.layoutHonoredHandles
         return TransformOverlayPlanner.overlays(
             selection: selectionState,
             renderPlan: plan,
             preview: preview,
             handleWorldSize: 8 / viewportState.zoom.value
         ).filter { overlay in
-            guard overlay.kind.hasPrefix("transform-handle-"), let node = selectedCanonicalNodes.first(where: { $0.id == overlay.objectID }) else { return true }
-            if let page = activeAuthoringPage, CanonicalPageChrome.ownsFrame(of: node, in: page) { return false }
-            guard CanonicalPageFlow.isManaged(node) else { return true }
+            guard overlay.kind.hasPrefix("transform-handle-"), let node = selectedNodes.first(where: { $0.id == overlay.objectID }) else { return true }
+            if let page, CanonicalPageChrome.ownsFrame(of: node, in: page) { return false }
+            guard CanonicalPageFlow.isManaged(node) else {
+                return !laidOutIDs.contains(node.id)
+                    || honoredDrawnHandles.contains { overlay.kind == "transform-handle-\($0.rawValue)" }
+            }
             return CanonicalPageFlow.role(node) != nil && overlay.kind == "transform-handle-bottom"
+                && !pageFlowHeightFitsContent(node)
         }
     }
 
@@ -11398,6 +12467,15 @@ final class WorkspaceShellState: ObservableObject {
               !selectionState.isEmpty else {
             return .disabled("Select a transformable object after the canvas is ready.")
         }
+        // Owner 2026-12-01 1:43 PM (lane PB2M): the menu nudges follow the
+        // pointer rule for an object its container lays out, so they are
+        // disabled with the same explanation.
+        if containerLayoutRefuses(operation) { return .disabled(Self.containerLaidOutMoveExplanation) }
+        // OD-090 part 1b: a mixed-direction selection can't move on the mirrored canvas.
+        if canvasRenderPlanMirrors, currentRightToLeftTransformMapping() == nil {
+            return .disabled(RightToLeftTransformMapping.mixedDirectionRefusal)
+        }
+        if let refusal = sharedChromeDirectManipulationRefusal(selectionState.orderedIDs) { return .disabled(refusal) }
         let identity = TransformOperationIdentity(
             sessionID: TransformSessionID(),
             documentID: authoringDocument.id,
@@ -11423,6 +12501,9 @@ final class WorkspaceShellState: ObservableObject {
 
     @discardableResult
     func beginPointerTransform(at point: WorldPoint) -> Bool {
+        // R16-F1 / R19-F2: every press starts with no pending or shown refusal.
+        refusedPointerPress = nil
+        if canvasPointerRefusal != nil { canvasPointerRefusal = nil }
         guard selectedTool == .select,
               let plan = canvasRenderPlan,
               let primaryID = selectionState.primaryID,
@@ -11433,38 +12514,90 @@ final class WorkspaceShellState: ObservableObject {
         // OD-038 part 4c (ADR-0086): every canvas press asks here first, so only
         // a press that would move or resize the selection is refused aloud; any
         // other press goes on to selection without an announcement.
-        if canvasMirrorsRightToLeft {
+        // OD-090 part 1b (lane E1U): the mirrored canvas maps pointer deltas to
+        // authored values; only a mixed-direction selection is refused, aloud
+        // only for a press that would move or resize it.
+        guard let rightToLeft = currentRightToLeftTransformMapping() else {
             let pressesSelection = TransformOverlayPlanner.hitHandle(at: point, frame: frame, worldRadius: radius) != nil
                 || (point.x >= frame.minX && point.x <= frame.maxX && point.y >= frame.minY && point.y <= frame.maxY)
-            if pressesSelection { _ = refuseMirroredCanvasTransform() }
+            if pressesSelection {
+                lastTransformAnnouncement = RightToLeftTransformMapping.mixedDirectionRefusal
+                announcementPoster.post(lastTransformAnnouncement)
+            }
             return false
         }
         if let node = selectedPageStructureNode, let role = CanonicalPageFlow.role(node), node.id == primaryID {
             guard let identity = componentTextDraftIdentity else { return false }
-            let resizing = TransformOverlayPlanner.hitHandle(at: point, frame: frame, worldRadius: radius) == .bottom
-            guard resizing || role == .body else {
-                lastTransformAnnouncement = "Header/Footer are page anchors. Edit Height; they cannot be freely moved."; return false
+            // Lane PBM / U3: a page-flow Section resizes from its bottom handle
+            // only. Test that handle directly: on a short Section the top handle
+            // is also within the radius, wins the first-match test and would
+            // start a reorder instead.
+            let nearBottomHandle = abs(point.x - (frame.minX + frame.maxX) / 2) <= radius
+                && abs(point.y - frame.maxY) <= radius
+            // Owner 2026-12-01 12:52 (U3): a height that fits its content at
+            // Desktop has no handle; a press there says why.
+            let fitsContent = nearBottomHandle && pageFlowHeightFitsContent(node)
+            let resizing = nearBottomHandle && !fitsContent
+            // R18-F2 / ADR-0165 (D4 first slice) / U3: a shared Header/Footer is
+            // resized in Edit Site Header. A press on its handle is refused aloud
+            // instead of starting a gesture that can't find the node on this page.
+            if resizing, let refusal = sharedChromeDirectManipulationRefusal([node.id]) {
+                lastTransformAnnouncement = refusal
+                canvasPointerRefusal = refusal
+                announcementPoster.post(refusal)
+                return false
+            }
+            // Lane PBM / U4 (SF-0402-002, SF-0403-002): a selected body Section is
+            // dragged only from its own frame. A press anywhere else goes on to
+            // selection, so another Section or a Header/Footer can be clicked.
+            let pressesFrame = point.x >= frame.minX && point.x <= frame.maxX
+                && point.y >= frame.minY && point.y <= frame.maxY
+            guard resizing || (role == .body && pressesFrame) else {
+                // R16-F1 / R19-F2: explained once this press drags (explainRefusedPointerDrag).
+                if fitsContent {
+                    refusedPointerPress = (start: point, explanation: Self.pageFlowFitsContentExplanation(role))
+                } else if role != .body, pressesFrame {
+                    refusedPointerPress = (start: point,
+                        explanation: "Header/Footer are page anchors. Edit Height; they cannot be freely moved.")
+                }
+                return false
             }
             guard !resizing || layoutInspectorHasCurrentScene else { return false }
-            pageFlowGesture = .init(nodeID: node.id, identity: identity, frame: frame,
+            var gesture = PageFlowGesture(nodeID: node.id, identity: identity, frame: frame,
                 heightScope: resizing ? layoutInspectorDraftScope : nil,
                 target: resizing ? frame.size.height : frame.minY + frame.size.height / 2)
+            if resizing, let page = activeAuthoringPage,
+               let minimum = CanonicalPageFlow.minimumHeight(for: node, in: page, editing: layoutInspectorDraftScope.breakpoint) {
+                // Never above the current height: a drag never grows a value it
+                // cannot shrink back.
+                gesture.minimumHeight = max(1, min(frame.size.height, minimum))
+            }
+            pageFlowGesture = gesture
             return true
         }
         if selectedCanonicalNodes.contains(where: CanonicalPageFlow.isNavigationLink) { return false }
+        // U6 (owner 2026-12-01 12:52): a container places these children, so
+        // only their width/height handles apply and a move is refused.
+        let laidOut = activeAuthoringPage.map { page in
+            selectedCanonicalNodes.contains { containerLaysOutPosition(of: $0, in: page) }
+        } ?? false
         let operation: TransformOperation
-        if let handle = TransformOverlayPlanner.hitHandle(
-            at: point,
-            frame: frame,
-            worldRadius: radius
-        ) {
+        if let drawnHandle = laidOut
+            ? Self.layoutHonoredHandle(at: point, frame: frame, worldRadius: radius, mirrored: rightToLeft.sign < 0)
+            : TransformOverlayPlanner.hitHandle(at: point, frame: frame, worldRadius: radius) {
+            // OD-090 part 1b: the drawn handle becomes the authored one (left <-> right for -1).
             operation = .resize(
-                handle: handle,
+                handle: rightToLeft.handle(drawnHandle),
                 delta: WorldVector(dx: 0, dy: 0),
                 constraint: .none
             )
         } else if point.x >= frame.minX, point.x <= frame.maxX,
                   point.y >= frame.minY, point.y <= frame.maxY {
+            guard !laidOut else {
+                // R16-F1 / R19-F2: explained once this press drags (explainRefusedPointerDrag).
+                refusedPointerPress = (start: point, explanation: Self.containerLaidOutMoveExplanation)
+                return false
+            }
             operation = .move(
                 delta: WorldVector(dx: 0, dy: 0),
                 constraint: .none
@@ -11484,16 +12617,24 @@ final class WorkspaceShellState: ObservableObject {
            let node = page.nodes.first(where: { $0.id == gesture.nodeID }) {
             guard delta.dy.isFinite else { return }
             if gesture.resizesHeight {
-                gesture.target = max(1, min(LayoutPolicy.maximumDimension, gesture.frame.size.height + delta.dy))
-                pageFlowMarker = .init(origin: gesture.frame.origin, size: .init(width: gesture.frame.size.width, height: gesture.target))
+                let requested = gesture.frame.size.height + delta.dy
+                gesture.target = max(gesture.minimumHeight, min(LayoutPolicy.maximumDimension, requested))
+                gesture.reachedMinimum = requested < gesture.minimumHeight
+                // Lane PBM / U3 (SF-0404-007): publish only a changed preview. A drag
+                // held at the floor (or a repeated tick) no longer republishes the
+                // shell state, which re-renders the Inspector and every canvas input.
+                let marker = WorldRect(origin: gesture.frame.origin,
+                                       size: .init(width: gesture.frame.size.width, height: gesture.target))
+                if pageFlowMarker != marker { pageFlowMarker = marker }
             } else if case .node(let parentID) = node.parent, let parent = page.nodes.first(where: { $0.id == parentID }) {
                 gesture.target = gesture.frame.minY + gesture.frame.size.height / 2 + delta.dy
                 let index = CanonicalPageFlow.insertionIndex(role: .body, parent: parent, page: page, pointerY: gesture.target,
                     breakpoint: viewportPreset.responsiveBreakpoint, width: viewportState.contentBounds.size.width, excluding: node.id)
                 let boundary = CanonicalPageFlow.boundaryFrame(parent: parent, page: page, index: index,
                     breakpoint: viewportPreset.responsiveBreakpoint, width: viewportState.contentBounds.size.width, excluding: node.id)
-                pageFlowMarker = .init(origin: boundary.origin,
-                    size: .init(width: boundary.size.width, height: 3 / viewportState.zoom.value))
+                let marker = WorldRect(origin: boundary.origin,
+                                       size: .init(width: boundary.size.width, height: 3 / viewportState.zoom.value))
+                if pageFlowMarker != marker { pageFlowMarker = marker }
             }
             pageFlowGesture = gesture; return
         }
@@ -11501,13 +12642,15 @@ final class WorkspaceShellState: ObservableObject {
         let constraint: TransformAxisConstraint = constrainAxis
             ? (abs(delta.dx) >= abs(delta.dy) ? .horizontal : .vertical)
             : .none
+        // OD-090 part 1b: the pointer delta is on screen; the session's handle is authored.
+        let authoredDelta = rightToLeftTransformMapping?.vector(delta) ?? delta
         switch transformSession.phase {
         case .previewing(let preview):
             switch preview.operation {
             case .move:
-                operation = .move(delta: delta, constraint: constraint)
+                operation = .move(delta: authoredDelta, constraint: constraint)
             case .resize(let handle, _, _):
-                operation = .resize(handle: handle, delta: delta, constraint: constraint)
+                operation = .resize(handle: handle, delta: authoredDelta, constraint: constraint)
             }
         case .drafting:
             return
@@ -11521,13 +12664,64 @@ final class WorkspaceShellState: ObservableObject {
         )
     }
 
+    /// R16-F1 / R19-F2 (owner 2026-12-01 12:52, U3/U6; 1:43 PM "announced"): the
+    /// canvas reports a drag no gesture took (or a marquee drag). After a refused
+    /// press it shows and posts the refusal once, past the click slop.
+    func explainRefusedPointerDrag(to point: WorldPoint) {
+        guard let press = refusedPointerPress else { return }
+        let slop = 2 / viewportState.zoom.value
+        guard abs(point.x - press.start.x) > slop || abs(point.y - press.start.y) > slop else { return }
+        refusedPointerPress = nil
+        lastTransformAnnouncement = press.explanation
+        canvasPointerRefusal = press.explanation
+        announcementPoster.post(press.explanation)
+    }
+
+    /// The press ended: a refusal its drag never explained is dropped.
+    func endRefusedPointerPress() {
+        refusedPointerPress = nil
+    }
+
+    /// Lane PBM / U3 (SF-0404, SF-0606): why a Header/Footer height drag stopped.
+    private func announcePageFlowMinimumHeight(_ nodeID: NodeID, scope: LayoutInspectorDraftScope) {
+        guard let page = activeAuthoringPage, let node = page.nodes.first(where: { $0.id == nodeID }),
+              let minimum = CanonicalPageFlow.minimumHeight(for: node, in: page, editing: scope.breakpoint) else { return }
+        componentAnnouncement = CanonicalPageFlow.minimumHeightExplanation(node, minimum: minimum)
+        announcementPoster.post(componentAnnouncement)
+    }
+
+    /// Owner 2026-12-01 12:52 (U3): `PageStructureCommandRegistry` refuses a
+    /// Desktop height edit unless the height is Exact size, so a Hug (or Fill)
+    /// height shows no canvas handle there and a press explains it.
+    private func pageFlowHeightFitsContent(_ node: DocumentNode) -> Bool {
+        viewportPreset.responsiveBreakpoint == .desktop
+            && CanonicalSizingConstraints.effectiveMode(.height, node: node, breakpoint: .desktop,
+                                                        width: viewportState.contentBounds.size.width) != .fixed
+    }
+
+    static func pageFlowFitsContentExplanation(_ role: PageFlowRole) -> String {
+        let name: String = switch role {
+        case .header: "Header"
+        case .footer: "Footer"
+        case .body: "Section"
+        }
+        return "\(name) height fits its content at Desktop. Choose Exact size for its height, or set a Tablet or Mobile height."
+    }
+
     func commitPointerTransform() {
         if let gesture = pageFlowGesture {
             pageFlowGesture = nil; pageFlowMarker = nil
             if let scope = gesture.heightScope {
                 // An inherited value is not authored simply by touching its resize handle.
-                guard gesture.target != gesture.frame.size.height else { return }
-                _ = commitPageStructureHeight(gesture.nodeID, value: gesture.target, scope: scope, identity: gesture.identity)
+                guard gesture.target != gesture.frame.size.height else {
+                    if gesture.reachedMinimum { announcePageFlowMinimumHeight(gesture.nodeID, scope: scope) }
+                    return
+                }
+                // One commit on mouse-up; a clamped drag then names the floor.
+                if commitPageStructureHeight(gesture.nodeID, value: gesture.target, scope: scope, identity: gesture.identity),
+                   gesture.reachedMinimum {
+                    announcePageFlowMinimumHeight(gesture.nodeID, scope: scope)
+                }
             } else {
                 _ = commitPageStructure(.reorder(gesture.nodeID, pointerY: gesture.target), identity: gesture.identity)
             }
@@ -11601,7 +12795,11 @@ final class WorkspaceShellState: ObservableObject {
             selectedNodeIDs: selectionState.orderedIDs,
             availableNodeIDs: rendererAvailableIDs.union(selectedCanonicalIDs),
             isLifecycleAvailable: lifecycleAvailable,
-            lifecycleDisabledReason: reason
+            lifecycleDisabledReason: reason,
+            // ADR-0165 (S4 step 7): Inspector edits of shared objects mutate the site chrome graph.
+            editableGraphIDs: editingComponentID == nil && !editingSiteChrome
+                ? EditingGraphResolver.editableGraphIDs(activePage: effectiveSelectedPageID ?? PageID(), document: authoringDocument)
+                : []
         )
     }
 
@@ -11612,6 +12810,10 @@ final class WorkspaceShellState: ObservableObject {
         let pageID = effectiveSelectedPageID ?? PageID()
         let page = authoringDocument.pages.first(where: { $0.id == pageID })
         let nodesByID = Dictionary(uniqueKeysWithValues: (page?.nodes ?? []).map { ($0.id, $0) })
+        // U2-E5: one lookup table per drag tick instead of a target scan per
+        // object (O(n^2) per pointer event); the first target for an ID wins.
+        let availabilityByID = Dictionary((selectionScene?.targets ?? []).map { ($0.id, $0.isAvailable) },
+                                          uniquingKeysWith: { first, _ in first })
         let objects = (canvasRenderPlan?.authoredObjects ?? []).map { object in
             let node = nodesByID[object.id]
             let clipped: Bool
@@ -11630,8 +12832,7 @@ final class WorkspaceShellState: ObservableObject {
                 isVisible: object.isVisible,
                 isLocked: node?.insertionBooleanProperty("locked") ?? false,
                 isClipped: clipped,
-                isAvailable: selectionScene?.targets.first(where: { $0.id == object.id })?
-                    .isAvailable ?? false
+                isAvailable: availabilityByID[object.id] ?? false
             )
         }
         return SnapResolutionContext(
@@ -11652,7 +12853,22 @@ final class WorkspaceShellState: ObservableObject {
         _ operation: TransformOperation,
         provenance: TransformProvenance
     ) -> Bool {
-        if refuseMirroredCanvasTransform() { return false }
+        // OD-090 part 1b (lane E1U): on the mirrored canvas a keyboard, menu or
+        // accessibility move goes where the arrow points on screen; pointer
+        // operations arrive already in authored space.
+        guard prepareRightToLeftTransformMapping() else { return false }
+        let spatialOperation = provenance == .pointer ? operation
+            : (rightToLeftTransformMapping?.mapSpatialMove(operation) ?? operation)
+        // ADR-0165 (D4 first slice): shared objects move and resize in Edit Site Header.
+        if let refusal = sharedChromeDirectManipulationRefusal(selectionState.orderedIDs) {
+            lastTransformAnnouncement = refusal
+            announcementPoster.post(lastTransformAnnouncement)
+            return false
+        }
+        // Owner 2026-12-01 1:43 PM (lane PB2M): a keyboard, menu or accessibility
+        // nudge of an object its container lays out is refused aloud, like the
+        // pointer move: nothing changes and no undo entry is added.
+        if provenance != .pointer, provenance != .automation, refuseContainerLaidOutTransform(spatialOperation) { return false }
         guard let pageID = effectiveSelectedPageID, let plan = canvasRenderPlan else {
             transformFailure = .staleRenderer
             return false
@@ -11665,7 +12881,7 @@ final class WorkspaceShellState: ObservableObject {
             rendererGeneration: plan.identity.sceneGeneration
         )
         return prepareTransformPreview(
-            operation,
+            spatialOperation,
             identity: identity,
             provenance: provenance
         )
@@ -11685,6 +12901,157 @@ final class WorkspaceShellState: ObservableObject {
         )
     }
 
+    /// U6 (owner 2026-12-01 12:52, SF-0403-002): a Section, Stack, Form, Grid or
+    /// padded Frame places its children (`DocumentPage.resolvedStructuralGeometry`),
+    /// so their stored x/y never reach the canvas; a Frame that holds page flow
+    /// places only that flow. Pointer transforms keep such a child's width and
+    /// height handles and do not move it.
+    private func containerLaysOutPosition(of node: DocumentNode, in page: DocumentPage) -> Bool {
+        guard case .node(let parentID) = node.parent,
+              let parent = page.nodes.first(where: { $0.id == parentID }) else { return false }
+        switch parent.kind {
+        case .section, .stack, .form, .grid:
+            return true
+        case .frame:
+            let childIDs = Set(parent.childIDs)
+            if page.nodes.contains(where: { childIDs.contains($0.id) && CanonicalPageFlow.role($0) != nil }) {
+                return CanonicalPageFlow.role(node) != nil
+            }
+            // OD-167 (lane E2U): a content-box Frame lays out its children.
+            return CanonicalInnerSpacing.isContentBox(parent)
+        default:
+            return false
+        }
+    }
+
+    /// The handles a container's layout honors: they change width and height
+    /// and keep the origin the layout owns. Bottom-right wins on small objects.
+    private static let layoutHonoredHandles: [TransformHandle] = [.bottomRight, .right, .bottom]
+    static let containerLaidOutMoveExplanation =
+        "Its container's layout places this object, so it can't be dragged to a new position. Drag its right or bottom handle to resize it."
+
+    /// Owner 2026-12-01 1:43 PM (lane PB2M): keyboard arrows, the View and
+    /// contextual Move commands and the accessibility Move actions follow the
+    /// pointer rule. When the selection holds an object its container lays out,
+    /// a move (or a resize from a handle that layout does not honor) is
+    /// refused: announced, nothing changed, no undo entry. Returns true when refused.
+    @discardableResult
+    func refuseContainerLaidOutTransform(_ operation: TransformOperation) -> Bool {
+        guard containerLayoutRefuses(operation) else {
+            // R4-F9 (lane F2): a mixed-direction selection on the mirrored canvas
+            // says why (announced, nothing changed) instead of panning silently.
+            guard !selectionState.isEmpty, canvasRenderPlanMirrors, currentRightToLeftTransformMapping() == nil else { return false }
+            lastTransformAnnouncement = RightToLeftTransformMapping.mixedDirectionRefusal
+            announcementPoster.post(lastTransformAnnouncement)
+            return true
+        }
+        lastTransformAnnouncement = Self.containerLaidOutMoveExplanation
+        announcementPoster.post(lastTransformAnnouncement)
+        return true
+    }
+
+    /// Any selected object counts, as for the pointer (a selection shares one
+    /// container). Page-flow and Header/Footer-owned objects keep the transform
+    /// registry's own refusal and reason.
+    private func containerLayoutRefuses(_ operation: TransformOperation) -> Bool {
+        guard let page = activeAuthoringPage,
+              selectedCanonicalNodes.contains(where: { node in
+                  !CanonicalPageFlow.isManaged(node) && !CanonicalPageChrome.ownsFrame(of: node, in: page)
+                      && containerLaysOutPosition(of: node, in: page)
+              }) else { return false }
+        switch operation {
+        case .move: return true
+        case .resize(let handle, _, _): return !Self.layoutHonoredHandles.contains(handle)
+        }
+    }
+
+    /// Owner 2026-12-01 2:18 PM (lane C1): the Geometry Inspector's X/Y fields
+    /// follow the pointer rule above (any selected object counts).
+    var geometryPositionIsContainerLaidOut: Bool {
+        guard let page = activeAuthoringPage else { return false }
+        return selectedCanonicalNodes.contains { node in
+            !CanonicalPageFlow.isManaged(node) && !CanonicalPageChrome.ownsFrame(of: node, in: page)
+                && containerLaysOutPosition(of: node, in: page)
+        }
+    }
+
+    /// The drawn honored handle under `point`. `mirrored` (OD-090 part 1b): a
+    /// child of a mirrored parent shows them on the left (bottom-left, left, bottom).
+    private static func layoutHonoredHandle(at point: WorldPoint, frame: WorldRect, worldRadius: Double,
+                                            mirrored: Bool = false) -> TransformHandle? {
+        let handles = mirrored ? layoutHonoredHandles.map(RightToLeftTransformMapping.mirroredHorizontally) : layoutHonoredHandles
+        return handles.first { handle in
+            let x = handle == .bottom ? (frame.minX + frame.maxX) / 2 : (mirrored ? frame.minX : frame.maxX)
+            let y = handle == .right || handle == .left ? (frame.minY + frame.maxY) / 2 : frame.maxY
+            return abs(point.x - x) <= worldRadius && abs(point.y - y) <= worldRadius
+        }
+    }
+
+    /// U6 (SF-0403-002, SF-0404): a Section, Stack, Form or Header/Footer row
+    /// lays its children out, and breakpoint overrides, sizing and positioning
+    /// move objects too, so a stored frame can differ from the frame the canvas
+    /// draws. The live outline, handles and snapping use the drawn frame plus
+    /// the stored change, as OD-018 slot contents already do; the document
+    /// command still applies to the stored values.
+    private func canvasSpaceTransform(_ prepared: PreparedTransform) -> PreparedTransform {
+        guard let plan = canvasRenderPlan else { return prepared }
+        let drawn = Dictionary(plan.authoredObjects.map { ($0.id, $0.frame) }, uniquingKeysWith: { first, _ in first })
+        // OD-090 part 1b: on the mirrored canvas a -1 object keeps its right
+        // (start) edge, and snapping measures the canvas operation.
+        let mapping = rightToLeftTransformMapping ?? .identity
+        let geometries = prepared.geometries.map { geometry -> TransformGeometry in
+            guard let frame = drawn[geometry.nodeID], frame != geometry.original || mapping.sign < 0 else { return geometry }
+            return TransformGeometry(nodeID: geometry.nodeID, original: frame,
+                preview: mapping.drawn(original: geometry.original, preview: geometry.preview, drawnFrame: frame))
+        }
+        let operation = mapping.map(prepared.operation)
+        guard geometries != prepared.geometries || operation != prepared.operation else { return prepared }
+        return PreparedTransform(identity: prepared.identity, operation: operation,
+            geometries: geometries, documentCommand: prepared.documentCommand)
+    }
+
+    /// U6 (owner 2026-12-01 12:52, SF-0601/SF-0602): at Tablet and Mobile a
+    /// pointer move or resize writes the current breakpoint's override keys, as
+    /// the Geometry inspector does, instead of the Desktop `layout.*` values the
+    /// canvas does not draw there. Each changed field is one relative Geometry
+    /// inspector edit (each object keeps its own starting value); the batch is
+    /// one undoable transaction. nil at Desktop.
+    private func breakpointScopedPointerTransformCommand(_ prepared: PreparedTransform) throws -> DocumentCommand? {
+        let breakpoint = viewportPreset.responsiveBreakpoint
+        guard breakpoint != .desktop, let first = prepared.geometries.first else { return nil }
+        func changes(_ geometry: TransformGeometry) -> [(field: GeometryInspectorField, delta: Double)] {
+            [(.x, geometry.preview.origin.x - geometry.original.origin.x),
+             (.y, geometry.preview.origin.y - geometry.original.origin.y),
+             (.width, geometry.preview.size.width - geometry.original.size.width),
+             (.height, geometry.preview.size.height - geometry.original.size.height)]
+        }
+        let deltas = changes(first)
+        // One relative edit per field needs the same change for every object (a
+        // pointer move; a resize has one object).
+        guard prepared.geometries.allSatisfy({ geometry in
+            zip(changes(geometry), deltas).allSatisfy { $0.delta == $1.delta }
+        }) else { throw TransformError.invalidResult }
+        let identity = GeometryInspectorOperationIdentity(editID: GeometryInspectorEditID(),
+            documentID: prepared.identity.documentID, pageID: prepared.identity.pageID,
+            revision: prepared.identity.revision, sceneID: prepared.identity.sceneID,
+            rendererGeneration: prepared.identity.rendererGeneration)
+        var commands: [DocumentCommand] = []
+        for change in deltas where change.delta != 0 {
+            let edit: PreparedGeometryInspectorEdit
+            do {
+                edit = try geometryInspectorRegistry.prepare(GeometryInspectorCommand(identity: identity,
+                    orderedNodeIDs: selectionState.orderedIDs, field: change.field, value: 0, provenance: .pointer,
+                    breakpoint: breakpoint, relativeDelta: change.delta), in: authoringDocument, context: transformValidationContext)
+            } catch {
+                throw TransformError.invalidResult
+            }
+            // Never a partial drag: every selected object takes the change.
+            guard edit.skippedNodeIDs.isEmpty else { throw TransformError.invalidResult }
+            if case .batch(let inner) = edit.documentCommand { commands += inner } else { commands.append(edit.documentCommand) }
+        }
+        return .batch(commands)
+    }
+
     @discardableResult
     private func prepareTransformPreview(
         _ operation: TransformOperation,
@@ -11702,11 +13069,12 @@ final class WorkspaceShellState: ObservableObject {
         do {
             let document = authoringDocument
             let context = transformValidationContext
-            let raw = try transformRegistry.prepare(
+            // U6: snap and preview in the space the canvas draws.
+            let raw = try canvasSpaceTransform(transformRegistry.prepare(
                 command,
                 in: document,
                 context: context
-            )
+            ))
             let snap = try snapResolver.resolve(
                 raw: raw,
                 context: snapContext(
@@ -11716,17 +13084,20 @@ final class WorkspaceShellState: ObservableObject {
             )
             // An unchanged operation already has validated geometry. Avoid a
             // second page/slot projection on each unsnapped pointer event.
-            let prepared = if snap.operation == operation {
+            // OD-090 part 1b: snapping measured the canvas operation; map it back
+            // so the session (and the commit) keeps the authored operation.
+            let snapped = rightToLeftTransformMapping?.map(snap.operation) ?? snap.operation
+            let prepared = if snapped == operation {
                 raw
             } else {
-                try transformRegistry.prepare(
+                try canvasSpaceTransform(transformRegistry.prepare(
                     GeometryTransformCommand(identity: identity, orderedNodeIDs: command.orderedNodeIDs,
-                        operation: snap.operation, provenance: provenance),
-                    in: document, context: context)
+                        operation: snapped, provenance: provenance),
+                    in: document, context: context))
             }
             transformSession.preview(TransformPreview(
                 identity: identity,
-                operation: snap.operation,
+                operation: snapped,
                 geometries: prepared.geometries
             ))
             snapResolution = snap
@@ -11814,13 +13185,19 @@ final class WorkspaceShellState: ObservableObject {
                 in: authoringDocument,
                 context: transformValidationContext
             )
+            // U6 (owner 2026-12-01 12:52): at Tablet/Mobile a pointer drag writes
+            // the current breakpoint's override keys, like the Geometry inspector.
+            var documentCommand = prepared.documentCommand
+            if provenance == .pointer, let scoped = try breakpointScopedPointerTransformCommand(prepared) {
+                documentCommand = scoped
+            }
             transformSession.beginCommit(preview)
             if provenance == .keyboard, case .move = preview.operation {
                 // SF-0306-002: repeated arrow-key nudges of one selection are one undo step.
                 _ = try documentSession.executeCoalescing(prepared.documentCommand, key: TransactionCoalescingKey(
                     kind: "keyboard-move", identifiers: selectionState.orderedIDs.map(\.description)), at: coalescingNow())
             } else {
-                _ = try documentSession.execute(prepared.documentCommand)
+                _ = try documentSession.execute(documentCommand)
             }
             transformSession.complete()
             snapResolution = nil
@@ -13054,9 +14431,13 @@ final class WorkspaceShellState: ObservableObject {
         // While a component definition is open its page is shown instead of
         // `selectedPageID`; switching the website page underneath it would
         // only discard the selection, so the definition stays in front.
-        guard editingComponentID == nil,
-              let current = effectiveSelectedPageID, !affected.isEmpty, !affected.contains(current),
-              let pageID = affected.first(where: { id in pages.contains { $0.id == id } }) else {
+        // ADR-0165: a site chrome graph entry follows the current page when it
+        // shows the shared content, else the first page using it.
+        let followed = EditingGraphResolver.historyFollowPageIDs(affected, current: effectiveSelectedPageID,
+                                                                 document: authoringDocument)
+        guard editingComponentID == nil, !editingSiteChrome,
+              let current = effectiveSelectedPageID, !followed.isEmpty, !followed.contains(current),
+              let pageID = followed.first(where: { id in pages.contains { $0.id == id } }) else {
             return false
         }
         adoptSelectedPage(pageID)
@@ -13128,7 +14509,9 @@ final class WorkspaceShellState: ObservableObject {
     private func restoreSurvivingSelection(_ prior: SelectionState) {
         guard !prior.isEmpty,
               let activePageID = effectiveSelectedPageID,
-              let page = authoringDocument.pages.first(where: { $0.id == activePageID }) else {
+              // ADR-0165: shared site Header/Footer objects survive like page objects.
+              let page = authoringDocument.pages.first(where: { $0.id == activePageID })
+                  .map({ SiteChromeProjection.composed($0, in: authoringDocument) }) else {
             return
         }
         let structuralRootIDs = Set(page.rootNodeIDs.filter { rootID in
@@ -13207,7 +14590,7 @@ final class WorkspaceShellState: ObservableObject {
         var next = viewportState
         let bounds = WorldRect(
             origin: WorldPoint(x: 0, y: 0),
-            size: WorldSize(width: width, height: CanonicalPageFlow.contentHeight(activeAuthoringPage,
+            size: WorldSize(width: width, height: CanonicalPageFlow.contentHeight(activeDisplayedPage,
                 breakpoint: ResponsiveBreakpoint.resolving(width: width), width: width))
         )
         try next.setContentBounds(bounds)
@@ -13260,7 +14643,7 @@ final class WorkspaceShellState: ObservableObject {
         repairSelectedGuide()
         guard document.id != viewportDocumentID else {
             let bounds = WorldRect(origin: .init(x: 0, y: 0), size: .init(width: viewportLayoutWidth,
-                height: CanonicalPageFlow.contentHeight(activeAuthoringPage, breakpoint: viewportPreset.responsiveBreakpoint,
+                height: CanonicalPageFlow.contentHeight(activeDisplayedPage, breakpoint: viewportPreset.responsiveBreakpoint,
                     width: viewportLayoutWidth)))
             if bounds != viewportState.contentBounds { try? viewportState.setContentBounds(bounds) }
             scheduleScenePreparation()
@@ -13269,11 +14652,14 @@ final class WorkspaceShellState: ObservableObject {
         cancelViewportPreparation()
         if isPreviewPresented { closePreview() }
         viewportDocumentID = document.id
+        editingSiteChrome = false
+        siteChromeReturnPageID = nil
+        refreshSiteChromeHint(for: document)
         viewportState = try! CanvasViewportState(
             viewportSize: viewportState.viewportSize,
             contentBounds: WorldRect(
                 origin: WorldPoint(x: 0, y: 0),
-                size: WorldSize(width: viewportLayoutWidth, height: CanonicalPageFlow.contentHeight(activeAuthoringPage,
+                size: WorldSize(width: viewportLayoutWidth, height: CanonicalPageFlow.contentHeight(activeDisplayedPage,
                     breakpoint: viewportPreset.responsiveBreakpoint, width: viewportLayoutWidth))
             ),
             pixelRatio: viewportState.pixelRatio
@@ -13284,7 +14670,7 @@ final class WorkspaceShellState: ObservableObject {
         canvasRenderPlanLocaleID = nil
         canvasLanguageLocaleID = nil
         canvasRenderPlanMirrors = false
-        canvasMirrorsDefaultLanguage = false
+        defaultMirrorTurnedOffInWindow = false
         canvasLanguageStatusCache = nil
         previousRenderScene = nil
         selectionState = SelectionState()
@@ -13318,6 +14704,30 @@ final class WorkspaceShellState: ObservableObject {
         scheduleScenePreparation()
     }
 
+    /// U2-E4 (SF-1601-007, SF-0802-007): canvas image bytes for one package
+    /// generation and asset list. Each lookup decodes the resource index and
+    /// SHA-256-verifies the whole blob, so a pan, zoom or unrelated edit must
+    /// not repeat it on the main actor. The key is exact: an unchanged package
+    /// generation (`DocumentLifecycleController.projectGeneration`) and asset
+    /// list resolve to the same bytes, and the same absences.
+    private var canvasImageResourceCache: (documentID: DocumentID, projectGeneration: UInt64,
+        assets: [ImageAsset], images: [AssetID: Data])?
+
+    private func canvasImageResourceData() -> [AssetID: Data] {
+        let document = authoringDocument
+        let generation = lifecycle.projectGeneration
+        if let cache = canvasImageResourceCache, cache.documentID == document.id,
+           cache.projectGeneration == generation, cache.assets == document.imageAssets {
+            return cache.images
+        }
+        let images: [AssetID: Data] = Dictionary(uniqueKeysWithValues: document.imageAssets.compactMap { asset -> (AssetID, Data)? in
+            guard let data = try? lifecycle.projectResourceData(for: asset.resourceID) else { return nil }
+            return (asset.id, data)
+        })
+        canvasImageResourceCache = (document.id, generation, document.imageAssets, images)
+        return images
+    }
+
     private func scheduleScenePreparation() {
         if let context = responsiveLayoutReviewStatusContext, context != responsiveInspectorEditContext {
             responsiveLayoutReviewStatus = ""; responsiveLayoutReviewStatusContext = nil
@@ -13325,10 +14735,7 @@ final class WorkspaceShellState: ObservableObject {
         if isResponsiveComparisonPresented { scheduleResponsiveComparison() }
         scheduleComponentDependencyPreparation()
         preparationTask?.cancel()
-        let imageResources: [AssetID: Data] = Dictionary(uniqueKeysWithValues: authoringDocument.imageAssets.compactMap { asset -> (AssetID, Data)? in
-            guard let data = try? lifecycle.projectResourceData(for: asset.resourceID) else { return nil }
-            return (asset.id, data)
-        })
+        let imageResources = canvasImageResourceData()
         if let preview = designStylePreview, preview.context != responsiveInspectorEditContext { designStylePreview = nil }
         let request = WorkspaceScenePreparationRequest(
             // OD-038 (ADR-0085/0087): the worker shows it in `displayedLocaleID`, off the main actor.
@@ -13622,7 +15029,8 @@ final class WorkspaceShellState: ObservableObject {
             )
             selectionState.setContainer(nil)
         } else if let activePageID,
-                  let page = authoringDocument.pages.first(where: { $0.id == activePageID }) {
+                  let page = authoringDocument.pages.first(where: { $0.id == activePageID })
+                      .map({ SiteChromeProjection.composed($0, in: authoringDocument) }) {
             // Keep the synchronous lifecycle repair proportional to the
             // current selection, not to the whole document. The complete
             // target catalog and renderer projection are rebuilt off-main.

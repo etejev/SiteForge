@@ -32,6 +32,19 @@ MODEL_SLICE = list(dict.fromkeys(MODEL_FOUNDATION + [
     "SiteForge/TransformModel.swift",
     "SiteForge/CanvasRendererCore.swift",
     "SiteForge/DecorativeEffects.swift",
+    # ADR-0165: the shared site header/footer model, projection and commands
+    # are headless; DocumentModel, CommandKernel and CanvasRendererCore use them.
+    "SiteForge/SiteChrome.swift",
+    "SiteForge/SiteChromeProjection.swift",
+    "SiteForge/SiteChromeCommands.swift",
+    # S4 step 7: TransformModel's registries route shared-node edits through it.
+    "SiteForge/EditingGraph.swift",
+    # OD-141 (ADR-0168, schema 29): DocumentModel validates and InsertionModel
+    # expands nested override paths with this headless model.
+    "SiteForge/ComponentOverridePaths.swift",
+    # OD-091 (ADR-0167): the expression engine formats dates and numbers with
+    # this headless, deterministic table.
+    "SiteForge/SiteValueFormatting.swift",
 ]))
 ENGINE_SLICE = MODEL_SLICE
 RUNWAY_HEADLESS_SLICE = [

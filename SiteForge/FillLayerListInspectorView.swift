@@ -33,7 +33,8 @@ enum FillLayerNumericDraftValidator {
     private static func finiteNumber(_ text: String) -> Result<Double, FillLayerNumericDraftError> {
         let candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else { return .failure(.empty) }
-        guard let value = Double(candidate), value.isFinite else { return .failure(.notFinite) }
+        // Same grammar as every other style field (SF-0702-002/003).
+        guard let value = DesignStyleNumberText.parse(candidate) else { return .failure(.notFinite) }
         return .success(value)
     }
 }
@@ -140,7 +141,7 @@ struct FillLayerListInspectorView: View {
             .controlSize(.small)
         }
         .padding(6)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+        .background(SiteForgeVisualSystem.fieldSurface, in: RoundedRectangle(cornerRadius: SiteForgeVisualSystem.rowCornerRadius))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("inspector.design.layers.\(layer.id.description).row")
     }

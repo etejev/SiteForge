@@ -1,5 +1,167 @@
 # Codex Work Queue
 
+## IN PROGRESS — December 1 AWS Quick Mac review
+
+December 3 owner delivery scope: let the active UI suite finish, fix all
+recorded regular and UI failures, and rerun only the exact failed selectors
+before committing. This supersedes the local Full Verification rerun for
+this delivery. Keep the hosted gate intact. Complete the file-by-file
+review, then use GitHub Desktop to commit and push after the failed-case
+replays pass. Record the results and source fingerprint.
+
+Compact Fill replay (SF-0508-002/006, SF-0702-002/006): the layer-button
+layout change left the field's width unchanged. The retained hierarchy
+shows the Color Tokens heading and button extending to x=1697 in the
+viewport ending at x=1682. Use the shared wrapping Inspector layout for
+that row and recheck the strict fill field
+containment, pointer, keyboard and Undo/Redo assertions in the failed
+journey. Keep the running UI replay on its frozen source.
+
+Also address native Navigator header focus (SF-0202-006), Image
+Inspector grouping in the image import journey (SF-0804-002/006), lazy
+Utility page discovery (SF-0303-006/008), and shared Header Inspector
+ownership (SF-0303-004/006). The in-place Header editor must resolve its
+title against the active canonical page, which can be the site chrome
+graph. Preserve the title edit, Undo, detach, reattach and reopen
+assertions. The Safari title fixture keeps its text in supported static
+flow and verifies that flow owns its origin. The compact Stack alignment
+picker uses a native menu when its four segments would overflow
+(SF-0501-004, SF-0503-006).
+
+During UI failure triage (SF-1203-006), the Canvas Device Preview
+navigation test matched both the preview link and the editor's Layers row.
+The test now scopes the same real click to the Preview canvas. Its older
+receipt remains failed until replay. Take the final selector set from both
+retained reports after the UI collector exits.
+
+The current replay build passed and its disposable app is strictly signed at
+`853385539774f60a55983b0570b48cad29a3e30c5e79256b13864be9be93cd7d`.
+UI fixture corrections cover Semantic HTML's move to Accessibility,
+scrolling the Inspector breadcrumb into view, and reading the Collections
+summary from the accessible label or value. The nine regular selectors
+were extracted from the original structured failure receipt.
+
+SF-0303-004, SF-0306-004, SF-0308-004, SF-0309-004, SF-0901-007,
+SF-1201-004, SF-1207-004, SF-1902-007/008, plus the bounded
+requirements in each lane report. Match the live tree to the manifest,
+register its 23 Swift sources, and compile both test targets. Start native
+Full Verification against an isolated source copy, then review the schema,
+file ownership, chrome, command and editor changes file by file.
+
+The Git index had 544 entries. All 140 manifest paths matched the live
+tree, apart from the expected untracked manifest itself. Added 18 app
+and five regular-test memberships. The first two build attempts stopped
+before XCTest. An embedded SVG color cut off a raw string, and an RTL
+history test referred to a helper private to another file. Both compile
+blockers have targeted source fixes.
+
+Mac arm64 Xcode 27.2 build-for-testing passed after fixing the SVG
+delimiter, private geometry helper, test actor isolation and locale
+ID references. Full Verification `20261203-061911-fadf3d3a` started from
+native Testing against frozen source fingerprint
+`aa5ac5b6dd00bf4340a0024a67727c57a2031674e65c44c3209a9c8f56f54d30`.
+Repository checks passed. macOS Enable UI Automation authentication timed out
+in native UI enumeration, before any UI cases started. The regular target
+finished with 1,338 passed, nine failed and zero skipped. See the run's
+`failed-selectors.json` and `code.log`. macOS logged approval after
+the discovery timeout. Started all native UI cases from Testing as
+`20261203-062912-c2cc8900` on the same frozen source. All 185 UI
+methods were discovered and XCTest began execution.
+The UI report finished with 162 passed, 20 failed, and three skipped.
+Regular replay `20261203-105352-9578d4c4` started from native Testing
+with the nine exact failed selectors at fingerprint `853385539774…`.
+All nine passed. After the collector released, native UI replay
+`20261203-105630-467c3149` started with the 20 exact failed UI selectors
+at the same source fingerprint. It finished with 12 passed, eight
+failed and zero skipped. Native replay `20261203-112958-4d32923d`
+started with exactly the eight selectors from that receipt's
+`failed-selectors.json`, at fingerprint
+`6c27e9281461a4373dc6242f1781449b0cdae33838ea2cbae1090dc1468af977`.
+Four passed and four failed. Only compact Fill, keyboard traversal,
+Safari title parity and practical-minimum layout remain in the replay.
+Native replay `20261203-115637-2049045b` started with those four selectors
+at fingerprint `03dc485c6545367d15ef4152b8a4a91a3d0ed4246ef7483ddbb895847f4e066c`.
+Manifest reconciliation caught two pre-existing Fill Layer changes
+temporarily removed while reverting the unsuccessful button layout.
+Both were restored byte-for-byte from the earlier frozen source.
+The four-case run remains frozen. Recheck the affected Fill journey
+on the final fingerprint after the restoration.
+Keyboard traversal and practical-minimum layout passed in that run.
+Compact Fill and Safari title parity remain. Native replay
+`20261203-120746-1a89fd87` started with just those selectors at fingerprint
+`3cf262e4fa84bbab24a0af5a5427aef14c81252cd828074968aed28d6779e255`.
+The candidate measures Fill rows against the Inspector width and lets its
+native fill-type picker adapt. The Safari fixture uses the existing
+Properties pane and keeps its supported static layout.
+Both passed with zero skips. The Safari journey measured the title at
+1,440, 430 and 320 CSS pixels, plus the short and hidden cases at 430.
+All nine original regular failures and 20 original UI failures have
+passing focused receipts.
+Owner-local build `26.12.03` was refreshed and strictly signature-verified.
+The app, Testing manifest, current source and final replay share fingerprint
+`3cf262e4fa84bbab24a0af5a5427aef14c81252cd828074968aed28d6779e255`.
+
+Post-freeze review corrected legacy clipboard versions 2–8, the schema-29
+variant Inner spacing gate, migrated recovery history, resource commits
+while a durable save is in progress, and affected-scope selection for
+the inspector tests in `WorkspaceMaterialPolicyTests.swift`. Website Settings
+keeps its original stale-draft boundary even if the user applies a
+translation after a separate edit. The selector's six self-tests pass
+within the 102-check tooling ledger. Regular-test corrections account for copied fill
+identities, stable snapshot roots, distinct test property IDs, complete
+image references, exact component selection, the existing hamburger
+property and schema-appropriate fixtures. The RTL fixture isolates
+mirrored keyboard movement from snapping. The pre-commit replay is limited
+to the exact failed regular and UI selectors from the retained reports.
+Native visual, WebKit capture, non-exchange-volume export and
+pre-upgrade static-output comparisons remain open in the Mac checklist.
+
+The post-freeze Mac build-for-testing passed on Xcode 27.2. Prepared and
+strict-verified a disposable Testing app and helper for source fingerprint
+`27b02b3ca6e9f9f26daa80e6b638b461220024252790ca0bfd7c3dd746893aed`.
+This was the earlier candidate for the proposed 15-case scope.
+During the UI retry, `testAuroraRelatedPageReuseNativeCopyAndSafariJourney`
+timed out waiting for the Preview URL and
+`testAuroraResponsiveContentConversionPreservesSelectionAndReflowsAcrossPresetsJourney`
+failed at the first Undo after the Mobile pass. The recordings show the
+same macOS Privacy & Security banner covering the corresponding toolbar
+targets. The run paused after eight journeys and resumed the remaining
+methods. Computer Use was denied access to the macOS notification service.
+The banner recurred at the Preview click in
+`testBrowserPreviewCommittedHeaderRefreshAndStopJourney` after resume.
+Keep the failed receipts and replay on a clear desktop before changing
+Preview or Undo behavior based on these results.
+
+Next in progress: [review the entire project document structure](CODEX_HANDOFF.md#in-progress--review-the-entire-project-document-structure)
+under SF-0301 through SF-0309. Map graph and package ownership first, then
+trace migration, history, recovery, cross-project transfer and read/write
+boundaries. Fix confirmed Quick gaps in bounded slices and use the prepared
+focused replay before collecting exact-source full evidence.
+
+## IN PROGRESS — Restore hosted test compilation
+
+SF-0901-007, SF-1702-008 and SF-1802-008. GitHub Actions run
+`46113723458` at `acb56b3` failed to compile the nested-component fixture
+in both the core and native UI jobs. Split its geometry and property
+construction into typed statements, retain the fixture and assertions,
+and compile the app and both test targets for the hosted architecture.
+Local arm64 compilation passed on Xcode 27.2. GitHub uses Xcode 26.6,
+so the hosted build still needs a receipt from the corrected source. Native Full
+Verification started in `20261128-110022-d33776f1` on the exact candidate. The repository checks and native build passed.
+macOS requested authentication at Enable UI Automation and timed out
+during UI inventory. All 1,150 regular tests passed, including the
+three methods that use the changed fixture. Native automation approval
+was required to retry the pre-push gate. Retry
+`20261128-111949-2fe7bd66` enabled automation, passed repository,
+build and all 1,150 regular tests again, and started the 181-case UI stage
+after a desktop checkpoint to dismiss a macOS notification.
+A compact Inspector failure widened the Appearance card to 255 points
+inside a 228-point scroll view. Preserve the complete-frame pointer and
+focus checks. Use the shared wrapping action layout for the long
+page-interactions button that widened the card, then rerun the affected
+native journey against the corrected build (SF-0508-006, SF-0701-006,
+SF-1105-006). The active suite continues on its original frozen source.
+
 ## DONE — One gradient ramp per fill
 
 SF-0508-002/005/006 and SF-0702-002/005/006. Replace the gradient fill's
@@ -37,18 +199,37 @@ This is the active queue. The older queue and prompt batches below are
 historical planning and evidence. Leave broader feature work parked while
 the current candidate has verification failures.
 
-1. **Local verification integrity** (SF-1902-008). Match every expected test
-   to its exact result across all segments. Verify skip handling and an
-   equal-count mismatch. Preserve the hosted gate.
+1. **Local verification integrity** (SF-1902-008). Match every expected test to its exact result across all segments. Verify
+   skip handling and an equal-count mismatch. Preserve the hosted gate. **State (lane QA, 2026-12-01, unverified):**
+   `Collector.collect()` in `scripts/unattended-verification.py` reuses `scripts/ci-test-accounting.py` (`records`, `selector`,
+   `exact`, `restore_skip_reasons`, `approved_skip`) over every result bundle, including pause continuations. That code was added
+   after the Nov 27 audit. Lane QA closed the remaining hosted-parity gap: the local gate now blocks unless every bundle's
+   `xcresulttool get test-results tests` export exited 0. It added five cases to `UnattendedVerificationTests` in
+   `Tests/Tooling/test_unattended_verification.py`: `test_local_gate_rejects_expected_failure_outcome`,
+   `test_local_gate_rejects_policy_reason_on_a_selector_outside_the_skip_policy`,
+   `test_local_gate_restores_skip_reason_only_from_the_exact_transcript_line`,
+   `test_local_gate_rejects_equal_count_substitution_in_a_resumed_segment` and
+   `test_local_gate_requires_every_result_bundle_export_to_succeed`. In a stubbed Linux sandbox, 42 of 53 cases passed and 0
+   failed; the other 11 need real git, child processes or `sys.argv`. The export case failed against the prior script. Pending
+   on the Mac: `python3 -m unittest discover -s Tests/Tooling -p test_unattended_verification.py -v` and
+   `SiteForgeTests/SupportSettingsTests/testAffectedScopeToolingGitAndInventoryRegressions`; mark DONE when both pass.
+   [Review](reviews/LANE-QA-2026-12-01.md).
 2. **Project and Preview safety** (SF-0309-004, SF-1301-005, SF-0803-004,
    SF-1201-004, SF-1206-004, SF-1209-004). Replay both snapshot reopen
    failures, fix the Preview range overflow, and make folder and ZIP
    replacement respect the selected destination's identity.
+   Lane Q03 (2026-12-01) implemented identity-bound folder/ZIP promotion and Preview range hardening, unverified (later:
+   PB2M race report, PF-F1 no-exchange fallback; OD-153). The main Build window binding is already applied (review R2-5).
+   Compile, then run the selectors in [LANE-Q03](reviews/LANE-Q03-2026-12-01.md).
 3. **Remaining regressions** (SF-0906-004/005, SF-1003-003/004, SF-0807-001/007,
    SF-0501-007, SF-0605-007, SF-0606-007, SF-0903-005/007, SF-1105-006).
    Use the audit's focused selectors and retained receipts to fix confirmed
    failures. Once the current desktop run finishes, replay the regular
    cases, then run the short native smoke test and affected UI journeys.
+   Dec 1 (unverified): lane Q04 fixed audit finding 5 (library records) — run its two selectors and the existing
+   component-library selectors, then mark finding 5 repaired in `docs/reviews/QUICK-INTEGRATION-2026-11-26.md` with the run
+   ID; lane Q05 built audit findings #6–#8 — close them there when its three selectors and the regressions in
+   `docs/reviews/LANE-Q05-2026-12-01.md` pass.
 4. **DONE — Owner-approved focused acceptance for this commit.** Trace the two
    snapshot reopen failures (SF-0309-004, SF-1301-005) and the three
    timed-out browser checks (SF-1105-006, SF-1106-006/008). Fix the causes
@@ -73,6 +254,162 @@ passed both outstanding Inspector journeys, and owner-local build
 `26.11.28` is installed with the matching source and harness fingerprint.
 
 [Open findings and evidence](reviews/QUICK-INTEGRATION-2026-11-26.md#open-findings-by-priority).
+
+## READY FOR MAC — Dec 1 AWS Quick work (unverified; Codex reviews ALL of it before committing)
+
+Owner rule (2026-12-01 3:20 PM EST): nothing from Dec 1 is committed until Codex has reviewed every file in
+[CODEX_REVIEW_MANIFEST.md](CODEX_REVIEW_MANIFEST.md) and made sure nothing breaks. Start with
+[CODEX_MAC_CHECKS-2026-12-01.md](CODEX_MAC_CHECKS-2026-12-01.md) (add the 23 new Swift files first). One line per lane
+report; each report lists the exact selectors and Mac checks.
+
+- [ ] Lane Q02 late-cancellation commit fix (SF-0301-004, SF-0306-004/005, SF-1504-004): compile and run
+  `SiteForgeTests/FileAccessBoundaryTests/testFoundationCoordinatorDeliversCommittedWriteResultAfterLateCancellation`,
+  `SiteForgeTests/DocumentLifecycleRaceTests/testPostCommitSaveCancellationRetainsCommittedOwnershipForNextSave`, then the
+  DocumentLifecycle/FileAccessBoundary/IdentityBoundFileSystem/ProjectPackage classes. Review: docs/reviews/LANE-Q02-2026-12-01.md.
+- [ ] Lane Q06 style-field grammar (SF-0702-002/004, SF-0506-001): build; run the architecture-boundary script and the two new
+  `TransformModelTests` methods plus the style UI journeys in `docs/reviews/LANE-Q06-2026-12-01.md`.
+- [ ] Lane Q07 (prompt 07): verify container-query parity in the audit, Compare Widths and value trace (SF-0602-003,
+  SF-0605-003, SF-0606-003, SF-0704-003) — the three new CommandKernelTests selectors and the affected classes in
+  docs/reviews/LANE-Q07-2026-12-01.md. OD-157 is decided and built (fix wave F): verify it.
+- [ ] Lane Q08 prompt-08 slice (SF-0801-004, SF-0803-004, SF-0804-004, SF-0805-004): run the three new selectors in
+  `docs/reviews/LANE-Q08-2026-12-01.md`, then `ProjectResourceTests` and `ClipboardTransferTests`.
+- [ ] Prompt 09 (lane Q09): run the five lane Q09 selectors plus the footer/QR/Flow/showcase regressions; the queued
+  `DocumentModel.swift` `CanonicalFlowGradient.isValid` edit was resolved by the merge lane (pending queue empty) and lane QU
+  added the `WorkspaceShellState` footer entry point; OD-159 is decided (plain Text).
+- [ ] Lane Q10: compile `DocumentModel.swift` (`readBounded`, `languageRouteCollision`) and run the two new
+  `PersistedHistoryTests` selectors with the import/template/site-language tests in LANE-Q10.
+- [ ] Lane Q11: run `TransformModelTests/testInteractionAndMotionRuntimesActualBrowserFocusTrapEscapePlacementAndReveal`
+  (14 Chrome cases) and record the run ID in CODEX_HANDOFF prompt 11.
+- [ ] Lane Q12 (OD-158 GIF output): run the three selectors in LANE-Q12 and the offline ZIP/browser check.
+- [ ] Prompt 13 (lane Q13): run the three new DocumentLifecycleTests selectors and the regression list in LANE-Q13 (the
+  `ProjectComparisonModel` didSet edit was applied by lane QU at 11:14 AM).
+- [ ] Lane QU: compile `TransformModel.swift`, `DocumentModel.swift`, `FooterContent.swift`, `WorkspaceShellModel.swift` and
+  `WorkspaceShellView.swift`, then run the four new selectors and regressions in LANE-QU.
+- [ ] Phase B (lanes PBC, PBF, PBM, PBO, PBV, PB2M, PB2V): run the selectors in each `docs/reviews/LANE-PB-*-2026-12-01.md`
+  (InsertionModelTests, TransformModelTests, CanvasTextRenderingTests, DocumentLifecycle*, ProjectResourceTests,
+  CanvasRendererTests, WorkspaceMaterialPolicyTests), the two lag measurements and the Light/Dark/Increase Contrast pass.
+- [ ] Lane C1 Inspector: run `SiteForgeTests/InspectorScopeSectionTests` and
+  `SiteForgeUITests/SiteForgeLaunchTests/testInspectorPanesOrderedSectionsCollapseRevealAndPageScopeJourney` plus the existing
+  Inspector journeys listed in LANE-PC-C1 (they used the old tab names).
+- [ ] Lane C2 Navigator: run `SiteForgeTests/NavigatorOutlineTests`, `SiteForgeTests/DragDropModelTests`, the Layers/Pages UI
+  journeys and `…/testNavigatorOutlineSiteSectionAndPageOutlineJourney`.
+- [ ] Lanes C3a/C3b shared site header/footer (ADR-0165): run `SiteForgeTests/SiteChromeTests`,
+  `ArchitectureBoundaryTests/testNoNewRawComponentDefinitionPageFilters` and
+  `…/testSiteHeaderPromoteEditUndoDetachUseSiteAndReopenJourney`; open old projects (no visible change).
+- [ ] Lane C4: run the five Layer Rename/Lock selectors in LANE-PD-C4 and the whole `CommandKernelTests` class (the
+  descriptor/allCases test must include `.renameNode`).
+- [ ] OD-080 A (lane E1D): `SiteForge/CollectionExport.swift` in the app target; run PersistedHistoryTests (3 new),
+  LaunchExperienceTests (1 new) and `…/testCollectionsImportFixtureAddToDraftApplyAndCancelJourney`; field defaults are live
+  since schema 29.
+- [ ] Review lane E1S (OD-050a/b, OD-130): save-path change in `DocumentLifecycle.save`; WebKit render Mac checks (report
+  §Mac verification); `RenderedDiffTests`, `AssetImportStagingTests`.
+- [ ] E1U: verify `WorkspaceCommandRegistry.swift` + tests in targets; run the selectors in LANE-PE-E1U-2026-12-01.md; E4 step 0
+  mirrored-geometry gate; manual RTL checks 4–5.
+- [ ] Schema 29 (lanes E2M, E2U, E3M, E3U): run the selectors in each report; R10-F3 golden comparison and the schema 27/28
+  → 29 open/save/reopen checks in CODEX_MAC_CHECKS §3.
+- [ ] E2U remaining work: instance appearance with the full editors (route `FastFillInspectorView` / `FillLayerListInspectorView`
+  / `DecorativeEffectsInspector` to the presented root, commits via `editCommand`); OD-141 kinds not edited from the UI
+  (choice, media, action, variant), path slot supply, canvas drill-in; OD-142 variant Translations UI (needs
+  `prepare(variantTarget:)`; the TransformModel cascade was built by E3U); Return-to-rename and the registry migration; delete
+  the dead WSV `DesignInspectorFieldsView` `LegacyDesignField.padding` draft, `paddingFocused`, `commitPadding(provenance:)`.
+- [ ] Fix wave F (lanes PF-F1, PF-F2): run the selectors and Mac checks 1–6 in each report; replace the 4 estimated
+  ci-ui-timings lines with measured seconds. F2 remaining (design-level, below): R4-F3/F4/F5, R5-F3, R5-F5, R5-F8, R5-F9,
+  R5-F11, R5-F12, R6-F3, R6-F10, R6-F11, R6-F13, R6-F14, R7-F6/F8/F15, R8-F6, R9-F10, R11-F4/F5/F7/F8/F10/F12/F13/F14,
+  OD-157 for automatic-sizing pages (owner), Return-to-rename, registry migration of hand-written items.
+
+## Design-level findings for Codex (Dec 1 reviews)
+
+Left for Codex by the review rounds (`_quick-scratch/handoff/review2/R1–R9.md`, `review3/R10–R11.md`,
+`review4/R12–R13.md`) and the fix-wave reports (LANE-PF-F1/F2 disposition tables, with each finding's exact proposal).
+None is applied. One line each: ID — file — summary.
+
+- R1-F2 / R9-F6 — RenderedComparison.swift — capture geometry (900-pt window never shown, `100vh`, blank capture) needs WebKit
+  on the Mac; capture tiles by scrolling; don't treat a uniform capture as failure for genuinely blank pages.
+- R1-F3 — RenderedComparison.swift — racing the `evaluateJavaScript`/`takeSnapshot` continuations against the deadline and
+  cancellation (Mac; WebKit behaviour on cancel).
+- R1-F4 — DocumentLifecycle / SupportSettings — the `versions.automatic-snapshots` flag hides only the sheet section; Save keeps
+  recording while a project's setting is on (proposal: `recordsAutomaticSnapshots` pushed from WorkspaceShellState).
+- R1-F7 — ProjectPackage.swift — automatic-snapshot index decoded and hashed on every save even when off; measure, then decode
+  the header first or cache.
+- R1-F8 — PersistedHistory.swift / CommandKernel.swift — history schema version for `.renameNode` (bump to 5 or not).
+- R1-F9 — DocumentLifecycle.swift — installing project resources while a save is active; merge late members at adoption.
+- R1-F10 — RenderedComparison.swift — placeholder render for a missing image, Navigator page order, optional reduced motion.
+- R2-F4b — CanvasRendererCore.swift — a failed removal of the approved displaced item after a verified swap reports success
+  silently (needs a non-fatal status).
+- R2-F10 — ProjectResources.swift — images in the site chrome graph are labelled `.image` with the graph page's ID; a "Site
+  header/footer" reference kind would change an enum Reveal Usage uses.
+- R2-F13 / R8-F13 — CollectionExport.swift — CSV formula injection (decided 9:35 PM EST, OD-190: keep the round trip; lane
+  QZ added the CSV warning sentence `collections.export.formulaNote`).
+- R3-F04 — EditingGraph / TransformModel — D4 ships as slice C only; Geometry/Sizing/Fluid/Container layout/queries/paste stay
+  isolated in Edit Site Header.
+- R3-F07 — SiteChrome.swift — navigate-to-graph and cross-role targets in `referenceIssues` would invalidate currently valid
+  documents; needs a migration/refusal decision.
+- R3-F08 — SiteChromeCommands.swift — refusing This page only (`.setNone`) while links/interactions point into the header.
+- R3-F09 — SiteChromeCommands / EditingGraph — compute `external` once per hint/sheet; measure on a large project first.
+- R4-F2 — canvas (WSV/WSM) — lag claims stay "built, unverified, partial" until the two owner interactions are measured.
+- R4-F3 — WorkspaceShellView.swift (canvas) — mouse-down refusal noise on laid-out children; needs a press-then-first-delta
+  pseudo-session.
+- R4-F4 — WorkspaceShellModel / TransformModel — keyboard/menu/accessibility nudges at Tablet/Mobile still write Desktop keys
+  (owner; recommended: scope every non-automation provenance).
+- R4-F5 — WorkspaceShellModel.swift — Tablet/Mobile pointer deltas are clamped against Desktop geometry.
+- R4-F7 / F8 / F10 — WorkspaceShellView / WorkspaceShellModel — RTL base direction of committed text; mirrored mapping cost;
+  the image cache also caches failed reads.
+- PBM (owner 1:43 PM, kept for Codex) — TransformModel / WorkspaceShellModel — centred/stretch alignment preview mismatch on
+  right-handle resize of laid-out children; U2-E4 first image read per generation still on the main actor (needs a Sendable API).
+- R5-F3 — WorkspaceShellView.swift (Inspector) — collapsing a section strands drafts of ~12 views without an
+  `editCommitRequests` subscription.
+- R5-F5 — InspectorSection.swift — clear `revealedInspectorSections` on selection/document identity change.
+- R5-F8 / F9 / F10 / F12 — PageInspectorView / WorkspaceShellView — Page Background legacy body duplicates Page Variables;
+  `inspectorScope` unused by the view; 8× `DesignInspectorFieldsView` work; Inspector minimum width from pane titles.
+- R5-F11 — Website Settings — site-wide definitions (color tokens, reusable styles) not yet moved to Website Settings ›
+  Colors & Styles (S3 step 10); do not mark the 2:11 PM layout Met.
+- R6-F3 — NavigatorOutlineViews.swift — drop-zone flip from preview decorations; draw capsule/caption as overlays.
+- R6-F8 / F10 / F11 / F13 / F14 — NavigatorOutline / NavigatorOutlineViews — outline order is preorder (equals paint order only
+  when paint order follows the tree); Pages Up/Down order; VoiceOver gaps; "after" marker; scope gaps.
+- R7-F6 — WorkspaceCommandRegistry.swift — each Commands render evaluates ~30 availabilities; profile menu validation during
+  pan/zoom.
+- R7-F7 / R9-F9 — InspectorSection.swift — the Name field sets `siteforgeNativeTextEditor` only while focused; run
+  `testGeometryTransformPointerKeyboardNumericUndoRedoAndAccessibilityJourney`.
+- R7-F8 / F15 — WorkspaceCommandRegistry.swift — hand-written menu items vs the table; empty-query command list length.
+- R7-F13 — NavigatorOutlineViews.swift — ⌥⌘←/⌥⌘→ collapse/expand all collides with the nudges; needs another chord.
+- R8-F6 — WorkspaceShellView.swift (canvas chips) — binding chips ignore `clipRect` and the RTL leading edge.
+- R8-F7 — DocumentModel.swift — deleting the item a reference field default points to makes Apply fail generically.
+- R8-F11 — FooterContent.swift — QR regeneration retargets every sibling link equal to the old payload (owner, prompt 09).
+- R9-F10 — SiteForgeUITests — assert the Object Outlines toggle state before each click instead of a launch argument.
+- R10-F3 — CommandKernelTests — byte-identity tests are tautological; Mac golden comparison against pre-E2 output
+  (CODEX_MAC_CHECKS §3 step 8).
+- R10-F6 — ClipboardTransfer.swift — setting `version = 9` after an in-decode migration would bypass `validate()`'s older-version
+  checks if an envelope is re-encoded.
+- R10-F7 — ClipboardTransfer.swift — pasting a v ≤ 8 clipboard converts Design padding silently (needs UI in the paste summary).
+- R10-F9 — DocumentModel / PersistedHistory — discard persisted history when the document schema changes on open, and say so.
+- R11-F4 / F5 / F7 / F8 / F10 / F12 / F13 — WorkspaceShellView.swift (component Inspector) — Reset in the section header;
+  focus-loss/commit-request handling; OD-141 scope clear + announcement; outer-outer attribution; content-box wording;
+  rich-text default; "Value from collection" badge and "Show in Value Sources".
+- R11-F14 — WorkspaceShellView.swift — dead padding draft code; delete when compiling.
+- R12-F1 (design part) — ProjectPackage.swift — reuse an existing identical asset on v2 library import (remap carried
+  components) instead of the identity-conflict refusal applied by lane QM.
+- R12-F4 — ProjectPackage.swift — updating a library whose new version replaced a carried file under the same AssetID fails
+  with a misleading identity-conflict message; preview doesn't detect it.
+- R12-F5 — DocumentModel / WorkspaceShellModel / CanvasRendererCore — canvas/Preview in a non-default language may order lists
+  by translated values and use default formats, unlike export (Mac check whether the scene worker expands lists).
+- R12-F6 — DocumentLifecycle.swift — library resources always exported; no `components.library-resources` flag and no
+  read-only protection of carried assets (gate or record a decision).
+- R12-F7 — CanvasRendererCore / DocumentModel — `page-translation-missing` fires for every localized site (page names always
+  count); single-root rule refuses some edits generically.
+- R12-F8 — SiteValueFormatting.swift — verify the table against pinned CLDR 44 (bare `pt` → pt-PT formats, `de` medium,
+  `pl`/`tr` short, en-CA/en-AU abbreviations).
+- R12-F9 — docs/architecture-decisions — no ADR for component library file version 2 (ADR-0167 went to OD-091); next free ADR
+  number.
+- R12-F10 — Tests — no lifecycle-level v2 import test, no appearance-token paste test, no exported `/de/` item page test.
+- R13-F4 — PageInspectorView.swift — per-language title/description editable in Page scope (decided 9:35 PM EST, OD-189:
+  moved to Website Settings › page › Translations by lane QZ; review the move and the Apply identity rebase).
+- R13-F5 — WorkspaceShellView.swift — item Missing marker and the "N translations missing" count use different rules
+  (drafts vs published).
+- R13-F6 — WorkspaceShellView.swift — `missingItemTranslations` runs the full report on every Collections render; cache it.
+- R13-F7 — PageInspectorView / WorkspaceShellModel — one `pageTranslationStatus` for both groups and all pages.
+- R13-F10 — TransformModel / ComponentOverridePaths — an opacity-only Fill override passes the probe and is drawn on a Text/Image
+  root while the Inspector says "has no fill".
+- R13-F11 — WorkspaceShellView.swift — the library import resource summary stays on screen after Undo until the sheet closes.
 
 ## Stabilization implementation history — November 26–27
 
@@ -2039,7 +2376,7 @@ Named opt-in current-page copying reuses duplication and copies page metadata
 atomically; Header/Footer Include All Pages reuses the identity-gated registry;
 plain-Text selection defaults to Text Foreground beside Typography. Shared title
 resolution now reports its actual authored/site/Home/stored-default provenance.
-No live-linked Header/Footer model, new schema or original-site conversion.
+Superseded 2026-12-01 (OD-165, ADR-0165): a shared Site header/footer is approved — one site chrome graph, per-page Site / This page only / None, schema 28. Copy Header/Footer to Pages remains for independent copies.
 Bounded SF-0303-002/003/004/005/006, SF-0308-002/003/005/006,
 SF-0507-003/005/006, SF-0509-003/006, SF-0806-002/003/005/006,
 and SF-1207-003/005 remain Partial.
@@ -2130,7 +2467,7 @@ Plan: (1) close the accumulated full checkpoint before further product edits;
 (2) inventory actual old/new public-control actions, separating product friction
 from automation mistakes; (3) reuse existing page duplication in a named/route
 creation sheet and existing navigation commands for predictable page inclusion,
-without inventing cross-page live-linked Header/Footer semantics; (4) consolidate
+without inventing cross-page live-linked Header/Footer semantics (superseded by OD-165/ADR-0165: shared site header/footer); (4) consolidate
 safe contextual typography/color/direct edits using existing registries and
 scene drafts, preserving Return/Tab/Escape, stale/invalid neutrality and atomic
 Undo; (5) focused native/Safari checks on a normal duplicate, preserve the eight

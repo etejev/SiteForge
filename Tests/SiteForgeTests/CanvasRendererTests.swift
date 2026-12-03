@@ -1,6 +1,26 @@
 import XCTest
 @testable import SiteForge
 
+/// SF-1206-004, SF-1209-004: creates a foreign folder (with one file) or file at
+/// `url`, as another app would.
+private func exportIdentityWriteForeignItem(at url: URL, directory: Bool) throws {
+    if directory {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        try Data("foreign".utf8).write(to: url.appendingPathComponent("notes.txt"))
+    } else {
+        try Data("foreign".utf8).write(to: url)
+    }
+}
+
+/// Replaces the item at `url` with a foreign one. The new item exists before the
+/// old one is removed, so it can never reuse the approved item's inode.
+private func exportIdentityReplaceWithForeignItem(at url: URL, directory: Bool) throws {
+    let foreign = url.deletingLastPathComponent().appendingPathComponent("foreign-\(UUID().uuidString)")
+    try exportIdentityWriteForeignItem(at: foreign, directory: directory)
+    try FileManager.default.removeItem(at: url)
+    try FileManager.default.moveItem(at: foreign, to: url)
+}
+
 final class CanvasRendererTests: XCTestCase {
     // SF-LOCAL-BUILDER-016 / SF-1211-004, SF-1204-004.
     @MainActor
@@ -95,6 +115,373 @@ final class CanvasRendererTests: XCTestCase {
         catch { XCTAssertEqual(error as? LocalStaticBuildWriteError, .cancelled) }
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("index.html"), encoding: .utf8), "old")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path), ["website"])
+    }
+
+    // SF-1206-004 (ADR-0007): a folder that another app replaces while the
+    // build stages is never replaced. The foreign folder and its contents
+    // survive, and only SiteForge's private stage is removed.
+    func testStaticExportFolderPromotionRefusesItemReplacedDuringStaging() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-folder")
+        defer { try? fixture.cleanup() }
+        let destination = fixture.url.appendingPathComponent("website")
+        try LocalStaticBuildWriter.write(.init(revision: 1, files: [.init(path: "index.html", contents: "old")]),
+                                         to: destination, expectedRevision: 1)
+        let approved = try XCTUnwrap(StaticExportDestinationIdentity.current(at: destination))
+        XCTAssertTrue(approved.isDirectory)
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        XCTAssertThrowsError(try LocalStaticBuildWriter.write(next, to: destination, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approved,
+            beforePromotion: .init { try exportIdentityReplaceWithForeignItem(at: destination, directory: true) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("index.html").path))
+        XCTAssertNotEqual(StaticExportDestinationIdentity.current(at: destination), approved)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path), ["website"])
+    }
+
+    // SF-1209-004 (ADR-0007): the zip target has the same rule as the folder.
+    func testStaticExportZipPromotionRefusesItemReplacedDuringStaging() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-zip")
+        defer { try? fixture.cleanup() }
+        let destination = fixture.url.appendingPathComponent("Website.zip")
+        try LocalStaticBuildWriter.writeZipArchive(.init(revision: 1, files: [.init(path: "index.html", contents: "old")]),
+                                                   to: destination, expectedRevision: 1)
+        let approved = try XCTUnwrap(StaticExportDestinationIdentity.current(at: destination))
+        XCTAssertFalse(approved.isDirectory)
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(next, to: destination, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approved,
+            beforePromotion: .init { try exportIdentityReplaceWithForeignItem(at: destination, directory: false) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try Data(contentsOf: destination), Data("foreign".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path), ["Website.zip"])
+    }
+
+    // SF-1206-004, SF-1209-004: a destination that was empty when confirmed and
+    // is occupied before promotion needs a fresh decision for both targets.
+    func testStaticExportPromotionRefusesDestinationOccupiedAfterEmptyApproval() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-occupied")
+        defer { try? fixture.cleanup() }
+        let plan = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        XCTAssertNil(StaticExportDestinationIdentity.current(at: folder))
+        XCTAssertThrowsError(try LocalStaticBuildWriter.write(plan, to: folder, expectedRevision: 1,
+            beforePromotion: .init { try exportIdentityWriteForeignItem(at: folder, directory: true) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.html").path))
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(plan, to: archive, expectedRevision: 1,
+            beforePromotion: .init { try exportIdentityWriteForeignItem(at: archive, directory: false) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try Data(contentsOf: archive), Data("foreign".utf8))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+    }
+
+    // SF-1206-004, SF-1209-004: an approval names one item. When the item at the
+    // destination changed before writing starts, nothing is staged or replaced.
+    func testStaticExportRefusesApprovalForItemReplacedBeforeStaging() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-before")
+        defer { try? fixture.cleanup() }
+        let plan = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        try exportIdentityWriteForeignItem(at: folder, directory: true)
+        let approvedFolder = try XCTUnwrap(StaticExportDestinationIdentity.current(at: folder))
+        try exportIdentityReplaceWithForeignItem(at: folder, directory: true)
+        XCTAssertThrowsError(try LocalStaticBuildWriter.write(plan, to: folder, expectedRevision: 1,
+            replacingExisting: true, approvedDestination: approvedFolder)) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign")
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        try exportIdentityWriteForeignItem(at: archive, directory: false)
+        let approvedArchive = try XCTUnwrap(StaticExportDestinationIdentity.current(at: archive))
+        try exportIdentityReplaceWithForeignItem(at: archive, directory: false)
+        XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(plan, to: archive, expectedRevision: 1,
+            replacingExisting: true, approvedDestination: approvedArchive)) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try Data(contentsOf: archive), Data("foreign".utf8))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+    }
+
+    // SF-1206-004, SF-1209-004: confirmed replacement succeeds for both targets,
+    // the approved item is removed and no staging artifact remains.
+    func testStaticExportReplacesOnlyTheApprovedItemForBothTargets() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-replace")
+        defer { try? fixture.cleanup() }
+        let old = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "old")])
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        try LocalStaticBuildWriter.write(old, to: folder, expectedRevision: 1)
+        let approvedFolder = try XCTUnwrap(StaticExportDestinationIdentity.current(at: folder))
+        try LocalStaticBuildWriter.write(next, to: folder, expectedRevision: 2,
+                                         replacingExisting: true, approvedDestination: approvedFolder)
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("index.html"), encoding: .utf8), "new")
+        XCTAssertNotEqual(StaticExportDestinationIdentity.current(at: folder), approvedFolder)
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        try LocalStaticBuildWriter.writeZipArchive(old, to: archive, expectedRevision: 1)
+        let approvedArchive = try XCTUnwrap(StaticExportDestinationIdentity.current(at: archive))
+        try LocalStaticBuildWriter.writeZipArchive(next, to: archive, expectedRevision: 2,
+                                                   replacingExisting: true, approvedDestination: approvedArchive)
+        XCTAssertEqual(try StaticSiteZipArchive.storedEntries(Data(contentsOf: archive)).map(\.data), [Data("new".utf8)])
+        XCTAssertNotEqual(StaticExportDestinationIdentity.current(at: archive), approvedArchive)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+    }
+
+    // OD-153 amendment (owner 2026-12-01 1:43 PM, ADR-0153; SF-1206-004,
+    // SF-1209-004): another writer replaces the approved destination after the
+    // final identity check, so the exchange displaces a foreign item. The new
+    // website is at the destination, the foreign item is never deleted (it stays
+    // under the hidden stage name) and the error names that path, for both targets.
+    func testStaticExportRaceAfterFinalCheckKeepsTheForeignItemAndNamesItsPath() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-race")
+        defer { try? fixture.cleanup() }
+        let old = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "old")])
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        func retainedPath(_ error: Error) -> String? {
+            guard case .destinationChanged(let path)? = error as? LocalStaticBuildWriteError else {
+                XCTFail("Expected destinationChanged, got \(error)")
+                return nil
+            }
+            return path
+        }
+        let folder = fixture.url.appendingPathComponent("website")
+        try LocalStaticBuildWriter.write(old, to: folder, expectedRevision: 1)
+        let approvedFolder = try XCTUnwrap(StaticExportDestinationIdentity.current(at: folder))
+        var folderRetained: String?
+        XCTAssertThrowsError(try LocalStaticBuildWriter.write(next, to: folder, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approvedFolder,
+            beforeExchange: .init { try exportIdentityReplaceWithForeignItem(at: folder, directory: true) })) {
+            folderRetained = retainedPath($0)
+        }
+        let keptFolder = URL(fileURLWithPath: try XCTUnwrap(folderRetained), isDirectory: true)
+        XCTAssertTrue(keptFolder.lastPathComponent.hasPrefix(".siteforge-build-"), keptFolder.path)
+        XCTAssertEqual(try String(contentsOf: keptFolder.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign",
+                       "The foreign item is kept, never deleted")
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("index.html"), encoding: .utf8), "new")
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)),
+                       ["website", keptFolder.lastPathComponent])
+
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        try LocalStaticBuildWriter.writeZipArchive(old, to: archive, expectedRevision: 1)
+        let approvedArchive = try XCTUnwrap(StaticExportDestinationIdentity.current(at: archive))
+        var archiveRetained: String?
+        XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(next, to: archive, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approvedArchive,
+            beforeExchange: .init { try exportIdentityReplaceWithForeignItem(at: archive, directory: false) })) {
+            archiveRetained = retainedPath($0)
+        }
+        let keptArchive = URL(fileURLWithPath: try XCTUnwrap(archiveRetained), isDirectory: false)
+        XCTAssertTrue(keptArchive.lastPathComponent.hasPrefix(".siteforge-build-"), keptArchive.path)
+        XCTAssertEqual(keptArchive.pathExtension, "zip")
+        XCTAssertEqual(try Data(contentsOf: keptArchive), Data("foreign".utf8), "The foreign archive is kept, never deleted")
+        XCTAssertEqual(try StaticSiteZipArchive.storedEntries(Data(contentsOf: archive)).map(\.data), [Data("new".utf8)])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)),
+                       ["website", keptFolder.lastPathComponent, "Website.zip", keptArchive.lastPathComponent])
+        let diagnostic = StaticExportDiagnostic(target: .zipArchive, documentID: DocumentID(), plan: next, duration: .zero,
+                                                failure: .destinationChanged(retainedItemPath: keptArchive.path))
+        XCTAssertEqual(diagnostic.failureCategory, "destination-changed")
+    }
+
+    // Review R21-F2 / R19-F1 (OD-153 amendment, ADR-0153 Amendment 2): on a
+    // volume without RENAME_SWAP, an item that takes the destination after the
+    // approved item was moved aside means the website was NOT exported. The other
+    // item is untouched, the user's item is kept (never deleted) under the hidden
+    // name the error names, and the stage is still the caller's to remove.
+    func testNoExchangeReplaceWhenTheDestinationIsTakenReportsNotExportedAndKeepsTheUsersItem() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-no-exchange-taken")
+        defer { try? fixture.cleanup() }
+        let folder = fixture.url.appendingPathComponent("website")
+        try LocalStaticBuildWriter.write(LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "old")]),
+                                         to: folder, expectedRevision: 1)
+        let approved = try XCTUnwrap(StaticExportDestinationIdentity.current(at: folder))
+        let stage = fixture.url.appendingPathComponent(".siteforge-build-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        try Data("new".utf8).write(to: stage.appendingPathComponent("index.html"))
+        var movedAside: String?
+        XCTAssertThrowsError(try LocalStaticBuildWriter.replaceWithoutExchangeForTesting(stage, target: folder, expected: approved,
+            afterMoveAside: { try exportIdentityWriteForeignItem(at: folder, directory: true) })) { error in
+            guard case .destinationTakenDuringReplace(let path)? = error as? LocalStaticBuildWriteError else {
+                XCTFail("Expected destinationTakenDuringReplace, got \(error)")
+                return
+            }
+            movedAside = path
+        }
+        let kept = URL(fileURLWithPath: try XCTUnwrap(movedAside), isDirectory: true)
+        XCTAssertTrue(kept.lastPathComponent.hasPrefix(".siteforge-build-"), kept.path)
+        XCTAssertEqual(try String(contentsOf: kept.appendingPathComponent("index.html"), encoding: .utf8), "old",
+                       "The user's item is kept under the hidden name, never deleted")
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign",
+                       "The item that took the destination is untouched")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.html").path),
+                       "The website was not exported")
+        XCTAssertEqual(try String(contentsOf: stage.appendingPathComponent("index.html"), encoding: .utf8), "new",
+                       "The stage is still the caller's (write/writeZipArchive remove it)")
+        XCTAssertEqual(LocalStaticBuildWriteError.destinationTakenDuringReplace(movedAsidePath: kept.path).diagnosticCategory,
+                       "destination-taken")
+    }
+
+    // SF-1206-004, SF-1209-004 (ADR-0153): an item that appears at an empty
+    // destination after the final check is never replaced: the exclusive rename
+    // refuses it as "already exists", it is untouched and only the stage is removed.
+    func testStaticExportItemAppearingAfterFinalCheckIsNeverReplacedForBothTargets() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-late")
+        defer { try? fixture.cleanup() }
+        let plan = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        XCTAssertThrowsError(try LocalStaticBuildWriter.write(plan, to: folder, expectedRevision: 1,
+            beforeExchange: .init { try exportIdentityWriteForeignItem(at: folder, directory: true) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.html").path))
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(plan, to: archive, expectedRevision: 1,
+            beforeExchange: .init { try exportIdentityWriteForeignItem(at: archive, directory: false) })) {
+            XCTAssertEqual($0 as? LocalStaticBuildWriteError, .destinationExists)
+        }
+        XCTAssertEqual(try Data(contentsOf: archive), Data("foreign".utf8))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+    }
+
+    // Review R2-F5 (SF-1206-004, SF-1209-004, ADR-0153): the approved item is
+    // removed by someone else after the final check. Nothing is there, so the
+    // export creates the website instead of saying "already exists", and no
+    // hidden stage item is left behind, for both targets.
+    func testStaticExportApprovedItemVanishingAfterFinalCheckCreatesTheWebsite() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-vanished")
+        defer { try? fixture.cleanup() }
+        let old = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "old")])
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        try LocalStaticBuildWriter.write(old, to: folder, expectedRevision: 1)
+        let approvedFolder = try XCTUnwrap(StaticExportDestinationIdentity.current(at: folder))
+        try LocalStaticBuildWriter.write(next, to: folder, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approvedFolder,
+            beforeExchange: .init { try FileManager.default.removeItem(at: folder) })
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("index.html"), encoding: .utf8), "new")
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        try LocalStaticBuildWriter.writeZipArchive(old, to: archive, expectedRevision: 1)
+        let approvedArchive = try XCTUnwrap(StaticExportDestinationIdentity.current(at: archive))
+        try LocalStaticBuildWriter.writeZipArchive(next, to: archive, expectedRevision: 2,
+            replacingExisting: true, approvedDestination: approvedArchive,
+            beforeExchange: .init { try FileManager.default.removeItem(at: archive) })
+        XCTAssertEqual(try StaticSiteZipArchive.storedEntries(Data(contentsOf: archive)).map(\.data), [Data("new".utf8)])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+    }
+
+    // SF-1206-004, SF-1209-004: cancellation or a write failure at the promotion
+    // boundary keeps the approved item byte-for-byte and removes only the stage.
+    func testStaticExportCancellationAndFailureAtPromotionKeepTheApprovedItem() throws {
+        let fixture = try ApplicationOwnedTestFixture.create("export-identity-cancel")
+        defer { try? fixture.cleanup() }
+        let old = LocalStaticBuildPlan(revision: 1, files: [.init(path: "index.html", contents: "old")])
+        let next = LocalStaticBuildPlan(revision: 2, files: [.init(path: "index.html", contents: "new")])
+        let folder = fixture.url.appendingPathComponent("website")
+        let archive = fixture.url.appendingPathComponent("Website.zip")
+        try LocalStaticBuildWriter.write(old, to: folder, expectedRevision: 1)
+        try LocalStaticBuildWriter.writeZipArchive(old, to: archive, expectedRevision: 1)
+        let oldArchive = try Data(contentsOf: archive)
+        let approvedFolder = StaticExportDestinationIdentity.current(at: folder)
+        let approvedArchive = StaticExportDestinationIdentity.current(at: archive)
+        let outcomes: [(Error, LocalStaticBuildWriteError)] = [
+            (CancellationError(), .cancelled),
+            (CocoaError(.fileWriteOutOfSpace), .insufficientSpace),
+        ]
+        for (thrown, expected) in outcomes {
+            XCTAssertThrowsError(try LocalStaticBuildWriter.write(next, to: folder, expectedRevision: 2,
+                replacingExisting: true, approvedDestination: approvedFolder,
+                beforePromotion: .init { throw thrown })) {
+                XCTAssertEqual($0 as? LocalStaticBuildWriteError, expected)
+            }
+            XCTAssertThrowsError(try LocalStaticBuildWriter.writeZipArchive(next, to: archive, expectedRevision: 2,
+                replacingExisting: true, approvedDestination: approvedArchive,
+                beforePromotion: .init { throw thrown })) {
+                XCTAssertEqual($0 as? LocalStaticBuildWriteError, expected)
+            }
+            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("index.html"), encoding: .utf8), "old")
+            XCTAssertEqual(try Data(contentsOf: archive), oldArchive)
+            XCTAssertEqual(StaticExportDestinationIdentity.current(at: folder), approvedFolder)
+            XCTAssertEqual(StaticExportDestinationIdentity.current(at: archive), approvedArchive)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path)), ["website", "Website.zip"])
+        }
+    }
+
+    // SF-1209-004, SF-1211-004: Website Preview carries the panel's confirmed
+    // item to promotion; a changed destination is refused and kept, and a
+    // fresh confirmation then replaces it.
+    @MainActor func testBrowserPreviewExportRefusesDestinationChangedSinceConfirmation() async throws {
+        let fixture = try ApplicationOwnedTestFixture.create("preview-export-identity")
+        defer { try? fixture.cleanup() }
+        let document = ProjectCreation.blank()
+        let controller = BrowserPreviewController { _ in .opened }
+        defer { controller.stop() }
+        await controller.build(document: document, pageID: document.pages[0].id,
+            package: .init(document: document), isCurrent: { _, _ in true }).value
+        let plan = try XCTUnwrap(controller.plan)
+        let destination = fixture.url.appendingPathComponent("Website")
+        try exportIdentityWriteForeignItem(at: destination, directory: true)
+        let approved = try XCTUnwrap(StaticExportDestinationIdentity.current(at: destination))
+        try exportIdentityReplaceWithForeignItem(at: destination, directory: true)
+        let refused = try XCTUnwrap(controller.export(to: destination, replacingExisting: true, approvedDestination: approved))
+        await refused.value
+        XCTAssertEqual(controller.exportFailure, .destinationExists)
+        XCTAssertEqual(controller.lastExportDiagnostic?.failureCategory, "destination-exists")
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("notes.txt"), encoding: .utf8), "foreign")
+        let confirmed = try XCTUnwrap(StaticExportDestinationIdentity.current(at: destination))
+        let replaced = try XCTUnwrap(controller.export(to: destination, replacingExisting: true, approvedDestination: confirmed))
+        await replaced.value
+        XCTAssertNil(controller.exportFailure, controller.status)
+        for file in plan.files {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(file.path)), Data(file.contents.utf8))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("notes.txt").path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.url.path), ["Website"])
+    }
+
+    // SF-0803-004, SF-1201-004: Preview byte ranges clamp before the half-open
+    // conversion. Extreme, suffix and open-ended forms answer instead of trapping.
+    func testWebsitePreviewByteRangeClampsExtremeSuffixAndOpenEndedBounds() throws {
+        let maximum = String(Int.max), beyond = "99999999999999999999999"
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=0-\(maximum)", count: 10), 0..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=9-\(maximum)", count: 10), 9..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=3-\(beyond)", count: 10), 3..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=-\(maximum)", count: 10), 0..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=-\(beyond)", count: 10), 0..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=-10", count: 10), 0..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=-1", count: 1), 0..<1)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=0-0", count: 1), 0..<1)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=9-", count: 10), 9..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=9-9", count: 10), 9..<10)
+        XCTAssertEqual(WebsitePreviewHTTPContent.byteRange("bytes=007-008", count: 10), 7..<9)
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=\(maximum)-", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=\(maximum)-\(maximum)", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=\(beyond)-", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=-0", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=-", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=+1-2", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=1-+2", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=-+3", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=-1-2", count: 10))
+        XCTAssertNil(WebsitePreviewHTTPContent.byteRange("bytes=0-1", count: 0))
+
+        let content = try WebsitePreviewHTTPContent(plan: .init(revision: 1, files: [.init(path: "index.html", contents: "0123456789")]))
+        let ranged = content.response(to: Data("GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nRange: bytes=4-\(maximum)\r\n\r\n".utf8), port: 8080)
+        XCTAssertEqual(ranged.status, 206)
+        XCTAssertEqual(ranged.body, Data("456789".utf8))
+        XCTAssertEqual(ranged.contentRange, "bytes 4-9/10")
+        let suffix = content.response(to: Data("GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nRange: bytes=-\(beyond)\r\n\r\n".utf8), port: 8080)
+        XCTAssertEqual(suffix.status, 206)
+        XCTAssertEqual(suffix.body, Data("0123456789".utf8))
+        XCTAssertEqual(suffix.contentRange, "bytes 0-9/10")
+        let refused = content.response(to: Data("GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nRange: bytes=\(maximum)-\r\n\r\n".utf8), port: 8080)
+        XCTAssertEqual(refused.status, 416)
+        XCTAssertEqual(refused.contentRange, "bytes */10")
     }
 
     @MainActor func testBrowserExportPanelIntentCannotRetargetReplacementBuild() async throws {
@@ -841,8 +1228,11 @@ final class CanvasRendererTests: XCTestCase {
         XCTAssertEqual(failure.failureCategory, "archive-too-large")
         XCTAssertEqual(failure.documentToken, success.documentToken, "The token is stable for one document")
         let categories = [LocalStaticBuildWriteError.unsafeDestination, .destinationExists, .stale, .cancelled,
-                          .insufficientSpace, .permissionDenied, .writeFailed, .archiveTooLarge].map(\.diagnosticCategory)
+                          .insufficientSpace, .permissionDenied, .writeFailed, .archiveTooLarge,
+                          .destinationChanged(retainedItemPath: "/Users/someone/Sites/.siteforge-build-0"),
+                          .destinationTakenDuringReplace(movedAsidePath: "/Users/someone/Sites/.siteforge-build-1")].map(\.diagnosticCategory)
         XCTAssertEqual(Set(categories).count, categories.count, "Every failure has its own category")
+        XCTAssertFalse(categories.contains { $0.contains("/") || $0.contains("siteforge-build") }, "Categories carry no path")
     }
 
     // SF-1107-003/004 (OD-041): Check Website builds place site then page
@@ -1115,10 +1505,13 @@ final class CanvasRendererTests: XCTestCase {
         XCTAssertThrowsError(try StaticAssetExportPlanner.plan(index: .init(resources: [oversized]), blobs: [:])) {
             XCTAssertEqual($0 as? StaticAssetExportError, .oversized)
         }
-        let unsupported = ProjectResourceDescriptor(id: ResourceID(), filename: "a.gif", mediaType: "image/gif",
-            byteCount: 1, sha256: hash)
-        XCTAssertThrowsError(try StaticAssetExportPlanner.plan(index: .init(resources: [unsupported]), blobs: [:])) {
-            XCTAssertEqual($0 as? StaticAssetExportError, .unsupported)
+        // OD-158: TIFF and HEIC stay unsupported (GIF is exported; see the GIF output test).
+        for mediaType in [ImageAssetFormat.tiff.mediaType, ImageAssetFormat.heic.mediaType] {
+            let unsupported = ProjectResourceDescriptor(id: ResourceID(), filename: "a.image", mediaType: mediaType,
+                byteCount: 1, sha256: hash)
+            XCTAssertThrowsError(try StaticAssetExportPlanner.plan(index: .init(resources: [unsupported]), blobs: [:])) {
+                XCTAssertEqual($0 as? StaticAssetExportError, .unsupported, mediaType)
+            }
         }
 
         // SF-1206-003: unused project images are named once, without file names.
@@ -1811,6 +2204,158 @@ final class CanvasRendererTests: XCTestCase {
         XCTAssertThrowsError(try LocalStaticBuildWriter.write(unsafe, to: root.appendingPathComponent("bad"), expectedRevision: 1))
     }
 
+    // OD-158 (SF-1206-001/004/008): a used GIF is written with its original bytes
+    // as assets/<sha256>.gif, listed in the report and the Static Release manifest
+    // like any image, and builds the same way twice; TIFF and HEIC stay
+    // asset-unsupported with a clear repair and are never written.
+    func testStaticBuildExportsGIFOriginalBytesAndNamesTIFFAndHEICUnsupported() throws {
+        func gifOutputSite(_ format: ImageAssetFormat, _ bytes: Data)
+            -> (document: CanonicalDocument, nodeID: NodeID, descriptors: [ResourceID: ProjectResourceDescriptor], data: [ResourceID: Data]) {
+            let hash = ProjectResourceStore.digest(bytes)
+            let resourceID = ResourceID(), pageID = PageID(), nodeID = NodeID()
+            let asset = ImageAsset(resourceID: resourceID, displayName: "Spinner", originalFilename: "spinner." + format.rawValue,
+                format: format, pixelWidth: 1, pixelHeight: 1, byteCount: bytes.count, contentHash: hash)
+            let image = CanonicalImageStyle.namespace
+            let properties: [NodeProperty] = [
+                .init(key: .init(rawValue: "layout.x"), value: .number(0), origin: .defaulted),
+                .init(key: .init(rawValue: "layout.y"), value: .number(0), origin: .defaulted),
+                .init(key: .init(rawValue: "layout.width"), value: .number(20), origin: .defaulted),
+                .init(key: .init(rawValue: "layout.height"), value: .number(20), origin: .defaulted),
+                .init(key: .init(rawValue: image + "assetID"), value: .string(asset.id.description), origin: .authored),
+                .init(key: .init(rawValue: image + "fit"), value: .string(ImageFitMode.fit.rawValue), origin: .defaulted),
+                .init(key: .init(rawValue: image + "focal.x"), value: .number(0.5), origin: .defaulted),
+                .init(key: .init(rawValue: image + "focal.y"), value: .number(0.5), origin: .defaulted),
+                .init(key: .init(rawValue: image + "alt"), value: .string("Loading"), origin: .authored),
+                .init(key: .init(rawValue: image + "decorative"), value: .boolean(false), origin: .defaulted),
+            ]
+            let node = DocumentNode(id: nodeID, kind: .image, name: "Spinner", parent: .page(pageID), properties: properties)
+            let page = DocumentPage(id: pageID, name: "Home", route: .init(rawValue: "/"), role: .home,
+                                    rootNodeIDs: [nodeID], nodes: [node])
+            let descriptor = ProjectResourceDescriptor(id: resourceID, filename: asset.originalFilename, mediaType: format.mediaType,
+                                                       byteCount: bytes.count, sha256: hash)
+            return (CanonicalDocument(pages: [page], imageAssets: [asset]), nodeID, [resourceID: descriptor], [resourceID: bytes])
+        }
+        let gif = try XCTUnwrap(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
+        let hash = ProjectResourceStore.digest(gif)
+        let gifPath = "assets/" + hash + ".gif"
+        let site = gifOutputSite(.gif, gif)
+        let development = StaticBuildCompiler.compile(document: site.document, profileSelection: .init(profile: .development),
+                                                      resourceDescriptors: site.descriptors, resourceData: site.data)
+        let plan = try XCTUnwrap(development.plan, "\(development.findings.map(\.code))")
+        XCTAssertTrue(development.canWrite)
+        XCTAssertFalse(development.findings.contains { $0.code.hasPrefix("asset-") }, "\(development.findings.map(\.code))")
+        XCTAssertEqual(plan.binaryFiles.map(\.path), [gifPath])
+        XCTAssertEqual(plan.binaryFiles.first?.contents, gif, "The original bytes, unchanged")
+        let pages = plan.files.map(\.contents).joined()
+        XCTAssertTrue(pages.contains(" src=\"\(gifPath)\""), "The page's <img> shows the GIF")
+        XCTAssertFalse(pages.contains("data-siteforge-asset-state=\"missing\""), "The GIF is not written as missing")
+        XCTAssertFalse(pages.contains("spinner.gif"), "No file names")
+        let record = try XCTUnwrap(development.report?.outputFiles.first { $0.path == gifPath })
+        XCTAssertEqual(record, StaticOutputFileRecord(path: gifPath, bytes: gif.count, sha256: hash, cache: .immutable))
+
+        // Building the same project twice gives the same paths and bytes.
+        let again = StaticBuildCompiler.compile(document: site.document, profileSelection: .init(profile: .development),
+                                                resourceDescriptors: site.descriptors, resourceData: site.data)
+        XCTAssertEqual(again.plan, plan)
+
+        // Review R2: the same GIF as a Frame's image fill is the stylesheet's
+        // background, not "Missing local image fill"; one file serves both uses.
+        var filled = site.document
+        let backdrop = DocumentNode(kind: .frame, name: "Backdrop", parent: .page(filled.pages[0].id), properties: [
+            .init(key: .init(rawValue: "layout.x"), value: .number(0), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.y"), value: .number(40), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.width"), value: .number(20), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.height"), value: .number(20), origin: .defaulted),
+            .init(key: .init(rawValue: CanonicalImageFill.assetKey), value: .string(filled.imageAssets[0].id.description), origin: .authored),
+            .init(key: .init(rawValue: CanonicalImageFill.modeKey), value: .string(ImageFitMode.fit.rawValue), origin: .authored),
+        ])
+        filled.pages[0].nodes.append(backdrop)
+        filled.pages[0].rootNodeIDs.append(backdrop.id)
+        let fillBuild = StaticBuildCompiler.compile(document: filled, profileSelection: .init(profile: .development),
+                                                    resourceDescriptors: site.descriptors, resourceData: site.data)
+        let fillPlan = try XCTUnwrap(fillBuild.plan, "\(fillBuild.findings.map(\.code))")
+        let fillOutput = fillPlan.files.map(\.contents).joined()
+        XCTAssertTrue(fillOutput.contains("url(\"\(gifPath)\")"), "The Frame's background is the GIF")
+        XCTAssertFalse(fillOutput.contains("Missing local image fill"))
+        XCTAssertEqual(fillPlan.binaryFiles.map(\.path), [gifPath])
+        XCTAssertFalse(fillBuild.findings.contains { $0.code == "output-reference-unresolved" }, "\(fillBuild.findings.map(\.code))")
+
+        // Static Release lists the GIF in its integrity manifest.
+        let release = StaticBuildCompiler.compile(document: site.document, profileSelection: .init(profile: .staticRelease),
+                                                  resourceDescriptors: site.descriptors, resourceData: site.data)
+        let releasePlan = try XCTUnwrap(release.plan, "\(release.findings.map(\.code))")
+        let manifestText = try XCTUnwrap(releasePlan.files.first { $0.path == StaticOutputManifest.fileName }?.contents)
+        let manifest = try JSONDecoder().decode(StaticOutputManifest.self, from: Data(manifestText.utf8))
+        XCTAssertTrue(manifest.files.contains(record), "\(manifest.files.map(\.path))")
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let destination = root.appendingPathComponent("site")
+        try LocalStaticBuildWriter.write(plan, to: destination, expectedRevision: site.document.revision)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(gifPath)), gif)
+
+        for format in [ImageAssetFormat.tiff, .heic] {
+            let refused = gifOutputSite(format, Data(("not-for-browsers-" + format.rawValue).utf8))
+            let compiled = StaticBuildCompiler.compile(document: refused.document, profileSelection: .init(profile: .development),
+                                                       resourceDescriptors: refused.descriptors, resourceData: refused.data)
+            let finding = try XCTUnwrap(compiled.findings.first { $0.code == "asset-unsupported" }, format.rawValue)
+            XCTAssertEqual(finding.severity, .unsupported)
+            XCTAssertEqual(finding.affectedNodeID, refused.nodeID, "The report points at the Image that shows it")
+            XCTAssertTrue(finding.explanation.contains("TIFF or HEIC"), finding.explanation)
+            XCTAssertEqual(finding.repair, "Replace the image in Assets with a PNG, JPEG, GIF or SVG version.")
+            XCTAssertFalse(compiled.plan?.binaryFiles.contains { $0.path.hasPrefix("assets/") } ?? false, "Never written")
+        }
+    }
+
+    // OD-045 (review R3): an SVG whose stored bytes are intact but which today's
+    // cleaning rules reject (CSS image-set(), kept by an earlier version) is not
+    // called corrupt. It is still never written, and the report points at the
+    // Image with a re-import repair. Damaged bytes stay "asset-corrupt".
+    func testStaticBuildNamesIntactSVGFromAnOlderCleaningRuleInsteadOfCorrupt() throws {
+        let bytes = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" style="fill: -webkit-image-set('x.png' 1x)"/></svg>"#.utf8)
+        XCTAssertFalse(SVGAssetSanitizer.isCanonicalSanitized(bytes), "Today's rules reject image-set()")
+        let hash = ProjectResourceStore.digest(bytes)
+        let resourceID = ResourceID(), pageID = PageID(), nodeID = NodeID()
+        let asset = ImageAsset(resourceID: resourceID, displayName: "Badge", originalFilename: "badge.svg",
+            format: .svg, pixelWidth: 1, pixelHeight: 1, byteCount: bytes.count, contentHash: hash)
+        let image = CanonicalImageStyle.namespace
+        let properties: [NodeProperty] = [
+            .init(key: .init(rawValue: "layout.x"), value: .number(0), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.y"), value: .number(0), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.width"), value: .number(20), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.height"), value: .number(20), origin: .defaulted),
+            .init(key: .init(rawValue: image + "assetID"), value: .string(asset.id.description), origin: .authored),
+            .init(key: .init(rawValue: image + "fit"), value: .string(ImageFitMode.fit.rawValue), origin: .defaulted),
+            .init(key: .init(rawValue: image + "focal.x"), value: .number(0.5), origin: .defaulted),
+            .init(key: .init(rawValue: image + "focal.y"), value: .number(0.5), origin: .defaulted),
+            .init(key: .init(rawValue: image + "alt"), value: .string("Badge"), origin: .authored),
+            .init(key: .init(rawValue: image + "decorative"), value: .boolean(false), origin: .defaulted),
+        ]
+        let node = DocumentNode(id: nodeID, kind: .image, name: "Badge", parent: .page(pageID), properties: properties)
+        let page = DocumentPage(id: pageID, name: "Home", route: .init(rawValue: "/"), role: .home,
+                                rootNodeIDs: [nodeID], nodes: [node])
+        let document = CanonicalDocument(pages: [page], imageAssets: [asset])
+        let descriptor = ProjectResourceDescriptor(id: resourceID, filename: asset.originalFilename,
+                                                   mediaType: ImageAssetFormat.svg.mediaType, byteCount: bytes.count, sha256: hash)
+        let compiled = StaticBuildCompiler.compile(document: document, profileSelection: .init(profile: .development),
+                                                   resourceDescriptors: [resourceID: descriptor], resourceData: [resourceID: bytes])
+        let finding = try XCTUnwrap(compiled.findings.first { $0.code == StaticBuildCompiler.outdatedSVGCode },
+                                    "\(compiled.findings.map(\.code))")
+        XCTAssertEqual(finding.severity, .error, "It still fails closed")
+        XCTAssertEqual(finding.affectedNodeID, nodeID)
+        XCTAssertEqual(finding.repair, "Import the original SVG again in Assets so it is cleaned with the current rules, or replace the image.")
+        XCTAssertFalse(compiled.findings.contains { $0.code == "asset-corrupt" }, "\(compiled.findings.map(\.code))")
+        XCTAssertFalse(compiled.canWrite)
+        XCTAssertFalse(compiled.plan?.binaryFiles.contains { $0.path.hasPrefix("assets/") } ?? false, "Never written")
+
+        // Bytes that no longer match their hash are still damaged.
+        let damaged = StaticBuildCompiler.compile(document: document, profileSelection: .init(profile: .development),
+            resourceDescriptors: [resourceID: descriptor], resourceData: [resourceID: bytes + Data(" ".utf8)])
+        XCTAssertTrue(damaged.findings.contains { $0.code == "asset-corrupt" }, "\(damaged.findings.map(\.code))")
+        XCTAssertFalse(damaged.findings.contains { $0.code == StaticBuildCompiler.outdatedSVGCode })
+    }
+
     // SF-AUTHORING-113, SF-0905-003/004/008, SF-1204-004/008 — static
     // output must fail closed when retained instance intent no longer has a
     // definition binding, without placing authored content in diagnostics.
@@ -1972,6 +2517,55 @@ final class CanvasRendererTests: XCTestCase {
     }
 
     // SF-0407-003, SF-0407-004
+    // OD-157 (owner 2026-12-01 11:53 AM EST): on a page with page flow a visible
+    // container below full opacity is painted with its contents as one group
+    // (nested groups inside it); static-layout pages keep per-object opacity, a
+    // hidden container never groups, and every object is painted exactly once.
+    func testOpacityGroupingPaintsATranslucentContainerWithItsContentsOnlyOnPageFlowPages() {
+        func object(_ id: NodeID, parent: NodeID?, order: Int, opacity: Double, visible: Bool = true) -> CanvasRenderObject {
+            CanvasRenderObject(id: id, frame: WorldRect(origin: .init(x: 0, y: 0), size: .init(width: 100, height: 100)),
+                               clipRect: nil, paintOrder: order, style: .frameSurface, isVisible: visible,
+                               accessibilityLabel: "Object \(order)", opacity: opacity, parentNodeID: parent)
+        }
+        let outerID = NodeID(), childID = NodeID(), innerID = NodeID(), grandchildID = NodeID(), siblingID = NodeID()
+        let objects: [CanvasRenderObject] = [
+            object(outerID, parent: nil, order: 0, opacity: 0.5),
+            object(childID, parent: outerID, order: 1, opacity: 1),
+            object(innerID, parent: outerID, order: 2, opacity: 0.8),
+            object(grandchildID, parent: innerID, order: 3, opacity: 0.9),
+            object(siblingID, parent: nil, order: 4, opacity: 0.6),
+        ]
+        let flat: [CanvasOpacityGrouping.Step] = objects.indices.map { index in
+            CanvasOpacityGrouping.Step.paint(index: index, opacity: objects[index].opacity)
+        }
+        XCTAssertEqual(CanvasOpacityGrouping.steps(for: objects, groupsContents: false), flat)
+        let grouped: [CanvasOpacityGrouping.Step] = [
+            .beginGroup(rootID: outerID, opacity: 0.5), .paint(index: 0, opacity: 1),
+            .paint(index: 1, opacity: 1),
+            .beginGroup(rootID: innerID, opacity: 0.8), .paint(index: 2, opacity: 1), .paint(index: 3, opacity: 0.9), .endGroup,
+            .endGroup,
+            .paint(index: 4, opacity: 0.6),
+        ]
+        XCTAssertEqual(CanvasOpacityGrouping.steps(for: objects, groupsContents: true), grouped)
+        let enclosing = CanvasOpacityGrouping.enclosingOpacity(for: objects, groupsContents: true)
+        XCTAssertEqual(enclosing[childID], 0.5)
+        XCTAssertEqual(enclosing[innerID], 0.5, "A nested root's own opacity is applied by its own group")
+        XCTAssertEqual(enclosing[grandchildID] ?? 0, 0.4, accuracy: 0.000_001)
+        XCTAssertNil(enclosing[outerID])
+        XCTAssertNil(enclosing[siblingID])
+        XCTAssertEqual(CanvasOpacityGrouping.enclosingOpacity(for: objects, groupsContents: false), [:])
+
+        var hiddenOuter = objects
+        hiddenOuter[0] = object(outerID, parent: nil, order: 0, opacity: 0.5, visible: false)
+        let hiddenSteps: [CanvasOpacityGrouping.Step] = [
+            .paint(index: 0, opacity: 0.5), .paint(index: 1, opacity: 1),
+            .beginGroup(rootID: innerID, opacity: 0.8), .paint(index: 2, opacity: 1), .paint(index: 3, opacity: 0.9), .endGroup,
+            .paint(index: 4, opacity: 0.6),
+        ]
+        XCTAssertEqual(CanvasOpacityGrouping.steps(for: hiddenOuter, groupsContents: true), hiddenSteps)
+        XCTAssertFalse(CanvasOpacityGrouping.groupsContents(of: nil))
+    }
+
     func testVisibilityAndClippingControlRenderingAndHitTesting() throws {
         let base = try makeFixture(count: 3, overlapping: true)
         let hidden = CanvasRenderObject(
@@ -3899,12 +4493,18 @@ final class CanvasRendererTests: XCTestCase {
             nodes: [buttonRoot, label] + parts))
 
         let cardID = PageID(), cardRootID = NodeID()
-        let nested = (0..<buttonsPerCard).map { index in
-            DocumentNode(kind: .component, name: "Button", parent: .node(cardRootID),
-                properties: geometry(16 + Double(index % 2) * 140, 140 - Double(index / 2) * 60, 120, 40)
-                    + [reference(buttonID)] + (index == 0 ? [.init(
-                        key: .init(rawValue: CanonicalComponentText.overrideKey(propertyID)),
-                        value: .string("Buy"), origin: .authored)] : []))
+        let nested: [DocumentNode] = (0..<buttonsPerCard).map { index in
+            let x = 16 + Double(index % 2) * 140
+            let y = 140 - Double(index / 2) * 60
+            var properties = geometry(x, y, 120, 40)
+            properties.append(reference(buttonID))
+            if index == 0 {
+                properties.append(NodeProperty(
+                    key: .init(rawValue: CanonicalComponentText.overrideKey(propertyID)),
+                    value: .string("Buy"), origin: .authored
+                ))
+            }
+            return DocumentNode(kind: .component, name: "Button", parent: .node(cardRootID), properties: properties)
         }
         let cardRoot = DocumentNode(id: cardRootID, kind: .frame, name: "Card", parent: .page(cardID),
             childIDs: nested.map(\.id), properties: geometry(0, 0, 320, 200))

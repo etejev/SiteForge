@@ -2,7 +2,10 @@
 """Actual-browser checks for the SiteForge interaction and motion runtimes.
 
 SF-1101-006/008, SF-1104-004/006/008, SF-1105-002/006/008 (C10, ADR-0065);
-SF-1106-006/008 key presses, bound text and announced opener state (C6/C7, ADR-0066).
+SF-1106-006/008 key presses, bound text and announced opener state (C6/C7, ADR-0066);
+SF-1101-004 a control whose only action lost its target, SF-1105-004 overlay cleanup after use and an
+outside click, and SF-1205-003/008 the same journey from Static Release's one content-hashed runtime
+(lane Q11, ADR-0124).
 Invoked by TransformModelTests.testInteractionAndMotionRuntimesActualBrowserFocusTrapEscapePlacementAndReveal
 with one site compiled by MultiPageStaticBuildPlanner (fixture: interactions). It reuses the
 Flow harness's owned temporary Chrome profile, loopback DevTools client and loopback static
@@ -13,7 +16,9 @@ Fixture (static layout, so every object is its own element and contents name the
 an "Open dialog" button opens a modal whose two buttons are its contents; an "Open menu" button
 near the left edge opens a menu (placement below) with three buttons; a container far down the
 page reveals on scroll together with its text; a "Key panel" frame (the website adds it to the Tab order)
-sets page variables on Enter, Down Arrow and Escape, and two texts show those variables.
+sets page variables on Enter, Down Arrow and Escape, and two texts show those variables. A "Broken action"
+button's only action opens an overlay that no longer exists. The Swift test writes the same plan twice:
+Development output in interactions/ and Static Release output in interactions-release/.
 """
 import argparse
 import html
@@ -33,17 +38,22 @@ FLOW = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FLOW)
 
 REQUIREMENTS = ['SF-1101-006', 'SF-1101-008', 'SF-1104-004', 'SF-1104-006', 'SF-1104-008', 'SF-1105-002',
-                'SF-1105-006', 'SF-1105-008', 'SF-1106-006', 'SF-1106-008']
+                'SF-1105-006', 'SF-1105-008', 'SF-1106-006', 'SF-1106-008', 'SF-1101-004', 'SF-1105-004',
+                'SF-1205-003', 'SF-1205-008']
 CASES = ['runtimes-load-from-the-site', 'modal-opens-centred-with-backdrop-and-focus',
          'modal-keeps-tab-focus-inside', 'escape-closes-modal-and-restores-focus',
          'menu-opens-below-trigger-and-arrow-keys-move', 'menu-flips-above-at-viewport-edge',
          'reveal-on-scroll-includes-container-contents', 'reduced-motion-and-no-javascript-keep-content-visible',
          'key-press-runs-only-on-the-focused-object', 'bound-text-starts-with-value-and-follows-variable',
-         'openers-announce-popup-and-expanded-state']
+         'openers-announce-popup-and-expanded-state', 'missing-target-control-stays-disabled-and-inert',
+         'menu-closes-after-use-and-outside-click-and-cleans-up', 'static-release-runtime-bundle-runs-the-same-journey']
 FIXTURE = 'interactions'
+RELEASE_FIXTURE = 'interactions-release'  # The same plan compiled with the Static Release profile.
 # Labels written by the Swift fixture (TransformModelTests.interactionBrowserFixture).
 OPEN_DIALOG, OPEN_MENU = 'Open dialog', 'Open menu'
 DIALOG_ITEMS, MENU_ITEMS = ('Confirm', 'Cancel'), ('First', 'Second', 'Third')
+BROKEN = 'Broken action'  # Its only action opens an overlay that is not on the page.
+OUTSIDE = (1200, 850)     # A viewport point over no object (the fixture places nothing there).
 # Values the fixture's variables take: Status starts Ready, Enter sets Entered, Escape sets Escaped;
 # Step starts 0 and Down Arrow sets 2. Bound texts are listed in page order (Status, Step).
 STATUS_VALUES, STEP_VALUES = ('Ready', 'Entered', 'Escaped'), ('0', '2')
@@ -61,6 +71,16 @@ def key_events(key, shift=False):
     # on macOS after Enter and suspend the page's animation frames.
     base = dict(key=key, code=key, windowsVirtualKeyCode=KEYS[key], modifiers=8 if shift else 0)
     return [dict(base, type='rawKeyDown'), dict(base, type='keyUp')]
+
+
+def release_bundle_parts(scripts):
+    """The parts a Static Release page runs, read from its one content-hashed siteforge-runtime.<sha256>.js
+    ({src, parts} as written in the page); None when the page also loads a readable siteforge-<part>.js
+    file, loads no bundle or more than one."""
+    sources = [((script.get('src') or ''), (script.get('parts') or '').split()) for script in scripts]
+    bundles = [parts for source, parts in sources if FLOW.RUNTIME_BUNDLE.search(source)]
+    readable = [source for source, _ in sources if re.search(r'(?:^|/)siteforge-[a-z]+\.js$', source)]
+    return bundles[0] if len(bundles) == 1 and not readable else None
 
 
 def union(rects):
@@ -154,13 +174,16 @@ class Page:
         if control.get('disabled'):
             raise AssertionError(f'control {label} stayed disabled after the interaction runtime loaded')
         rect = control['rect']
-        x, y = rect['x'] + rect['w'] / 2, rect['y'] + rect['h'] / 2
+        self.pointer_click(rect['x'] + rect['w'] / 2, rect['y'] + rect['h'] / 2, f'clicking {label}')
+        return rect
+
+    def pointer_click(self, x, y, reason):
+        """One left click at a viewport point (move, press, release), then two animation frames."""
         self.browser.page.call('Input.dispatchMouseEvent', dict(type='mouseMoved', x=x, y=y, button='none', buttons=0))
         for kind, buttons in (('mousePressed', 1), ('mouseReleased', 0)):
             self.browser.page.call('Input.dispatchMouseEvent', dict(type=kind, x=x, y=y, button='left', buttons=buttons,
                                                                     clickCount=1))
-        self.frames(f'after clicking {label}')
-        return rect
+        self.frames(f'after {reason}')
 
     def overlay_state(self, kind):
         return self.evaluate(f"""(()=>{{const o=__sf.overlay({json.dumps(kind)});if(!o)return null;
@@ -200,6 +223,7 @@ def run_cases(page, base, captures):
     """Runs every case in CASES order; each case loads a fresh document."""
     cases = []
     site = base + FIXTURE + '/index.html'
+    release = base + RELEASE_FIXTURE + '/index.html'
 
     def record(name, body):
         started = time.perf_counter()
@@ -390,22 +414,99 @@ def run_cases(page, base, captures):
                 f'closed state or focus return is wrong {closed}')
         return dict(before=before, opened=opened, closed=closed, backdrop=backdrop)
 
+    def missing_target():
+        # SF-1101-004: the build leaves out an action whose target is gone, so the button keeps the
+        # static page's disabled state; clicking it opens nothing and changes no variable.
+        page.load(site)
+        probe = ("(()=>{const e=__sf.control(" + json.dumps(BROKEN) + ");return e?{disabled:e.disabled,"
+                 "aria:e.getAttribute('aria-disabled'),events:e.hasAttribute('data-siteforge-events'),"
+                 "popup:e.getAttribute('aria-haspopup'),expanded:e.getAttribute('aria-expanded'),rect:__sf.rect(e)}:null;})()")
+        before = page.evaluate(probe)
+        require(before, f'the fixture has no {BROKEN} control')
+        require(before['disabled'] and before['aria'] == 'true' and not before['events'],
+                f'a control whose only action lost its target is not disabled and inert {before}')
+        require(before['popup'] is None and before['expanded'] is None, f'the control announces an overlay it cannot open {before}')
+        bound = page.evaluate('__sf.bound()')
+        rect = before['rect']
+        page.pointer_click(rect['x'] + rect['w'] / 2, rect['y'] + rect['h'] / 2, f'clicking {BROKEN}')
+        after = page.evaluate(probe)
+        modal, menu = page.overlay_state('modal'), page.overlay_state('menu')
+        require(after['disabled'] and modal['hidden'] and menu['hidden'] and modal['backdrops'] == 0,
+                f'clicking the disabled control changed the page {after} {modal} {menu}')
+        require(page.evaluate('__sf.bound()') == bound, 'clicking the disabled control changed a variable')
+        require(page.evaluate('__sf.focused()') != BROKEN, 'the disabled control took focus')
+        return dict(before=before, after=after)
+
+    def menu_cleanup():
+        # SF-1105-004: using a menu item, or clicking outside, closes the menu and removes what opening
+        # it added (placement, open state); using an item returns focus to the opener.
+        page.load(site)
+        expanded = f"__sf.control({json.dumps(OPEN_MENU)}).getAttribute('aria-expanded')"
+        page.click(OPEN_MENU)
+        page.click(MENU_ITEMS[1])
+        used = page.overlay_state('menu')
+        require(used['hidden'] and used['shownMembers'] == 0 and all(value == '' for value in used['translate']),
+                f'using a menu item did not close and reset the menu {used}')
+        require(used['focused'] == OPEN_MENU and page.evaluate(expanded) == 'false',
+                f'after using an item focus or open state is wrong {used}')
+        page.click(OPEN_MENU)
+        reopened = page.overlay_state('menu')
+        require(not reopened['hidden'] and page.evaluate(expanded) == 'true', f'the menu did not open again {reopened}')
+        page.pointer_click(*OUTSIDE, 'clicking outside the menu')
+        outside = page.overlay_state('menu')
+        require(outside['hidden'] and outside['shownMembers'] == 0 and all(value == '' for value in outside['translate']),
+                f'an outside click did not close and reset the menu {outside}')
+        require(page.evaluate(expanded) == 'false' and outside['backdrops'] == 0, f'open state left behind {outside}')
+        return dict(used=used, outside=outside)
+
+    def release_parity():
+        # SF-1205-003/008 (ADR-0124): Static Release replaces the readable runtime files with one
+        # content-hashed file that names the parts the page uses; the same journey behaves the same.
+        page.load(release)
+        runtime = page.evaluate("""(()=>({scripts:Array.from(document.scripts).map(s=>({src:s.getAttribute('src'),
+            parts:s.getAttribute('data-siteforge-runtime')})),
+            origin:Array.from(document.scripts).every(s=>!s.src||new URL(s.src).origin===location.origin),
+            ready:document.documentElement.classList.contains('sf-motion-ready')}))()""")
+        parts = release_bundle_parts(runtime['scripts'])
+        require(parts == ['motion', 'events'], f'Static Release does not run one hashed runtime with motion and events {runtime}')
+        require(runtime['origin'] and runtime['ready'], f'the hashed runtime is not local or did not start {runtime}')
+        page.click(OPEN_DIALOG)
+        opened = page.overlay_state('modal')
+        require(not opened['hidden'] and opened['backdrops'] == 1 and opened['focused'] == DIALOG_ITEMS[0],
+                f'the modal does not open the same way {opened}')
+        page.press('Escape')
+        closed = page.overlay_state('modal')
+        require(closed['hidden'] and closed['backdrops'] == 0 and closed['focused'] == OPEN_DIALOG,
+                f'Escape does not close the modal and restore focus the same way {closed}')
+        page.evaluate('__sf.keyPanel().focus()')
+        page.press('Enter')
+        bound = page.evaluate('__sf.bound()')
+        require(bound == [STATUS_VALUES[1], STEP_VALUES[0]], f'the key press and bound text differ {bound}')
+        page.evaluate("document.querySelector('[data-siteforge-entrance]').scrollIntoView({block:'center'})")
+        revealed = FLOW.wait_until(lambda: page.evaluate("""(()=>{const c=document.querySelector('[data-siteforge-entrance]');
+            return __sf.group(c).every(e=>e.classList.contains('sf-motion-entered')&&getComputedStyle(e).opacity==='1');})()"""), 5)
+        require(revealed, 'the container and its contents did not reveal from the hashed runtime')
+        return dict(parts=parts, bound=bound)
+
     for name, body in zip(CASES, [loaded, open_modal, tab_trap, escape, menu_below, menu_flips, reveal,
-                                  visible_without_motion, key_presses, bound_text, openers]):
+                                  visible_without_motion, key_presses, bound_text, openers, missing_target,
+                                  menu_cleanup, release_parity]):
         record(name, body)
     return cases
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--root', type=Path, required=True, help='directory containing the interactions/ site')
+    parser.add_argument('--root', type=Path, required=True,
+                        help='directory containing the interactions/ and interactions-release/ sites')
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--captures', type=Path, required=True)
     parser.add_argument('--timeout', type=int, default=180)
     args = parser.parse_args()
     args.captures.mkdir(parents=True, exist_ok=True)
-    if not (args.root / FIXTURE / 'index.html').is_file():
-        raise SystemExit(f'Missing compiled fixture site: {FIXTURE}')
+    for fixture in (FIXTURE, RELEASE_FIXTURE):
+        if not (args.root / fixture / 'index.html').is_file():
+            raise SystemExit(f'Missing compiled fixture site: {fixture}')
     cases, version, failure, browser = [], None, None, None
 
     class Handler(http.server.SimpleHTTPRequestHandler):

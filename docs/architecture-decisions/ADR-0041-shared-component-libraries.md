@@ -110,3 +110,14 @@ known-good content.
 
 Remove the menu item, sheet and commit guard; `libraries/` members are then
 preserved unknown optional members and the copies stay ordinary content.
+
+## Amendments (2026-12-01, AWS Quick lanes; unverified)
+
+- Unreadable records (lane Q04, audit finding 5): when the library records cannot be read, the commit guard protects every
+  component definition and color token present before a new command, and refuses changes to them with a specific recovery
+  message, until the owner removes all library records. Absence of library records imposes no restriction.
+- Snapshot restore and Restore Original are new commands and are refused the same way while records are unverifiable
+  (review R1, lane PBF; owner 2026-12-01 1:37 PM EST: keep this behavior).
+- Component library file version 2 (images and project fonts): see ADR-0171 and OD-050c; version 1 is unchanged.
+- The upgrade to document schema 29 re-records the digest of imported copies whose Design padding became Inner spacing, so
+  their status stays Current (`ComponentLibraries.recordingUpgradedDigests`, review R21-F1, lane G1).

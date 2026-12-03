@@ -190,7 +190,8 @@ final class AppMetadataTests: XCTestCase {
             .navigatorPage(second), .navigatorMore(second), .viewportPreset, .viewportWidth, .viewportCompare, .viewportGrid,
             .viewportZoomOut, .viewportZoomIn,
             .viewportFitCanvas, .viewportCanvas,
-            .inspectorDesign, .inspectorLayout, .inspectorContent, .inspectorInteractions, .inspectorAccessibility,
+            // Phase C1 (owner 2026-12-01 2:11 PM): three Inspector panes; `.inspectorDesign` is Properties.
+            .inspectorDesign, .inspectorInteractions, .inspectorAccessibility,
         ])
         for (index, value) in order.enumerated() {
             XCTAssertEqual(

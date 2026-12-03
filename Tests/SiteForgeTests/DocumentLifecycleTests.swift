@@ -3,6 +3,26 @@ import Darwin
 import XCTest
 @testable import SiteForge
 
+/// OD-050a tests: a settable lifecycle clock (Sendable for `LifecycleClock`).
+private final class AutomaticSnapshotTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date) { current = start }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(minutes: Double) {
+        lock.lock()
+        current = current.addingTimeInterval(minutes * 60)
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class DocumentLifecycleTests: XCTestCase {
     nonisolated(unsafe) private var fixtureLease: ApplicationOwnedTestFixture!
@@ -1135,6 +1155,203 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertTrue(records.contains { $0.failureCategory == "same-source" })
     }
 
+    // SF-1306-002, SF-1306-004, SF-1306-005 (OD-043, ADR-0040, lane Q13): two
+    // stored versions compare by identity and never go stale; choosing another
+    // version discards the shown result and cancels a run for the previous pair.
+    func testCompareVersionsComparesTwoStoredVersionsAndDiscardsResultsForAnotherPair() async throws {
+        let controller = makeController()
+        let quiet = AccessibilityAnnouncementPoster { _ in }
+        let first = try controller.createProjectSnapshot(named: "First")
+        try addPage("Pricing", to: controller)
+        let second = try controller.createProjectSnapshot(named: "Second")
+        try addPage("Team", to: controller)
+
+        let model = ProjectComparisonModel(lifecycle: controller, baseline: first.id, target: second.id, announcer: quiet)
+        XCTAssertEqual(model.baselineID, first.id)
+        XCTAssertEqual(model.targetID, second.id)
+        model.compare()
+        await awaitProjectComparison(model)
+        let stored = try XCTUnwrap(model.readyComparison, "Expected a comparison, got \(model.phase)")
+        XCTAssertEqual(stored.baselineName, "First")
+        XCTAssertEqual(stored.targetName, "Second")
+        XCTAssertEqual(stored.baselineSnapshotID, first.id)
+        XCTAssertEqual(stored.targetSnapshotID, second.id)
+        XCTAssertEqual(stored.baselineRevision, first.documentRevision)
+        XCTAssertEqual(stored.targetRevision, second.documentRevision)
+        XCTAssertEqual(stored.changes.count, 1)
+        XCTAssertEqual(stored.filtered(area: .pages, kind: .added).first?.after?.hasPrefix("Pricing"), true)
+        try addPage("Contact", to: controller)
+        XCTAssertFalse(model.isStale(headRevision: controller.session.document.revision),
+                       "A comparison of two stored versions does not depend on the current document")
+
+        model.targetID = nil
+        XCTAssertEqual(model.phase, .idle, "The result of the previous pair is not shown for the new one")
+        XCTAssertNil(model.readyComparison)
+        model.compare()
+        XCTAssertEqual(model.phase, .comparing)
+        model.baselineID = second.id
+        XCTAssertEqual(model.phase, .idle, "A run for the previous pair is cancelled")
+        XCTAssertEqual(model.diagnosticRecords.filter { $0.failureCategory == "cancelled" }.count, 1)
+        model.compare()
+        await awaitProjectComparison(model)
+        let current = try XCTUnwrap(model.readyComparison, "Expected a comparison, got \(model.phase)")
+        XCTAssertEqual(current.baselineName, "Second")
+        XCTAssertEqual(current.targetName, ProjectComparisonSource.currentDocumentName)
+        XCTAssertNil(current.targetSnapshotID)
+        XCTAssertEqual(current.filtered(area: .pages, kind: .added).count, 2, "Team and Contact")
+        XCTAssertEqual(try controller.projectSnapshots().map(\.id), [first.id, second.id], "Comparing never edits snapshots")
+    }
+
+    // SF-1306-006 (R1, lane PB2V): choosing other versions while a comparison is
+    // shown or running announces that it was cleared; a version change with
+    // nothing shown stays silent, and the visible status returns to the idle hint.
+    func testCompareVersionsAnnouncesAClearedResultWhenOtherVersionsAreChosen() async throws {
+        let controller = makeController()
+        var announcements: [String] = []
+        let poster = AccessibilityAnnouncementPoster { announcements.append($0) }
+        let first = try controller.createProjectSnapshot(named: "First")
+        try addPage("Pricing", to: controller)
+        let second = try controller.createProjectSnapshot(named: "Second")
+        let cleared = ProjectComparisonModel.clearedForOtherVersionsAnnouncement
+
+        let model = ProjectComparisonModel(lifecycle: controller, baseline: first.id, target: second.id, announcer: poster)
+        model.targetID = nil
+        XCTAssertEqual(announcements, [], "Nothing was shown, so nothing is announced")
+        model.targetID = second.id
+        model.compare()
+        await awaitProjectComparison(model)
+        XCTAssertNotNil(model.readyComparison, "Expected a comparison, got \(model.phase)")
+        let afterReady = announcements.count
+        model.targetID = nil
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(model.status, "")
+        XCTAssertEqual(Array(announcements.dropFirst(afterReady)), [cleared])
+
+        model.compare()
+        XCTAssertEqual(model.phase, .comparing)
+        let whileComparing = announcements.count
+        model.baselineID = second.id
+        XCTAssertEqual(model.phase, .idle, "A run for the previous pair is cancelled")
+        XCTAssertEqual(model.status, "")
+        XCTAssertEqual(Array(announcements.dropFirst(whileComparing)), [cleared])
+        model.baselineID = first.id
+        XCTAssertEqual(Array(announcements.dropFirst(whileComparing)), [cleared], "An idle version change stays silent")
+    }
+
+    // SF-1301-004, SF-1301-005 (OD-043, ADR-0038, lane Q13): a snapshot whose
+    // image file is no longer in the project is refused before anything changes.
+    func testSnapshotRestoreRefusesAMissingImageFileAndKeepsHeadHistoryAndSnapshots() throws {
+        let controller = makeController()
+        let orphan = ImageAsset(resourceID: ResourceID(), displayName: "Orphan", originalFilename: "orphan.png", format: .png,
+                                pixelWidth: 8, pixelHeight: 6, byteCount: 1, contentHash: String(repeating: "c", count: 64))
+        try controller.session.execute(.insertImageAsset(InsertImageAssetCommand(asset: orphan, index: 0)))
+        let withImage = controller.session.document
+        let entry = try controller.createProjectSnapshot(named: "With image")
+        try controller.session.execute(.removeImageAsset(RemoveImageAssetCommand(assetID: orphan.id)))
+        let before = controller.stateSnapshot
+        let entries = try controller.projectSnapshots()
+
+        XCTAssertThrowsError(try controller.restoreProjectSnapshot(entry.id, keepingCurrentAs: "Before restoring")) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .missingResource)
+        }
+        XCTAssertEqual(controller.stateSnapshot, before, "Document, history and phase are unchanged")
+        XCTAssertEqual(try controller.projectSnapshots(), entries, "The current version is not kept for a refused restore")
+        XCTAssertTrue(controller.snapshotDiagnosticRecords.contains {
+            $0.operation == .restore && $0.failureCategory == "missing-resource"
+        })
+
+        try controller.session.undo()
+        XCTAssertEqual(controller.session.document.imageAssets, withImage.imageAssets)
+        try addPage("Pricing", to: controller)
+        let head = controller.session.document
+        try controller.restoreProjectSnapshot(entry.id)
+        XCTAssertEqual(controller.session.document.pages, withImage.pages, "Pages come back with their identities")
+        XCTAssertEqual(controller.session.document.imageAssets.map(\.id), [orphan.id])
+        XCTAssertEqual(controller.session.document.revision, head.revision + 1)
+        try controller.session.undo()
+        XCTAssertEqual(controller.session.document.pages, head.pages)
+    }
+
+    // SF-0301-004, SF-0306-004, SF-1301-004/005: a durable index is not
+    // proof that the sidecar bytes are available after reopening.
+    func testSnapshotRestoreRefusesAnIndexedImageWhenTheSidecarIsMissing() async throws {
+        let writer = makeController(autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        let bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let descriptor = ProjectResourceDescriptor(id: ResourceID(), filename: "photo.png", mediaType: "image/png",
+                                                   byteCount: bytes.count, sha256: ProjectResourceStore.digest(bytes))
+        let asset = ImageAsset(resourceID: descriptor.id, displayName: "Photo", originalFilename: "photo.png", format: .png,
+                               pixelWidth: 1, pixelHeight: 1, byteCount: bytes.count, contentHash: descriptor.sha256)
+        try writer.installingProjectResource(descriptor, data: bytes) {
+            try writer.session.execute(.insertImageAsset(InsertImageAssetCommand(asset: asset, index: 0)))
+        }
+        let snapshot = try writer.createProjectSnapshot(named: "With original image")
+        try writer.session.execute(.removeImageAsset(RemoveImageAssetCommand(assetID: asset.id)))
+        let file = fixture("MissingSnapshotSidecar.siteforge")
+        let saved = await writer.save(to: file, userSelected: true)
+        XCTAssertTrue(saved)
+        let sidecar = ProjectResourceStore.sidecarURL(for: file)
+        let blob = sidecar.appendingPathComponent("\(descriptor.sha256).blob")
+        XCTAssertEqual(try Data(contentsOf: blob), bytes)
+        try FileManager.default.removeItem(at: blob)
+
+        let reader = makeController(autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        let opened = await reader.requestOpen(file)
+        XCTAssertEqual(opened, .completed)
+        XCTAssertEqual(try reader.projectResourceDescriptor(for: descriptor.id), descriptor)
+        let before = reader.stateSnapshot
+        let entries = try reader.projectSnapshots()
+        XCTAssertThrowsError(try reader.restoreProjectSnapshot(snapshot.id, keepingCurrentAs: "Before restore")) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .missingResource)
+        }
+        XCTAssertEqual(reader.stateSnapshot, before)
+        XCTAssertEqual(try reader.projectSnapshots(), entries)
+
+        _ = try await ProjectResourceStore(root: sidecar).put(
+            id: descriptor.id, filename: descriptor.filename, mediaType: descriptor.mediaType, data: bytes)
+        let repaired = makeController(autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        let reopened = await repaired.requestOpen(file)
+        XCTAssertEqual(reopened, .completed)
+        try repaired.restoreProjectSnapshot(snapshot.id)
+        XCTAssertEqual(repaired.session.document.imageAssets, [asset])
+        XCTAssertEqual(try repaired.projectResourceData(for: descriptor.id), bytes)
+        try repaired.session.undo()
+        XCTAssertEqual(repaired.session.document, before.document)
+    }
+
+    // SF-1301-004, SF-0309-004 (ADR-0038, ADR-0133, lane Q13): deleting the
+    // snapshot that keeps an upgrade's original withdraws Restore Original.
+    func testDeletingTheKeptUpgradeOriginalWithdrawsRestoreOriginal() async throws {
+        let golden = try XCTUnwrap(Bundle(for: Self.self).url(
+            forResource: "schema-v1-rootless", withExtension: "siteforge.b64", subdirectory: "Legacy"))
+        let packageBytes = try XCTUnwrap(Data(base64Encoded: try Data(contentsOf: golden), options: .ignoreUnknownCharacters))
+        let url = fixture("DeletedUpgradeOriginal.siteforge")
+        try packageBytes.write(to: url, options: .atomic)
+
+        let controller = makeController()
+        let state = WorkspaceShellState(documentSession: controller.session, lifecycle: controller)
+        let opened = await controller.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        let backupID = try XCTUnwrap(controller.migrationBackupID)
+        try controller.deleteProjectSnapshot(backupID)
+        XCTAssertNil(controller.migrationBackupID, "Restore Original is no longer offered")
+        XCTAssertEqual(controller.migrationNotice, "Upgraded from schema 1; the kept original snapshot was deleted")
+        let document = controller.session.document
+        XCTAssertFalse(state.restoreMigrationOriginal())
+        XCTAssertEqual(controller.session.document, document)
+        XCTAssertEqual(try Data(contentsOf: url), packageBytes, "Nothing is written until the project is saved")
+
+        let other = makeController()
+        let reopened = await other.requestOpen(url)
+        XCTAssertEqual(reopened, .completed)
+        let keptID = try XCTUnwrap(other.migrationBackupID)
+        let extra = try other.createProjectSnapshot(named: "Extra")
+        try other.deleteProjectSnapshot(extra.id)
+        XCTAssertEqual(other.migrationBackupID, keptID, "Deleting another snapshot keeps the original available")
+        try other.deleteAllProjectSnapshots()
+        XCTAssertNil(other.migrationBackupID)
+        XCTAssertEqual(other.migrationNotice, "Upgraded from schema 1; the kept original snapshot was deleted")
+    }
+
     // SF-0906-002, SF-0906-004, SF-0906-005, SF-0906-008 (OD-046, ADR-0041)
     func testComponentLibraryImportIsOneUndoableStepAndCopiesStayReadOnlyUntilDetached() async throws {
         let publisher = makeController()
@@ -1203,6 +1420,214 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertTrue(records.contains { $0.operation == .detach && $0.result == .success })
         XCTAssertFalse(records.contains { ($0.sanitizedLibraryID ?? "").contains(record.libraryID.description) },
                        "Raw library identifiers never enter diagnostics")
+    }
+
+    // SF-0906-004, SF-0906-005 (OD-046, ADR-0041, audit finding 5)
+    func testDamagedComponentLibraryRecordsKeepCopiesReadOnlyAfterReopenUntilRemoveAll() async throws {
+        let publisher = makeController()
+        let definitionID = PageID(), rootID = NodeID()
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Card", parent: .page(definitionID), properties:
+            [("layout.x", 0.0), ("layout.y", 0.0), ("layout.width", 320.0), ("layout.height", 200.0)].map {
+                NodeProperty(key: .init(rawValue: $0.0), value: .number($0.1))
+            })
+        try publisher.session.execute(.insertPage(InsertPageCommand(
+            page: DocumentPage(id: definitionID, name: "Card", route: .init(rawValue: ""), role: .componentDefinition,
+                               provenance: .authored, rootNodeIDs: [rootID], nodes: [root]),
+            index: publisher.session.document.pages.count)))
+        var written = Data()
+        _ = try publisher.exportComponentLibrary(named: "Kit", version: .initial) { written = $0 }
+        let rename = DocumentCommand.renamePage(RenamePageCommand(pageID: definitionID, name: "Mine"))
+        try publisher.session.execute(rename)
+        XCTAssertEqual(publisher.session.document.componentDefinitions.first?.name, "Mine",
+                       "A project's own published components stay editable")
+
+        let controller = makeController()
+        _ = try controller.importComponentLibrary(written)
+        let url = fixture("DamagedLibraryRecords.siteforge")
+        let saved = await controller.save(to: url)
+        XCTAssertTrue(saved)
+        let store = ProjectPackageStore()
+        let initialRead = try await store.readSnapshot(from: url)
+        let stored = initialRead.package
+        XCTAssertTrue(stored.optionalMembers.contains { $0.path == ComponentLibraryIndex.memberPath })
+        let damagedMembers = stored.optionalMembers.map { member in
+            member.path == ComponentLibraryIndex.memberPath
+                ? ProjectPackageMember(path: member.path, role: member.role, data: Data("{}".utf8))
+                : member
+        }
+        _ = try await store.write(ProjectPackage(projectID: stored.projectID, createdAt: stored.createdAt,
+                                                 modifiedAt: stored.modifiedAt, document: stored.document,
+                                                 optionalMembers: damagedMembers, compatibility: stored.compatibility),
+                                  to: url, expected: initialRead.file.fingerprint)
+
+        let reopened = makeController()
+        let opened = await reopened.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        XCTAssertThrowsError(try reopened.componentLibraryRows()) {
+            XCTAssertEqual($0 as? ComponentLibraryError, .corrupt, "Component Libraries keeps showing the damage")
+        }
+        let damaged = reopened.session.document
+        XCTAssertThrowsError(try reopened.session.execute(rename)) {
+            XCTAssertEqual($0 as? CommandExecutionError,
+                           .disabled(ComponentLibraries.unverifiableRecordsMessage(.corrupt)))
+        }
+        XCTAssertEqual(reopened.session.document, damaged, "A refused edit leaves the document unchanged")
+        try addPage("Pricing", to: reopened)
+        XCTAssertEqual(reopened.session.document.pages.last?.name, "Pricing",
+                       "Edits that cannot change a library copy still commit")
+
+        try reopened.removeAllComponentLibraryRecords()
+        XCTAssertEqual(try reopened.componentLibraryRows(), [])
+        try reopened.session.execute(rename)
+        XCTAssertEqual(reopened.session.document.componentDefinitions.first?.name, "Mine",
+                       "Remove All Library Records restores editing")
+        try reopened.session.undo()
+        XCTAssertEqual(reopened.session.document.componentDefinitions.first?.name, "Card")
+        try reopened.session.redo()
+        XCTAssertEqual(reopened.session.document.componentDefinitions.first?.name, "Mine")
+        XCTAssertTrue(reopened.libraryDiagnosticRecords.contains { $0.operation == .removeAll && $0.result == .success })
+    }
+
+    // SF-0906-004, SF-0906-005, SF-1301-003 (R1 finding 5; OD-046, ADR-0041, Q04 guard): while the
+    // library records are unverifiable, restoring a snapshot (and so Restore Original, which uses the
+    // same path) that would change any component definition is a new command and is refused like any
+    // other: nothing changes and no version is kept. Remove All Library Records makes it work again.
+    func testDamagedLibraryRecordsRefuseSnapshotRestoreThatChangesAComponentUntilRemoveAll() async throws {
+        let publisher = makeController()
+        try publisher.session.execute(.insertPage(InsertPageCommand(
+            page: componentDefinitionPageForRestoreGuard(id: PageID(), rootID: NodeID(), name: "Card"),
+            index: publisher.session.document.pages.count)))
+        var written = Data()
+        _ = try publisher.exportComponentLibrary(named: "Kit", version: .initial) { written = $0 }
+
+        let controller = makeController()
+        _ = try controller.importComponentLibrary(written)
+        let ownID = PageID()
+        try controller.session.execute(.insertPage(InsertPageCommand(
+            page: componentDefinitionPageForRestoreGuard(id: ownID, rootID: NodeID(), name: "Own"),
+            index: controller.session.document.pages.count)))
+        let entry = try controller.createProjectSnapshot(named: "Own original")
+        try controller.session.execute(.renamePage(RenamePageCommand(pageID: ownID, name: "Own v2")))
+        XCTAssertEqual(controller.session.document.componentDefinitions.first { $0.id == ownID }?.name, "Own v2",
+                       "With readable records the project's own components stay editable")
+        let url = fixture("DamagedLibraryRestore.siteforge")
+        let saved = await controller.save(to: url)
+        XCTAssertTrue(saved)
+        let store = ProjectPackageStore()
+        let initialRead = try await store.readSnapshot(from: url)
+        let stored = initialRead.package
+        let damagedMembers = stored.optionalMembers.map { member in
+            member.path == ComponentLibraryIndex.memberPath
+                ? ProjectPackageMember(path: member.path, role: member.role, data: Data("{}".utf8))
+                : member
+        }
+        _ = try await store.write(ProjectPackage(projectID: stored.projectID, createdAt: stored.createdAt,
+                                                 modifiedAt: stored.modifiedAt, document: stored.document,
+                                                 optionalMembers: damagedMembers, compatibility: stored.compatibility),
+                                  to: url, expected: initialRead.file.fingerprint)
+
+        let reopened = makeController()
+        let opened = await reopened.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        let damaged = reopened.session.document
+        let history = reopened.session.historySnapshot()
+        let snapshots = try reopened.projectSnapshots()
+        XCTAssertEqual(snapshots.map(\.id), [entry.id])
+        XCTAssertThrowsError(try reopened.restoreProjectSnapshot(entry.id, keepingCurrentAs: "Before restoring")) {
+            XCTAssertEqual($0 as? CommandExecutionError,
+                           .disabled(ComponentLibraries.unverifiableRecordsMessage(.corrupt)))
+        }
+        XCTAssertEqual(reopened.session.document, damaged, "A refused restore leaves the document unchanged")
+        XCTAssertEqual(reopened.session.historySnapshot(), history)
+        XCTAssertEqual(try reopened.projectSnapshots(), snapshots, "The current version is not kept for a refused restore")
+        XCTAssertTrue(reopened.snapshotDiagnosticRecords.contains {
+            $0.operation == .restore && $0.failureCategory == "command"
+        })
+
+        try reopened.removeAllComponentLibraryRecords()
+        try reopened.restoreProjectSnapshot(entry.id)
+        XCTAssertEqual(reopened.session.document.componentDefinitions.first { $0.id == ownID }?.name, "Own")
+        try reopened.session.undo()
+        XCTAssertEqual(reopened.session.document.componentDefinitions.first { $0.id == ownID }?.name, "Own v2")
+    }
+
+    // SF-0301-004, SF-0306-002, SF-1301-004, SF-1301-005 (prompt 02 "round trips with snapshots and
+    // resource sidecars", R1 finding 3; U2 package generation): a named snapshot and an imported
+    // resource survive Save, reopen, restore and Save As together. Original bytes live in the
+    // identity-bound sidecar beside each package, never inside it. The package generation advances
+    // for package changes only, never for a document-only edit.
+    func testSnapshotAndResourceSidecarRoundTripThroughSaveReopenRestoreAndSaveAs() async throws {
+        let controller = makeController()
+        var bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        bytes.append(Data(repeating: 0x2A, count: 4_096))
+        let descriptor = ProjectResourceDescriptor(id: ResourceID(), filename: "hero.png", mediaType: "image/png",
+                                                   byteCount: bytes.count, sha256: ProjectResourceStore.digest(bytes))
+        let asset = ImageAsset(resourceID: descriptor.id, displayName: "Hero", originalFilename: "hero.png", format: .png,
+                               pixelWidth: 7, pixelHeight: 5, byteCount: bytes.count, contentHash: descriptor.sha256)
+        let initialGeneration = controller.projectGeneration
+        _ = try controller.installingProjectResource(descriptor, data: bytes) {
+            try controller.session.execute(.insertImageAsset(InsertImageAssetCommand(asset: asset, index: 0)))
+        }
+        let importedGeneration = controller.projectGeneration
+        XCTAssertNotEqual(importedGeneration, initialGeneration, "Importing a resource changes the package")
+        let withHero = controller.session.document
+        let entry = try controller.createProjectSnapshot(named: "With hero")
+        let snapshotGeneration = controller.projectGeneration
+        XCTAssertNotEqual(snapshotGeneration, importedGeneration, "A snapshot is a package change")
+        try addPage("Pricing", to: controller)
+        XCTAssertEqual(controller.projectGeneration, snapshotGeneration, "A document-only edit leaves the package untouched")
+        XCTAssertEqual(try controller.projectResourceData(for: descriptor.id), bytes)
+
+        let url = fixture("SidecarRoundTrip.siteforge")
+        let saved = await controller.save(to: url)
+        XCTAssertTrue(saved)
+        XCTAssertNotEqual(controller.projectGeneration, snapshotGeneration, "Save adopts the written package")
+        let head = controller.session.document
+        let durable = try await ProjectPackageStore().readSnapshot(from: url).package
+        XCTAssertEqual(try ProjectResourceIndex.decode(from: durable)?.resources, [descriptor])
+        XCTAssertFalse(durable.optionalMembers.contains { ProjectPackage.isTransientResourceBlobPath($0.path) },
+                       "Original bytes are never embedded in the package")
+        XCTAssertEqual(try ProjectSnapshots.list(in: durable, documentID: head.id), [entry])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ProjectResourceStore.sidecarURL(for: url).path))
+
+        let reopened = makeController()
+        let opened = await reopened.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        XCTAssertEqual(reopened.session.document, head)
+        XCTAssertEqual(try reopened.projectResourceData(for: descriptor.id), bytes, "Reopen reattaches the sidecar bytes")
+        XCTAssertEqual(try reopened.projectSnapshots(), [entry])
+        let reopenedGeneration = reopened.projectGeneration
+        try reopened.restoreProjectSnapshot(entry.id)
+        XCTAssertEqual(reopened.session.document.pages, withHero.pages)
+        XCTAssertEqual(reopened.session.document.imageAssets, withHero.imageAssets)
+        XCTAssertEqual(reopened.projectGeneration, reopenedGeneration,
+                       "Restoring without keeping a version changes only the document")
+        XCTAssertEqual(try reopened.projectResourceData(for: descriptor.id), bytes)
+
+        let copy = fixture("SidecarRoundTrip Copy.siteforge")
+        let savedAs = await reopened.save(to: copy)
+        XCTAssertTrue(savedAs)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ProjectResourceStore.sidecarURL(for: copy).path),
+                      "Save As writes the original bytes beside the new package")
+        let third = makeController()
+        let thirdOpened = await third.requestOpen(copy)
+        XCTAssertEqual(thirdOpened, .completed)
+        XCTAssertNil(third.historyNotice, "The restore transaction is valid persisted history")
+        XCTAssertEqual(third.session.document, reopened.session.document)
+        XCTAssertEqual(try third.projectResourceData(for: descriptor.id), bytes)
+        XCTAssertEqual(try third.projectSnapshots(), [entry])
+    }
+
+    private func componentDefinitionPageForRestoreGuard(id: PageID, rootID: NodeID, name: String) -> DocumentPage {
+        let properties: [NodeProperty] = [
+            NodeProperty(key: .init(rawValue: "layout.x"), value: .number(0)),
+            NodeProperty(key: .init(rawValue: "layout.y"), value: .number(0)),
+            NodeProperty(key: .init(rawValue: "layout.width"), value: .number(320)),
+            NodeProperty(key: .init(rawValue: "layout.height"), value: .number(200)),
+        ]
+        let root = DocumentNode(id: rootID, kind: .frame, name: name, parent: .page(id), properties: properties)
+        return DocumentPage(id: id, name: name, route: .init(rawValue: ""), role: .componentDefinition,
+                            provenance: .authored, rootNodeIDs: [rootID], nodes: [root])
     }
 
     private func awaitProjectComparison(_ model: ProjectComparisonModel) async {
@@ -1446,6 +1871,114 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertEqual(reopened.session.document.pages.map(\.name), ["Legacy Landing"])
     }
 
+    // Review R21-F3 / R14-F3 (OD-167): undo history persisted before the
+    // schema-29 upgrade is not replayed when the upgrade turned Design padding
+    // into Inner spacing (a content box): the same property IDs and container
+    // values now mean something else. An upgrade that converts no Design
+    // padding and a current-schema project keep their history.
+    func testUpgradeThatConvertsDesignPaddingStartsACleanHistoryBaseline() async throws {
+        let pageID = PageID(), rootID = NodeID(), boxID = NodeID()
+        let spacing = NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(20), origin: .authored)
+        let marker = NodeProperty(id: CanonicalInnerSpacing.contentBoxPropertyID(for: boxID),
+                                  key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true), origin: .authored)
+        let box = DocumentNode(id: boxID, kind: .frame, name: "Card", parent: .node(rootID), properties: [spacing, marker])
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(pageID), childIDs: [boxID])
+        var current = BlankProjectDefaults.document()
+        current.pages.append(DocumentPage(id: pageID, name: "Spacing", route: .init(rawValue: "/spacing"),
+                                          rootNodeIDs: [rootID], nodes: [root, box]))
+        try current.validate()
+        // The document as schema 28 stored it: Design padding instead of Inner spacing + marker.
+        func schema28(_ document: CanonicalDocument, boxPadding: Bool) throws -> Data {
+            var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DocumentSerializer.encode(document)) as? [String: Any])
+            var stored = try XCTUnwrap(envelope["document"] as? [String: Any])
+            var pages = try XCTUnwrap(stored["pages"] as? [[String: Any]])
+            if boxPadding {
+                let legacy = NodeProperty(id: spacing.id, key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey),
+                                          value: .number(20), origin: .authored)
+                let legacyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
+                let replaced: Set<String> = [spacing.id.description, marker.id.description]
+                for pageIndex in pages.indices {
+                    var nodes = try XCTUnwrap(pages[pageIndex]["nodes"] as? [[String: Any]])
+                    for nodeIndex in nodes.indices {
+                        guard let raw = nodes[nodeIndex]["id"] as? String, NodeID(uuidString: raw) == boxID else { continue }
+                        var properties = try XCTUnwrap(nodes[nodeIndex]["properties"] as? [[String: Any]])
+                        properties.removeAll { property in
+                            guard let id = property["id"] as? String else { return false }
+                            return replaced.contains(id)
+                        }
+                        properties.append(legacyObject)
+                        nodes[nodeIndex]["properties"] = properties
+                    }
+                    pages[pageIndex]["nodes"] = nodes
+                }
+            }
+            stored["pages"] = pages
+            envelope["document"] = stored
+            envelope["schemaVersion"] = 28
+            return try JSONSerialization.data(withJSONObject: envelope)
+        }
+        let snapshot = PersistedHistorySnapshot(documentID: current.id, documentRevision: current.revision,
+                                                boundaryRevision: current.revision, undoEntries: [], redoEntries: [])
+
+        let convertedData = try schema28(current, boxPadding: true)
+        let convertedReport = try DocumentMigrations.dryRun(convertedData)
+        XCTAssertEqual(convertedReport.sourceSchemaVersion, 28)
+        let converted = DocumentMigrationCandidate(report: convertedReport, sourceDocument: convertedData, dryRunNanoseconds: 0)
+        let upgraded = try DocumentSerializer.decode(convertedData)
+        XCTAssertEqual(DocumentLifecycleBackend.historyAfterUpgrade(.restored(snapshot), migration: converted, document: upgraded),
+                       .cleanBaseline(.upgradedDocument(fromSchema: 28)))
+        XCTAssertTrue(PersistedHistoryError.upgradedDocument(fromSchema: 28).localizedDescription.contains("schema 28"))
+
+        let plainData = try schema28(BlankProjectDefaults.document(), boxPadding: false)
+        let plainReport = try DocumentMigrations.dryRun(plainData)
+        let plain = DocumentMigrationCandidate(report: plainReport, sourceDocument: plainData, dryRunNanoseconds: 0)
+        let plainDocument = try DocumentSerializer.decode(plainData)
+        XCTAssertEqual(DocumentLifecycleBackend.historyAfterUpgrade(.restored(snapshot), migration: plain, document: plainDocument),
+                       .restored(snapshot), "An upgrade that converts no Design padding keeps the history")
+        XCTAssertEqual(DocumentLifecycleBackend.historyAfterUpgrade(.restored(snapshot), migration: nil, document: current),
+                       .restored(snapshot), "A current-schema project keeps its history")
+
+        // SF-0306-004, SF-0307-006, SF-0309-004: an owned recovery file
+        // must apply the same history rule when it adopts migrated content.
+        let writer = DocumentSession(document: current)
+        try writer.execute(.renamePage(RenamePageCommand(pageID: pageID, name: "Recovered Spacing")))
+        let history = writer.historySnapshot()
+        XCTAssertEqual(history.undoEntries.count, 1)
+        let timestamp = ProjectTimestamp("2026-08-09T12:00:00.000Z")
+        let package = ProjectPackage(createdAt: timestamp, modifiedAt: timestamp, document: writer.document)
+        let store = ProjectPackageStore()
+        let withHistory = try await PersistedHistoryStore().package(package, with: history)
+        let storedHistory = try await PersistedHistoryStore().load(from: withHistory)
+        XCTAssertEqual(storedHistory, .restored(history))
+        let olderDocument = try schema28(writer.document, boxPadding: true)
+        let bytes = try replacingPackageFixtureDocument(in: await store.encode(withHistory), with: olderDocument)
+        let recoveryDirectory = fixture("legacy-owned-recovery", isDirectory: true)
+        try await store.prepareRecoveryDirectory(recoveryDirectory)
+        let url = DocumentLifecycleBackend.recoveryURL(for: package.projectID, in: recoveryDirectory)
+        try bytes.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+        let reader = makeController(recoveryDirectory: recoveryDirectory, autosaveDebouncer: ManualLifecycleAutosaveDebouncer())
+        await reader.discoverUntitledRecoveryCandidate()
+        XCTAssertEqual(reader.recoveryCandidate?.package.projectID, package.projectID)
+        let restored = await reader.requestRestoreRecovery()
+        XCTAssertEqual(restored, .completed)
+        XCTAssertEqual(reader.currentProjectID, package.projectID)
+        XCTAssertEqual(reader.historyNotice, PersistedHistoryError.upgradedDocument(fromSchema: 28).localizedDescription)
+        XCTAssertTrue(reader.session.historySnapshot().undoEntries.isEmpty)
+        XCTAssertTrue(reader.session.historySnapshot().redoEntries.isEmpty)
+        let recoveredBox = try XCTUnwrap(reader.session.document.pages.last?.nodes.first { $0.id == boxID })
+        XCTAssertEqual(recoveredBox.insertionNumberProperty(CanonicalInnerSpacing.paddingKey), 20)
+        XCTAssertTrue(CanonicalInnerSpacing.isContentBox(recoveredBox))
+        try reader.session.execute(.renamePage(RenamePageCommand(pageID: pageID, name: "Edited Spacing")))
+        try reader.session.undo()
+        XCTAssertEqual(reader.session.document.pages.last?.name, "Recovered Spacing")
+        try reader.session.redo()
+        XCTAssertEqual(reader.session.document.pages.last?.name, "Edited Spacing")
+        XCTAssertEqual(reader.session.document.pages.last?.nodes.first { $0.id == boxID }, recoveredBox)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+    }
+
     // SF-0307-002, SF-0307-006 (ADR-0133): Edit > Show History… and the
     // status-bar History button present the same list.
     func testShowHistoryCommandPresentsTheSharedHistoryList() throws {
@@ -1549,6 +2082,138 @@ final class DocumentLifecycleTests: XCTestCase {
         let failedAgain = await refusing.requestOpen(url)
         XCTAssertEqual(failedAgain, .failed(.ioFailure))
         XCTAssertNil(refusing.migrationRefusal, "A later failure replaces the refusal text")
+    }
+
+    // OD-050a (ADR-0169), SF-1301: with the project's setting on, Save keeps the
+    // saved version at most once per 30 minutes; a failed save adopts nothing;
+    // the setting and the list survive reopen; restoring an automatic snapshot
+    // is one undoable change; Keep as Named moves it; named Delete All leaves it.
+    func testAutomaticSnapshotsAreRecordedBySaveOncePerWindowAndRestoreAsOneUndoableChange() async throws {
+        let clock = AutomaticSnapshotTestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let backend = DocumentLifecycleBackend()
+        let controller = DocumentLifecycleController(
+            session: DocumentSession(), backend: backend,
+            recoveryDirectory: fixture("recovery", isDirectory: true),
+            clock: LifecycleClock(now: { clock.now })
+        )
+        let url = fixture("AutomaticSnapshots.siteforge")
+        XCTAssertFalse(controller.automaticSnapshotsEnabled)
+        let plainSave = await controller.save(to: url)
+        XCTAssertTrue(plainSave)
+        XCTAssertEqual(try controller.automaticProjectSnapshots(), [], "Off by default: Save keeps none")
+
+        try controller.setAutomaticSnapshotsEnabled(true)
+        XCTAssertTrue(controller.automaticSnapshotsEnabled)
+        XCTAssertTrue(controller.isModified, "The setting is a project change saved with the next Save")
+        let enabledSave = await controller.save()
+        XCTAssertTrue(enabledSave)
+        XCTAssertEqual(controller.phase, .clean)
+        let first = try XCTUnwrap(try controller.automaticProjectSnapshots().first)
+        XCTAssertEqual(try controller.automaticProjectSnapshots().count, 1)
+        let firstHead = controller.session.document
+
+        try addPage("Pricing", to: controller)
+        clock.advance(minutes: 10)
+        let tooSoon = await controller.save()
+        XCTAssertTrue(tooSoon)
+        XCTAssertEqual(try controller.automaticProjectSnapshots().count, 1, "At most one per 30 minutes")
+
+        clock.advance(minutes: 25)
+        try addPage("About", to: controller)
+        await backend.configureForTesting(fault: .io)
+        let failed = await controller.save()
+        XCTAssertFalse(failed)
+        XCTAssertEqual(try controller.automaticProjectSnapshots().count, 1, "A failed save adopts no automatic snapshot")
+        await backend.configureForTesting(fault: .none)
+        let recorded = await controller.save()
+        XCTAssertTrue(recorded)
+        XCTAssertEqual(try controller.automaticProjectSnapshots().count, 2)
+        XCTAssertEqual(try controller.projectSnapshots(), [], "Automatic snapshots never count as named ones")
+
+        let reopened = makeController()
+        let opened = await reopened.requestOpen(url)
+        XCTAssertEqual(opened, .completed)
+        XCTAssertTrue(reopened.automaticSnapshotsEnabled, "The setting travels with the project file")
+        let kept = try reopened.automaticProjectSnapshots()
+        XCTAssertEqual(kept.count, 2)
+        XCTAssertEqual(kept.first?.id, first.id)
+
+        let head = reopened.session.document
+        try reopened.restoreProjectSnapshot(first.id)
+        XCTAssertEqual(reopened.session.document.pages, firstHead.pages)
+        XCTAssertEqual(reopened.session.document.revision, head.revision + 1, "Restore is a new revision, not a rewind")
+        try reopened.session.undo()
+        XCTAssertEqual(reopened.session.document.pages, head.pages, "One Undo returns to the head before restore")
+        try reopened.session.redo()
+        XCTAssertEqual(reopened.session.document.pages, firstHead.pages)
+
+        let named = try reopened.keepAutomaticProjectSnapshot(first.id, asNamed: "First save")
+        XCTAssertEqual(named.id, first.id)
+        XCTAssertEqual(try reopened.projectSnapshots().map(\.name), ["First save"])
+        XCTAssertEqual(try reopened.automaticProjectSnapshots().count, 1)
+        try reopened.deleteAllProjectSnapshots()
+        XCTAssertEqual(try reopened.automaticProjectSnapshots().count, 1, "Named Delete All leaves automatic snapshots")
+        try reopened.deleteAllAutomaticProjectSnapshots()
+        XCTAssertEqual(try reopened.automaticProjectSnapshots(), [])
+        XCTAssertTrue(reopened.automaticSnapshotsEnabled, "Delete All Automatic keeps the setting")
+        XCTAssertThrowsError(try reopened.deleteAllAutomaticProjectSnapshots()) {
+            XCTAssertEqual($0 as? ProjectSnapshotError, .notFound)
+        }
+
+        let records = controller.snapshotDiagnosticRecords + reopened.snapshotDiagnosticRecords
+        XCTAssertTrue(records.contains { $0.operation == .automatic && $0.result == .success })
+        XCTAssertTrue(records.contains { $0.operation == .automatic && $0.failureCategory == "save-not-completed" })
+        XCTAssertTrue(records.contains { $0.operation == .setAutomatic && $0.result == .success })
+        XCTAssertTrue(records.contains { $0.operation == .keep && $0.result == .success })
+        XCTAssertTrue(records.allSatisfy { $0.requirementID == "SF-1301-008" })
+        XCTAssertFalse(records.contains { ($0.sanitizedSnapshotID ?? "").contains(first.id.description) },
+                       "Raw snapshot identifiers never enter diagnostics")
+    }
+
+    // OD-130 (ADR-0170): several resources and one command are one commit
+    // boundary; a refused batch restores the prior package (no orphan blobs);
+    // one Undo removes every imported asset and the files stay (OD-101).
+    func testInstallingSeveralProjectResourcesIsOneBoundaryAndRestoresThePackageOnFailure() throws {
+        let controller = makeController()
+        func stagedImage(_ seed: UInt8) -> StagedProjectResource {
+            var bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            bytes.append(Data(repeating: seed, count: 512))
+            let descriptor = ProjectResourceDescriptor(id: ResourceID(), filename: "image-\(seed).png", mediaType: "image/png",
+                                                       byteCount: bytes.count, sha256: ProjectResourceStore.digest(bytes))
+            return StagedProjectResource(descriptor: descriptor, data: bytes)
+        }
+        let staged = [stagedImage(1), stagedImage(2)]
+        let assets = staged.enumerated().map { offset, item in
+            ImageAsset(resourceID: item.descriptor.id, displayName: "Image \(offset)", originalFilename: item.descriptor.filename,
+                       format: .png, pixelWidth: 4, pixelHeight: 4, byteCount: item.data.count, contentHash: item.descriptor.sha256)
+        }
+        let before = controller.staticBuildResourceSnapshot()
+        let start = controller.session.document
+
+        XCTAssertThrowsError(try controller.installingProjectResources(staged) { () throws -> Void in throw CancellationError() })
+        XCTAssertEqual(controller.staticBuildResourceSnapshot(), before, "A refused batch leaves no resource behind")
+        XCTAssertEqual(controller.session.document, start)
+        let corrupt = StagedProjectResource(descriptor: staged[0].descriptor, data: Data([1, 2, 3]))
+        XCTAssertThrowsError(try controller.installingProjectResources([staged[1], corrupt]) { () throws -> Void in
+            XCTFail("The mutation never runs when staging fails")
+        })
+        XCTAssertEqual(controller.staticBuildResourceSnapshot(), before)
+
+        let commands = assets.enumerated().map {
+            DocumentCommand.insertImageAsset(InsertImageAssetCommand(asset: $0.element, index: $0.offset))
+        }
+        try controller.installingProjectResources(staged) { () throws -> Void in
+            _ = try controller.session.execute(.batch(commands))
+        }
+        XCTAssertEqual(controller.session.document.imageAssets, assets)
+        XCTAssertEqual(try controller.projectResourceData(for: staged[0].descriptor.id), staged[0].data)
+        XCTAssertEqual(try controller.projectResourceData(for: staged[1].descriptor.id), staged[1].data)
+        try controller.session.undo()
+        XCTAssertEqual(controller.session.document.imageAssets, [], "One Undo removes every imported asset")
+        XCTAssertEqual(try controller.projectResourceData(for: staged[1].descriptor.id), staged[1].data,
+                       "The files stay as unused files (OD-101)")
+        try controller.session.redo()
+        XCTAssertEqual(controller.session.document.imageAssets.map(\.id), assets.map(\.id))
     }
 
     private func makeController(

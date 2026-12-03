@@ -2890,6 +2890,89 @@ final class CommandKernelTests: XCTestCase {
         document.pages[0].nodes[node].properties.append(.init(key: .init(rawValue: axisKey), value: .string(value)))
     }
 
+    // Review R10-F1 (OD-142): a real component definition with variants keeps a
+    // French translation of a variant's text. The document validates, and a
+    // resolved variant carries neither the override nor its translation.
+    func testDefinitionWithVariantsKeepsAVariantTextTranslationValid() throws {
+        let fixture = try variantFixture()
+        var document = fixture.document
+        var localization = try SiteLocalizationEditing.start(code: "en", name: "English")
+        let french = try SiteLocalizationEditing.addLocale(code: "fr", name: "Français", to: &localization)
+        document.localization = localization
+        let large = CanonicalVariantTarget.value(fixture.large)
+        try setVariantProperty(CanonicalComponentVariants.overrideKey(large, "content.text"), .string("Buy now"),
+                               on: fixture.labelID, definition: fixture.definitionID, in: &document)
+        try setVariantProperty(SiteVariantTranslationKey(localeID: french.id, target: large).rawValue, .string("Acheter"),
+                               on: fixture.labelID, definition: fixture.definitionID, in: &document)
+        XCTAssertNoThrow(try document.validate(), "A variant text translation is valid inside a definition with variants")
+        let definition = try XCTUnwrap(document.pages.first { $0.id == fixture.definitionID })
+        let label = try XCTUnwrap(definition.nodes.first { $0.id == fixture.labelID })
+        let overrides = try CanonicalComponentVariants.overrides(on: label)
+        let resolved = CanonicalComponentVariants.resolvedNode(label, overrides: overrides, targets: [large])
+        XCTAssertEqual(resolved.insertionStringProperty("content.text"), "Buy now")
+        XCTAssertFalse(resolved.properties.contains { CanonicalVariantTranslations.isScopedKey($0.key.rawValue) })
+    }
+
+    // Review R10-F2 (OD-167): a schema-28 variant that changed or removed the
+    // Design content padding is converted with the base rule. The upgraded
+    // definition validates, each variant keeps its layout, and every converted
+    // variant key is reported.
+    func testInnerSpacingUpgradeConvertsVariantOverrideAndUnsetOfDesignPadding() throws {
+        typealias V = CanonicalComponentVariants
+        typealias I = CanonicalInnerSpacing
+        let fixture = try variantFixture()
+        let large = CanonicalVariantTarget.value(fixture.large)
+        let secondary = CanonicalVariantTarget.value(fixture.secondary)
+        // Base box padding 16; Large changes it to 24; Secondary removes it.
+        var boxed = fixture.document
+        try setVariantProperty(I.legacyBoxPaddingKey, .number(16), on: fixture.rootID, definition: fixture.definitionID, in: &boxed)
+        try setVariantProperty(V.overrideKey(large, I.legacyBoxPaddingKey), .number(24), on: fixture.rootID,
+                               definition: fixture.definitionID, in: &boxed)
+        try setVariantProperty(V.unsetKey(secondary, I.legacyBoxPaddingKey), .boolean(true), on: fixture.rootID,
+                               definition: fixture.definitionID, in: &boxed)
+        XCTAssertEqual(I.migrateLegacyBoxPadding(in: &boxed).count, 2, "Each converted variant key is reported")
+        XCTAssertNoThrow(try boxed.validate(), "The upgraded definition validates")
+        let root = try XCTUnwrap(boxed.pages.first { $0.id == fixture.definitionID }?.nodes.first { $0.id == fixture.rootID })
+        XCTAssertFalse(root.properties.contains { $0.key.rawValue.hasSuffix(I.legacyBoxPaddingKey) })
+        XCTAssertEqual(I.contentBoxPadding(root, breakpoint: .desktop), 16)
+        XCTAssertEqual(root.insertionNumberProperty(V.overrideKey(large, I.paddingKey)), 24)
+        XCTAssertNil(root.insertionProperty(V.overrideKey(large, I.contentBoxKey)), "The base is a content box already")
+        let overrides = try V.overrides(on: root)
+        let largeNode = V.resolvedNode(root, overrides: overrides, targets: [large])
+        XCTAssertEqual(I.contentBoxPadding(largeNode, breakpoint: .desktop), 24)
+        let secondaryNode = V.resolvedNode(root, overrides: overrides, targets: [secondary])
+        XCTAssertFalse(I.isContentBox(secondaryNode))
+        XCTAssertNil(secondaryNode.insertionProperty(I.paddingKey), "No Design padding and no container value: no inner spacing")
+
+        // Base without box padding: the variant becomes a content box; an unset that changed nothing is dropped.
+        var plain = fixture.document
+        try setVariantProperty(V.overrideKey(large, I.legacyBoxPaddingKey), .number(24), on: fixture.rootID,
+                               definition: fixture.definitionID, in: &plain)
+        try setVariantProperty(V.unsetKey(secondary, I.legacyBoxPaddingKey), .boolean(true), on: fixture.rootID,
+                               definition: fixture.definitionID, in: &plain)
+        XCTAssertEqual(I.migrateLegacyBoxPadding(in: &plain).count, 1)
+        XCTAssertNoThrow(try plain.validate())
+        let plainRoot = try XCTUnwrap(plain.pages.first { $0.id == fixture.definitionID }?.nodes.first { $0.id == fixture.rootID })
+        XCTAssertFalse(I.isContentBox(plainRoot))
+        XCTAssertNil(plainRoot.insertionProperty(V.unsetKey(secondary, I.legacyBoxPaddingKey)))
+        XCTAssertNil(plainRoot.insertionProperty(V.unsetKey(secondary, I.contentBoxKey)))
+        let plainLarge = V.resolvedNode(plainRoot, overrides: try V.overrides(on: plainRoot), targets: [large])
+        XCTAssertEqual(I.contentBoxPadding(plainLarge, breakpoint: .desktop), 24)
+        XCTAssertThrowsError(try DocumentSerializer.decode(innerSpacingLegacyData(plain, edits: [:]))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput,
+                           "A variant-only schema-29 content box cannot be declared as schema 28")
+        }
+
+        // Review R21-F5: a lossless variant conversion is reported as a change
+        // made during the upgrade, not as a value that could not be kept.
+        let legacyVariant = try innerSpacingLegacyData(fixture.document, edits: [fixture.rootID: InnerSpacingLegacyEdit(append: [
+            NodeProperty(key: .init(rawValue: V.overrideKey(large, I.legacyBoxPaddingKey)), value: .number(24), origin: .authored)])])
+        let variantReport = try DocumentMigrations.dryRun(legacyVariant)
+        XCTAssertEqual(variantReport.conversions.count, 1)
+        XCTAssertTrue(variantReport.summary.hasSuffix(" Changed 1 value(s) during the upgrade; see the details."), variantReport.summary)
+        XCTAssertFalse(variantReport.summary.contains("could not be kept"), variantReport.summary)
+    }
+
     // SF-0904-001/004, OD-033: variant axes, values and allowed combinations
     // live on the definition root in one strict canonical spelling, within
     // fixed limits; overrides only for supported settings and existing
@@ -3697,11 +3780,14 @@ final class CommandKernelTests: XCTestCase {
                          "An unknown container name is kept intent, reported by evaluation")
 
         XCTAssertEqual(Q.documentSchema, 27)
-        XCTAssertEqual(DocumentSerializer.currentSchemaVersion, Q.documentSchema)
+        // Schema 29 (OD-167 + the shared schema-29 bump, wave E2) is current;
+        // container queries still need at least schema 27.
+        XCTAssertEqual(DocumentSerializer.currentSchemaVersion, CanonicalInnerSpacing.documentSchema)
+        XCTAssertGreaterThanOrEqual(DocumentSerializer.currentSchemaVersion, Q.documentSchema)
         let encoded = try DocumentSerializer.encode(document)
         XCTAssertEqual(try DocumentSerializer.decode(encoded), document)
         var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        XCTAssertEqual(envelope["schemaVersion"] as? Int, 27)
+        XCTAssertEqual(envelope["schemaVersion"] as? Int, DocumentSerializer.currentSchemaVersion)
         for older in [26, 25, 20] {
             envelope["schemaVersion"] = older
             XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope)), "\(older)")
@@ -3975,8 +4061,11 @@ final class CommandKernelTests: XCTestCase {
         fixture.document.pages[0].nodes[panelIndex].properties += [
             ("border.width", PropertyValue.number(2)), ("border.style", .string("solid")),
             ("border.color.red", .number(0)), ("border.color.green", .number(0)), ("border.color.blue", .number(0)),
-            ("border.color.alpha", .number(1)), ("padding.uniform", .number(24)),
+            ("border.color.alpha", .number(1)), ("contentBox", .boolean(true)),
         ].map { NodeProperty(key: .init(rawValue: box + $0.0), value: $0.1, origin: .authored) }
+        // OD-167 (schema 29): the former box padding is Inner spacing + the content-box marker.
+        fixture.document.pages[0].nodes[panelIndex].properties.append(
+            NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(24), origin: .authored))
         try fixture.document.validate()
         let session = DocumentSession(document: fixture.document)
         func add(_ node: NodeID, container: String, min: Double?, max: Double?) throws -> ContainerQueryRuleID {
@@ -4066,8 +4155,11 @@ final class CommandKernelTests: XCTestCase {
         fixture.document.pages[0].nodes[panelIndex].properties += [
             ("border.width", PropertyValue.number(2)), ("border.style", .string("solid")),
             ("border.color.red", .number(0)), ("border.color.green", .number(0)), ("border.color.blue", .number(0)),
-            ("border.color.alpha", .number(1)), ("padding.uniform", .number(24)),
+            ("border.color.alpha", .number(1)), ("contentBox", .boolean(true)),
         ].map { NodeProperty(key: .init(rawValue: box + $0.0), value: $0.1, origin: .authored) }
+        // OD-167 (schema 29): the former box padding is Inner spacing + the content-box marker.
+        fixture.document.pages[0].nodes[panelIndex].properties.append(
+            NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(24), origin: .authored))
         fixture.document.pages[0].nodes[panelIndex].properties.append(NodeProperty(
             key: .init(rawValue: ResponsiveGeometryResolver.key(.width, breakpoint: .tablet)), value: .number(400), origin: .authored))
         try fixture.document.validate()
@@ -4332,6 +4424,165 @@ final class CommandKernelTests: XCTestCase {
                        "The canvas keeps it hidden, as the exported page does")
         XCTAssertEqual(ContainerQueryFinding.showWithoutLayout(nodeID: fixture.chip, ruleID: chipRule).code,
                        "container-query-show-without-layout")
+    }
+
+    // SF-0606-003 / SF-0605-003 (lane Q07): on a page without page flow a
+    // container-query Show rule reveals an object hidden at a breakpoint, and
+    // its own settings for that breakpoint then place it on the canvas and in
+    // export, so the responsive audit doesn't call them unused. Without a Show
+    // rule, and after undoing it, they are unused and reported again.
+    func testResponsiveAuditKeepsBreakpointSettingsOfARevealableObject() throws {
+        typealias Q = CanonicalContainerQueries
+        var fixture = try containerQueryFixture()
+        let captionIndex = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.caption })
+        fixture.document.pages[0].nodes[captionIndex].properties += [
+            NodeProperty(key: .init(rawValue: ResponsiveVisibilityResolver.key(.mobile)), value: .boolean(false), origin: .authored),
+            NodeProperty(key: .init(rawValue: ResponsiveGeometryResolver.key(.x, breakpoint: .mobile)), value: .number(20), origin: .authored),
+        ]
+        try fixture.document.validate()
+        let sample = ResponsiveAuditSample(breakpoint: .mobile, width: 390)
+        func reportsUnused(_ page: DocumentPage) throws -> Bool {
+            let drawn = Q.evaluated(page, breakpoint: .mobile, viewportWidth: sample.width).page
+            let findings = try CanonicalResponsiveAudit.findings(page: drawn, canonicalPage: page, objects: [], sample: sample)
+            return findings.contains { $0.kind == .unreachableOverride && $0.nodeID == fixture.caption }
+        }
+        XCTAssertTrue(try reportsUnused(fixture.document.pages[0]), "Hidden on phones and nothing can show it there")
+
+        let session = DocumentSession(document: fixture.document)
+        let show = try containerQueryEdit(.addRule(nodeID: fixture.caption, container: "panel", minWidth: 300, maxWidth: nil,
+                                                   key: "hidden", value: .boolean(false)), page: fixture.pageID, in: session)
+        try session.execute(show.command)
+        let page = session.document.pages[0]
+        XCTAssertFalse(page.usesConnectedOutput)
+        XCTAssertNotNil(StaticContainerQueryWrapping.plan(page).shows[fixture.caption], "Export can reveal the Caption on phones")
+        let drawnPage = Q.evaluated(page, breakpoint: .mobile, viewportWidth: sample.width).page
+        let drawn = try XCTUnwrap(drawnPage.nodes.first { $0.id == fixture.caption })
+        XCTAssertTrue(ResponsiveVisibilityResolver.isVisible(drawn, breakpoint: .mobile), "The 500 pt Panel matches: the canvas shows it")
+        XCTAssertEqual(ResponsiveGeometryResolver.value(for: .x, node: drawn, breakpoint: .mobile)?.0, 20,
+                       "The revealed Caption is placed by its phone setting")
+        XCTAssertFalse(try reportsUnused(page), "A Show rule can reveal it, so its phone setting is used")
+
+        try session.undo()
+        XCTAssertTrue(try reportsUnused(session.document.pages[0]), "Undo removes the rule; the finding returns")
+        try session.redo()
+        XCTAssertFalse(try reportsUnused(session.document.pages[0]), "Redo restores the rule")
+    }
+
+    // SF-0602-003 / SF-0605-003 (lane Q07): Compare Widths shows what the
+    // canvas draws at each width, container-query rules included. A rule
+    // hides the Caption while the Panel is at least 400 pt wide (Desktop and
+    // Tablet; the phone Panel is 300 pt), so the Caption is hidden in those
+    // samples, shown on phones and different from Desktop there; the stored
+    // values alone call it visible everywhere. A Caption that a Show rule
+    // reveals on phones is reviewed there like any drawn object. Undo and
+    // redo follow, and the selected object keeps its identity.
+    func testCompareWidthsAppliesContainerQueryRulesLikeTheCanvas() async throws {
+        typealias Q = CanonicalContainerQueries
+        var fixture = try containerQueryFixture()
+        let panelIndex = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.panel })
+        fixture.document.pages[0].nodes[panelIndex].properties.append(NodeProperty(
+            key: .init(rawValue: ResponsiveGeometryResolver.key(.width, breakpoint: .mobile)), value: .number(300), origin: .authored))
+        try fixture.document.validate()
+        let session = DocumentSession(document: fixture.document)
+        let hide = try containerQueryEdit(.addRule(nodeID: fixture.caption, container: "panel", minWidth: 400, maxWidth: nil,
+                                                   key: "hidden", value: .boolean(true)), page: fixture.pageID, in: session)
+        try session.execute(hide.command)
+        let worker = ResponsiveBreakpointReviewWorker()
+        let pageID = fixture.pageID, caption = fixture.caption
+        func presets(_ document: CanonicalDocument) async throws -> [ResponsiveBreakpoint: ResponsiveBreakpointReview] {
+            let all = try await worker.prepare(document: document, pageID: pageID, selectedNodeIDs: [caption], width: 1_440)
+            return Dictionary(uniqueKeysWithValues: all.filter { !$0.isCurrentWidthSample }.map { ($0.breakpoint, $0) })
+        }
+        let hidden = try await presets(session.document)
+        XCTAssertEqual(hidden.count, 3)
+        XCTAssertEqual(hidden[.desktop]?.primaryIsVisible, false, "A 500 pt Panel: the rule hides the Caption")
+        XCTAssertEqual(hidden[.tablet]?.primaryIsVisible, false)
+        XCTAssertEqual(hidden[.mobile]?.primaryIsVisible, true, "A 300 pt phone Panel doesn't match")
+        XCTAssertEqual(hidden[.tablet]?.changedFromDesktopCount, 0)
+        XCTAssertEqual(hidden[.mobile]?.changedFromDesktopCount, 1)
+        XCTAssertEqual(hidden[.mobile]?.visibleCount, 1)
+        for review in hidden.values {
+            XCTAssertEqual(review.primaryName, "Caption", "The selection keeps its identity")
+            let drawn = Q.evaluated(session.document.pages[0], breakpoint: review.breakpoint,
+                                    viewportWidth: review.viewportWidth, styleSource: session.document).page
+            XCTAssertEqual(review.primaryIsVisible, drawn.effectiveVisibleNodeIDs(breakpoint: review.breakpoint).contains(caption),
+                           "Same as the canvas at \(review.viewportWidth)")
+        }
+        let stored = ResponsiveBreakpointReviewPolicy.reviews(page: session.document.pages[0], selectedNodeIDs: [caption])
+        XCTAssertEqual(stored.first { $0.breakpoint == .desktop }?.primaryIsVisible, true, "Stored values alone don't apply the rule")
+
+        try session.undo()
+        let undone = try await presets(session.document)
+        XCTAssertEqual(undone[.desktop]?.primaryIsVisible, true, "Undo removes the rule")
+        try session.redo()
+        let redone = try await presets(session.document)
+        XCTAssertEqual(redone[.desktop]?.primaryIsVisible, false, "Redo restores it")
+
+        var revealed = try containerQueryFixture()
+        let captionIndex = try XCTUnwrap(revealed.document.pages[0].nodes.firstIndex { $0.id == revealed.caption })
+        revealed.document.pages[0].nodes[captionIndex].properties += [
+            NodeProperty(key: .init(rawValue: ResponsiveVisibilityResolver.key(.mobile)), value: .boolean(false), origin: .authored),
+            NodeProperty(key: .init(rawValue: ResponsiveGeometryResolver.key(.x, breakpoint: .mobile)), value: .number(300), origin: .authored),
+        ]
+        try revealed.document.validate()
+        let showing = DocumentSession(document: revealed.document)
+        let show = try containerQueryEdit(.addRule(nodeID: revealed.caption, container: "panel", minWidth: 300, maxWidth: nil,
+                                                   key: "hidden", value: .boolean(false)), page: revealed.pageID, in: showing)
+        try showing.execute(show.command)
+        let phoneReviews = try await worker.prepare(document: showing.document, pageID: revealed.pageID,
+                                                    selectedNodeIDs: [revealed.caption], width: 390)
+        let phone = try XCTUnwrap(phoneReviews.first { $0.breakpoint == .mobile && !$0.isCurrentWidthSample })
+        XCTAssertEqual(phone.primaryIsVisible, true, "The Show rule reveals it on phones")
+        XCTAssertTrue(phone.layoutFindings.contains { $0.id.nodeID == revealed.caption && $0.id.edge == .right },
+                      "Drawn from 300 to 500 pt on a 390 pt artboard, so it is reviewed: \(phone.layoutFindings.map(\.contextDescription))")
+    }
+
+    // SF-0704-003 / SF-0605-003 (lane Q07): the value trace lists a
+    // container-query rule only when the evaluation applied it. On a page
+    // with page flow a Show rule can't show the Chip hidden on phones (no
+    // layout there; canvas and export keep it hidden), so the trace's winner
+    // is the phone's own Hidden value, as the canvas draws it; the Row's
+    // matching Show rule still is the Row's winner.
+    func testValueTraceOmitsAShowRuleThatPageFlowCannotApply() throws {
+        typealias Q = CanonicalContainerQueries
+        var fixture = try containerQueryFixture()
+        let rowIndex = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.row })
+        fixture.document.pages[0].nodes[rowIndex].properties += [
+            NodeProperty(key: .init(rawValue: Q.containerKey), value: .string("row"), origin: .authored),
+            NodeProperty(key: .init(rawValue: CanonicalSizingConstraints.prefix + "heightMode"), value: .string("hug"), origin: .authored),
+        ]
+        let chipIndex = try XCTUnwrap(fixture.document.pages[0].nodes.firstIndex { $0.id == fixture.chip })
+        fixture.document.pages[0].nodes[chipIndex].properties.append(
+            NodeProperty(key: .init(rawValue: ResponsiveVisibilityResolver.key(.mobile)), value: .boolean(false), origin: .authored))
+        try fixture.document.validate()
+        let session = DocumentSession(document: fixture.document)
+        let pageID = fixture.pageID
+        func show(_ node: NodeID, _ container: String) throws -> ContainerQueryRuleID {
+            let prepared = try containerQueryEdit(.addRule(nodeID: node, container: container, minWidth: 1, maxWidth: nil,
+                                                           key: "hidden", value: .boolean(false)), page: pageID, in: session)
+            try session.execute(prepared.command)
+            return try XCTUnwrap(prepared.ruleID)
+        }
+        let rowRule = try show(fixture.row, "panel")
+        let chipRule = try show(fixture.chip, "row")
+        let page = session.document.pages[0]
+        XCTAssertTrue(page.usesConnectedOutput)
+        let phone = Q.evaluated(page, breakpoint: .mobile, viewportWidth: 390)
+        XCTAssertEqual(phone.evaluation.statuses[fixture.chip]?.first?.matches, true)
+        XCTAssertTrue(phone.evaluation.findings.contains(.showWithoutLayout(nodeID: fixture.chip, ruleID: chipRule)))
+        XCTAssertFalse(phone.page.effectiveVisibleNodeIDs(breakpoint: .mobile).contains(fixture.chip), "The canvas keeps it hidden")
+        func trace(_ id: NodeID) throws -> ValueTrace {
+            let node = try XCTUnwrap(page.nodes.first { $0.id == id })
+            return CanonicalValueTrace.trace(.visibility, node: node, breakpoint: .mobile, viewportWidth: 390,
+                                             containerQueries: phone.evaluation, styles: nil)
+        }
+        let chip = try trace(fixture.chip)
+        XCTAssertEqual(chip.steps.map(\.source), [.defaultValue, .breakpoint(.mobile)])
+        XCTAssertEqual(chip.winner.map { CanonicalValueTrace.describe($0.value, setting: .visibility) }, "Hidden",
+                       "The winner is what the canvas draws")
+        let row = try trace(fixture.row)
+        XCTAssertEqual(row.winner?.source, .containerQuery(rowRule, containerID: fixture.panel))
+        XCTAssertEqual(row.winner.map { CanonicalValueTrace.describe($0.value, setting: .visibility) }, "Shown")
     }
 
     // SF-0605-008 / SF-0606-008 (lane V04): container-query edits, audit runs
@@ -5652,6 +5903,17 @@ final class CommandKernelTests: XCTestCase {
         XCTAssertEqual(session.document.pages.last?.rootNodeIDs, page.rootNodeIDs)
         XCTAssertEqual(try JSONDecoder().decode(CanonicalDocument.self,
             from: JSONEncoder().encode(session.document)), session.document)
+
+        // SF-0303-003/004, SF-1201-004: Preview and export use the same
+        // underscore-containing route that the page command accepts.
+        _ = try apply(.route("/team_v2/details_page"), pageID: created)
+        let plan = try MultiPageStaticBuildPlanner.plan(document: session.document)
+        let output = try XCTUnwrap(plan.files.first { $0.path == "team_v2/details_page.html" })
+        let preview = try WebsitePreviewHTTPContent(plan: plan)
+        let request = Data("GET /team_v2/details_page HTTP/1.1\r\nHost: 127.0.0.1:4321\r\n\r\n".utf8)
+        let response = preview.response(to: request, port: 4321)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.body, Data(output.contents.utf8))
         let before = session.document
         for invalid in ["", "/", "/404", "/a//b", "/a/", "/a?x=1", "/a#b", "/../x", "/a%2fb", "/a b", "/a\\b"] {
             XCTAssertThrowsError(try apply(.route(invalid), pageID: created), invalid)
@@ -5971,7 +6233,9 @@ final class CommandKernelTests: XCTestCase {
             .init(key: .init(rawValue: "style.box.v1.border.color.blue"), value: .number(0.3), origin: .authored),
             .init(key: .init(rawValue: "style.box.v1.border.color.alpha"), value: .number(1), origin: .authored),
             .init(key: .init(rawValue: "style.box.v1.radius.uniform"), value: .number(12), origin: .authored),
-            .init(key: .init(rawValue: "style.box.v1.padding.uniform"), value: .number(24), origin: .authored),
+            // OD-167 (schema 29): content padding is Inner spacing + the content-box marker.
+            .init(key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(24), origin: .authored),
+            .init(key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true), origin: .authored),
             .init(key: .init(rawValue: "style.box.v1.clip.content"), value: .boolean(true), origin: .authored),
             .init(key: .init(rawValue: "style.box.v1.shadow.offsetX"), value: .number(2), origin: .authored),
             .init(key: .init(rawValue: "style.box.v1.shadow.offsetY"), value: .number(8), origin: .authored),
@@ -6003,6 +6267,549 @@ final class CommandKernelTests: XCTestCase {
         let disabledPlan = try MultiPageStaticBuildPlanner.plan(document: .init(pages: [disabledPage]))
         let disabledStylesheet = try XCTUnwrap(disabledPlan.files.first { $0.path == "styles.css" }?.contents)
         XCTAssertFalse(disabledStylesheet.contains("box-shadow:"), disabledStylesheet)
+    }
+
+    // MARK: OD-141 nested override paths (ADR-0168, schema 29)
+
+    private struct OverridePathFixture {
+        var document: CanonicalDocument
+        let pageID: PageID
+        let pageInstance: NodeID
+        let outerDefinition: PageID
+        let outerCopy: NodeID
+        let title: NodeID
+        let property: ComponentTextPropertyID
+    }
+
+    /// Outer (definition) holds one copy of Inner, whose Text "Title" is an
+    /// exposed text property; a static page "Paths" holds one copy of Outer.
+    private func overridePathFixture() throws -> OverridePathFixture {
+        let built = nestedComponentDocument(["Outer", "Inner"], links: [[1], []], extra: [0, 1])
+        var document = built.0
+        let outerID = built.1[0], innerID = built.1[1]
+        let property = ComponentTextPropertyID()
+        let innerIndex = try XCTUnwrap(document.pages.firstIndex { $0.id == innerID })
+        let titleIndex = try XCTUnwrap(document.pages[innerIndex].nodes.firstIndex { $0.name == "Part 1" })
+        let text = CanonicalComponentText.namespace
+        document.pages[innerIndex].nodes[titleIndex].kind = .text
+        document.pages[innerIndex].nodes[titleIndex].properties += [
+            NodeProperty(key: .init(rawValue: "content.text"), value: .string("Inner default")),
+            NodeProperty(key: .init(rawValue: text + "id"), value: .string(property.description), origin: .authored),
+            NodeProperty(key: .init(rawValue: text + "label"), value: .string("Title"), origin: .authored),
+            NodeProperty(key: .init(rawValue: text + "type"), value: .string("plain-text"), origin: .authored),
+        ]
+        let title = document.pages[innerIndex].nodes[titleIndex].id
+        let outer = try XCTUnwrap(document.pages.first { $0.id == outerID })
+        let outerCopy = try XCTUnwrap(outer.nodes.first { $0.kind == .component }).id
+        let pageID = PageID(), rootID = NodeID()
+        let geometry: [NodeProperty] = [("layout.x", 40.0), ("layout.y", 40.0), ("layout.width", 480.0), ("layout.height", 480.0)].map {
+            NodeProperty(key: .init(rawValue: $0.0), value: .number($0.1))
+        }
+        let instance = DocumentNode(kind: .component, name: "Outer", parent: .node(rootID), properties: geometry + [
+            NodeProperty(key: .init(rawValue: CanonicalComponentReference.key), value: .string(outerID.description))])
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(pageID), childIDs: [instance.id])
+        document.pages.append(DocumentPage(id: pageID, name: "Paths", route: .init(rawValue: "/paths"),
+                                           rootNodeIDs: [rootID], nodes: [root, instance]))
+        try document.validate()
+        return OverridePathFixture(document: document, pageID: pageID, pageInstance: instance.id, outerDefinition: outerID,
+                                   outerCopy: outerCopy, title: title, property: property)
+    }
+
+    private func overridePathSet(_ key: String, _ value: PropertyValue, on node: NodeID, page: PageID,
+                                 in document: inout CanonicalDocument) throws {
+        let pageIndex = try XCTUnwrap(document.pages.firstIndex { $0.id == page })
+        let nodeIndex = try XCTUnwrap(document.pages[pageIndex].nodes.firstIndex { $0.id == node })
+        document.pages[pageIndex].nodes[nodeIndex].properties.removeAll { $0.key.rawValue == key }
+        document.pages[pageIndex].nodes[nodeIndex].properties.append(
+            NodeProperty(key: .init(rawValue: key), value: value, origin: .authored))
+    }
+
+    private func overridePathTitle(_ fixture: OverridePathFixture, in document: CanonicalDocument) throws -> String? {
+        let page = try XCTUnwrap(document.pages.first { $0.id == fixture.pageID })
+        let resolved = try ComponentGraphResolver.resolvedPage(page, in: document, breakpoint: .desktop)
+        let innerCopy = DocumentPage.deterministicUUID(namespace: fixture.pageInstance.rawValue,
+                                                       label: "component-child:" + fixture.outerCopy.description)
+        let title = NodeID(DocumentPage.deterministicUUID(namespace: innerCopy, label: "component-child:" + fixture.title.description))
+        return resolved.nodes.first { $0.id == title }?.insertionStringProperty("content.text")
+    }
+
+    // OD-141 precedence: path value on the page copy → value authored on the
+    // inner copy inside the outer definition → the inner default.
+    func testPageValueOnInnerInstanceWinsOverOuterDefinitionValueAndInnerDefault() throws {
+        let fixture = try overridePathFixture()
+        var document = fixture.document
+        XCTAssertEqual(try overridePathTitle(fixture, in: document), "Inner default")
+        try overridePathSet(CanonicalComponentText.overrideKey(fixture.property), .string("From Outer"),
+                            on: fixture.outerCopy, page: fixture.outerDefinition, in: &document)
+        try document.validate()
+        XCTAssertEqual(try overridePathTitle(fixture, in: document), "From Outer")
+        let pathKey = CanonicalComponentPaths.key(steps: [fixture.outerCopy], typed: "text." + fixture.property.description)
+        XCTAssertEqual(CanonicalComponentPaths.parse(pathKey)?.oneLevelKey, CanonicalComponentText.overrideKey(fixture.property))
+        let withoutPath = document
+        try overridePathSet(pathKey, .string("From page"), on: fixture.pageInstance, page: fixture.pageID, in: &document)
+        try document.validate()
+        XCTAssertEqual(try overridePathTitle(fixture, in: document), "From page")
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(document)), document)
+        let pageCopy = try XCTUnwrap(document.pages.first { $0.id == fixture.pageID }?.nodes.first { $0.id == fixture.pageInstance })
+        let definitions = Dictionary(uniqueKeysWithValues: document.componentDefinitions.map { ($0.id, $0) })
+        XCTAssertEqual(CanonicalComponentPaths.innerInstance(at: [fixture.outerCopy], from: pageCopy, definitions: definitions)?
+            .insertionStringProperty(CanonicalComponentText.overrideKey(fixture.property)), "From page")
+        XCTAssertEqual(CanonicalComponentPaths.conflicts(on: pageCopy, definitions: definitions), [])
+        XCTAssertEqual(try overridePathTitle(fixture, in: withoutPath), "From Outer", "Removing the path value restores the outer value")
+        // Schema 29 only, and v9 clipboards only.
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DocumentSerializer.encode(document)) as? [String: Any])
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+        XCTAssertTrue(SiteForgeClipboardEnvelope.carriesSchema29Data([pageCopy]))
+    }
+
+    // OD-141 (lane E2U): the Inspector's path edits (ComponentEdit.setPathOverride /
+    // resetPathOverride / resetAllPathOverrides) are one undoable step each, keep the
+    // stored property ID, refuse an unknown inner property or a broken chain with
+    // nothing changed, and Reset All on the copy also removes its path values.
+    func testComponentPathOverrideEditsAreOneUndoableStepAndRefuseUnknownTargets() throws {
+        let fixture = try overridePathFixture()
+        let session = DocumentSession(document: fixture.document)
+        let typed = "text." + fixture.property.description
+        let key = CanonicalComponentPaths.key(steps: [fixture.outerCopy], typed: typed)
+        func prepared(_ edit: ComponentEdit) throws -> PreparedComponentEdit {
+            try textCommand(edit, document: session.document, pageID: fixture.pageID, selected: fixture.pageInstance)
+        }
+        func copy() throws -> DocumentNode {
+            try XCTUnwrap(session.document.pages.first { $0.id == fixture.pageID }?.nodes.first { $0.id == fixture.pageInstance })
+        }
+        try session.execute(prepared(.setPathOverride(instanceID: fixture.pageInstance, steps: [fixture.outerCopy],
+                                                      typed: typed, value: .string("From page"))).command)
+        XCTAssertEqual(try overridePathTitle(fixture, in: session.document), "From page")
+        let propertyID = try XCTUnwrap(copy().insertionProperty(key)?.id)
+        try session.execute(prepared(.setPathOverride(instanceID: fixture.pageInstance, steps: [fixture.outerCopy],
+                                                      typed: typed, value: .string("Again"))).command)
+        XCTAssertEqual(try copy().insertionProperty(key)?.id, propertyID)
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, 2)
+        try session.undo()
+        XCTAssertEqual(try overridePathTitle(fixture, in: session.document), "From page")
+        try session.redo()
+
+        let before = session.document.pages
+        XCTAssertThrowsError(try prepared(.setPathOverride(instanceID: fixture.pageInstance, steps: [fixture.outerCopy],
+            typed: "text." + ComponentTextPropertyID().description, value: .string("x"))), "Unknown inner property")
+        XCTAssertThrowsError(try prepared(.setPathOverride(instanceID: fixture.pageInstance, steps: [NodeID()],
+            typed: typed, value: .string("x"))), "Broken chain")
+        XCTAssertThrowsError(try prepared(.setPathOverride(instanceID: fixture.pageInstance, steps: [fixture.outerCopy],
+            typed: typed, value: .boolean(true))), "Wrong value type")
+        XCTAssertEqual(session.document.pages, before)
+
+        try session.execute(prepared(.resetPathOverride(instanceID: fixture.pageInstance, steps: [fixture.outerCopy],
+                                                        typed: typed)).command)
+        XCTAssertNil(try copy().insertionProperty(key))
+        XCTAssertEqual(try overridePathTitle(fixture, in: session.document), "Inner default")
+        try session.undo()
+        XCTAssertEqual(try copy().insertionProperty(key)?.id, propertyID)
+        try session.execute(prepared(.resetAllPathOverrides(instanceID: fixture.pageInstance, steps: [fixture.outerCopy])).command)
+        XCTAssertNil(try copy().insertionProperty(key))
+        try session.undo()
+        try session.execute(prepared(.resetAllOverrides(fixture.pageInstance)).command)
+        XCTAssertNil(try copy().insertionProperty(key))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, before)
+    }
+
+    // OD-141 grammar: canonical steps, 1…7 of them, a typed key a path may
+    // carry, the one-level value rules, authored, and the shared budget.
+    func testOverridePathKeysUseOneStrictGrammarAndRequireSchema29() throws {
+        let step = NodeID(), text = ComponentTextPropertyID()
+        let typed = "text." + text.description
+        let valid = CanonicalComponentPaths.key(steps: [step], typed: typed)
+        XCTAssertEqual(CanonicalComponentPaths.parse(valid), CanonicalComponentPaths.Key(steps: [step], typed: typed))
+        XCTAssertEqual(CanonicalComponentPaths.parse(valid)?.rawValue, valid)
+        XCTAssertEqual(CanonicalComponentPaths.maximumSteps, 7)
+        let seven = (0..<7).map { _ in NodeID() }, eight = (0..<8).map { _ in NodeID() }
+        XCTAssertNotNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.key(steps: seven, typed: typed)))
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.key(steps: eight, typed: typed)), "At most 7 steps")
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.namespace + step.description.uppercased() + "." + typed))
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.namespace + "." + typed), "No empty path")
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.namespace + step.description + "//" + step.description + "." + typed))
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.key(steps: [step], typed: "bogus." + text.description)))
+        XCTAssertNil(CanonicalComponentPaths.parse(CanonicalComponentPaths.key(steps: [step], typed: "definitionID")))
+        XCTAssertEqual(CanonicalComponentPaths.kind(ofTyped: "variant." + ComponentVariantAxisID().description), .variant)
+        func copy(_ properties: [NodeProperty], kind: NodeKind = .component) -> DocumentNode {
+            DocumentNode(kind: kind, name: "Copy", parent: .page(PageID()), properties: [
+                NodeProperty(key: .init(rawValue: CanonicalComponentReference.key), value: .string(PageID().description))] + properties)
+        }
+        func path(_ typedKey: String, _ value: PropertyValue, origin: PropertyOrigin = .authored) -> NodeProperty {
+            NodeProperty(key: .init(rawValue: CanonicalComponentPaths.key(steps: [step], typed: typedKey)), value: value, origin: origin)
+        }
+        XCTAssertNoThrow(try CanonicalComponentPaths.validate(copy([path(typed, .string("Hello"))])))
+        XCTAssertNoThrow(try CanonicalComponentReference.validate(copy([path(typed, .string("Hello"))])))
+        let slot = "slot." + ComponentSlotPropertyID().description
+        XCTAssertNoThrow(try CanonicalComponentPaths.validate(copy([path(slot, .string(CanonicalComponentSlot.emptyValue))])))
+        let refused: [(String, DocumentNode)] = [
+            ("number for text", copy([path(typed, .number(1))])),
+            ("defaulted origin", copy([path(typed, .string("Hello"), origin: .defaulted)])),
+            ("supplied inner slot (membership not built)", copy([path(slot, .string(CanonicalComponentSlot.suppliedValue))])),
+            ("text too long", copy([path(typed, .string(String(repeating: "a", count: CanonicalComponentText.maximumTextBytes + 1)))])),
+            ("not a copy", copy([path(typed, .string("Hello"))], kind: .frame)),
+            ("malformed key", copy([NodeProperty(key: .init(rawValue: CanonicalComponentPaths.namespace + "x.text"), value: .string("a"))])),
+        ]
+        for (label, node) in refused {
+            XCTAssertThrowsError(try CanonicalComponentPaths.validate(node), label) {
+                XCTAssertEqual($0 as? ModelValidationError, .invalidComponentReference, label)
+            }
+        }
+        let budget = (0...CanonicalComponentOverrides.maximumOverridesPerInstance).map { _ in
+            path("text." + ComponentTextPropertyID().description, .string("x"))
+        }
+        XCTAssertThrowsError(try CanonicalComponentPaths.validate(copy(budget)), "Path keys share the 128-value budget")
+        XCTAssertNoThrow(try CanonicalComponentPaths.validate(copy(Array(budget.dropLast()))))
+        XCTAssertEqual(CanonicalComponentPaths.documentSchema, 29)
+    }
+
+    // OD-141 / OD-019: a path that stops resolving is retained and listed,
+    // never dropped, and draws nothing; reset is an ordinary property removal.
+    // Review R10-F4 (OD-141): an inner copy's image set by path is an asset use
+    // (Remove Unused keeps it, Replace Everywhere moves it) and travels with the copy.
+    func testOverridePathMediaValueCountsAsAnAssetUse() throws {
+        let asset = AssetID()
+        let key = CanonicalComponentPaths.key(steps: [NodeID()], typed: "media." + ComponentMediaPropertyID().description)
+        XCTAssertEqual(CanonicalComponentPaths.parse(key).flatMap { CanonicalComponentPaths.kind(ofTyped: $0.typed) }, .media)
+        XCTAssertTrue(ImageAssetDependencies.holdsAssetUse(key))
+        let node = DocumentNode(kind: .component, name: "Card", parent: .page(PageID()), properties: [
+            NodeProperty(key: .init(rawValue: key), value: .string(asset.description), origin: .authored),
+        ])
+        XCTAssertEqual(CanonicalGraphReferences.assets(node), [asset])
+        let text = CanonicalComponentPaths.key(steps: [NodeID()], typed: "text." + ComponentTextPropertyID().description)
+        XCTAssertFalse(ImageAssetDependencies.holdsAssetUse(text))
+    }
+
+    func testBrokenOverridePathIsRetainedAsMissingPathConflict() throws {
+        let fixture = try overridePathFixture()
+        var document = fixture.document
+        let missing = NodeID()
+        let key = CanonicalComponentPaths.key(steps: [missing], typed: "text." + fixture.property.description)
+        try overridePathSet(key, .string("Kept"), on: fixture.pageInstance, page: fixture.pageID, in: &document)
+        XCTAssertNoThrow(try document.validate(), "Retained intent stays valid")
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(document)), document)
+        XCTAssertEqual(try overridePathTitle(fixture, in: document), "Inner default")
+        let pageCopy = try XCTUnwrap(document.pages.first { $0.id == fixture.pageID }?.nodes.first { $0.id == fixture.pageInstance })
+        let definitions = Dictionary(uniqueKeysWithValues: document.componentDefinitions.map { ($0.id, $0) })
+        let conflicts = CanonicalComponentPaths.conflicts(on: pageCopy, definitions: definitions)
+        XCTAssertEqual(conflicts.map { $0.key.steps }, [[missing]])
+        XCTAssertEqual(conflicts.first?.propertyID, pageCopy.insertionProperty(key)?.id)
+        XCTAssertFalse(CanonicalComponentPaths.Conflict.explanation.isEmpty)
+        // Review R10-F5: Detach refuses while a path's first step is gone (detaching would drop it).
+        let definitionID = try XCTUnwrap(CanonicalComponentReference.definitionID(for: pageCopy))
+        let definition = try XCTUnwrap(definitions[definitionID])
+        let page = try XCTUnwrap(document.pages.first { $0.id == fixture.pageID })
+        XCTAssertNil(ComponentGraphResolver.detachedNodes(pageCopy, definition: definition, page: page))
+        // Copy paths remap steps and typed keys through their identity maps.
+        let moved = NodeID()
+        let remapped = CanonicalComponentPaths.remapped(pageCopy, step: { $0 == missing ? moved : $0 }, oneLevelKey: { $0 })
+        XCTAssertEqual(CanonicalComponentPaths.entries(on: remapped).map { $0.key.steps }, [[moved]])
+        XCTAssertEqual(CanonicalComponentPaths.entries(on: remapped).first?.property.id, pageCopy.insertionProperty(key)?.id)
+    }
+
+    // Review R10-F11 (ADR-0168 §B): color-token bindings inside per-instance
+    // appearance (one-level and path form) are token references, so they travel,
+    // are remapped and count as uses like root bindings.
+    func testInstanceAppearanceTokenBindingsAreColorTokenReferences() {
+        let fillToken = ColorTokenID(), borderToken = ColorTokenID()
+        let oneLevel = CanonicalInstanceAppearance.key(LocalColorTokenBinding.key(for: .fill))
+        let byPath = CanonicalComponentPaths.key(steps: [NodeID()], typed: "appearance." + LocalColorTokenBinding.key(for: .border))
+        XCTAssertTrue(CanonicalInstanceAppearance.isTokenReferenceKey(oneLevel))
+        XCTAssertTrue(CanonicalInstanceAppearance.isTokenReferenceKey(byPath))
+        XCTAssertFalse(CanonicalInstanceAppearance.isTokenReferenceKey(CanonicalInstanceAppearance.key("style.opacity")))
+        XCTAssertFalse(CanonicalInstanceAppearance.isTokenReferenceKey(LocalColorTokenBinding.key(for: .fill)),
+                       "Root bindings are read by LocalColorTokenBinding")
+        let copy = DocumentNode(kind: .component, name: "Copy", parent: .page(PageID()), properties: [
+            NodeProperty(key: .init(rawValue: oneLevel), value: .string(fillToken.description), origin: .authored),
+            NodeProperty(key: .init(rawValue: byPath), value: .string(borderToken.description), origin: .authored),
+        ])
+        XCTAssertEqual(CanonicalInstanceAppearance.tokenReferences(on: copy), [fillToken, borderToken])
+        XCTAssertEqual(CanonicalGraphReferences.tokens(copy), [fillToken, borderToken])
+    }
+
+    // ADR-0168 §B: per-instance appearance groups are atomic, use the root's
+    // validators, beat the definition, travel by path, and Reset to original
+    // is one undoable step.
+    func testInstanceAppearanceUsesRootValidatorsGroupAtomicityAndResetToOriginal() throws {
+        typealias A = CanonicalInstanceAppearance
+        let fixture = try overridePathFixture()
+        var document = fixture.document
+        let border: [(String, PropertyValue)] = [
+            ("style.box.v1.border.width", .number(3)), ("style.box.v1.border.style", .string("solid")),
+            ("style.box.v1.border.color.red", .number(1)), ("style.box.v1.border.color.green", .number(0)),
+            ("style.box.v1.border.color.blue", .number(0)), ("style.box.v1.border.color.alpha", .number(1)),
+            ("style.box.v1.radius.uniform", .number(12)),
+        ]
+        XCTAssertEqual(Set(border.map { A.group(of: $0.0) }), [.borderCorners])
+        XCTAssertEqual(A.group(of: "style.opacity"), .fill)
+        XCTAssertEqual(A.group(of: "style.box.v1.shadow.blur"), .shadowEffects)
+        XCTAssertNil(A.group(of: CanonicalInnerSpacing.contentBoxKey), "Layout is not appearance")
+        XCTAssertNil(A.group(of: "style.box.v1.clip.content"))
+        XCTAssertFalse(A.isOverridable("style.fill"), "A Fill override stores fill layers")
+        for (key, value) in border {
+            try overridePathSet(A.key(key), value, on: fixture.pageInstance, page: fixture.pageID, in: &document)
+        }
+        try overridePathSet(A.key("style.opacity"), .number(0.5), on: fixture.pageInstance, page: fixture.pageID, in: &document)
+        try document.validate()
+        let page = try XCTUnwrap(document.pages.first { $0.id == fixture.pageID })
+        let resolved = try ComponentGraphResolver.resolvedPage(page, in: document, breakpoint: .desktop)
+        let root = try XCTUnwrap(resolved.nodes.first { $0.id == fixture.pageInstance })
+        XCTAssertEqual(root.insertionNumberProperty("style.box.v1.border.width"), 3)
+        XCTAssertEqual(root.insertionNumberProperty("style.box.v1.radius.uniform"), 12)
+        XCTAssertEqual(root.insertionNumberProperty("style.opacity"), 0.5)
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(document)), document)
+
+        // Refused: a partial group, a non-overridable key, a non-copy.
+        let copy = try XCTUnwrap(page.nodes.first { $0.id == fixture.pageInstance })
+        var partial = copy
+        partial.properties.removeAll { $0.key.rawValue == A.key("style.box.v1.border.style") }
+        XCTAssertThrowsError(try A.validate(partial), "A group is checked whole by the root's box validator")
+        var layout = copy
+        layout.properties.append(NodeProperty(key: .init(rawValue: A.key("style.box.v1.clip.content")), value: .boolean(true)))
+        XCTAssertThrowsError(try A.validate(layout))
+        var frame = copy
+        frame.kind = .frame
+        XCTAssertThrowsError(try A.validate(frame))
+        XCTAssertEqual(CanonicalComponentPaths.budgetCount(copy), 2, "Each group counts once")
+
+        // Reset to original: one undoable step for one group.
+        let session = DocumentSession(document: document)
+        let reset = try XCTUnwrap(A.resetCommand(.borderCorners, instance: copy, pageID: fixture.pageID))
+        try session.execute(reset)
+        let afterReset = try XCTUnwrap(session.document.pages.first { $0.id == fixture.pageID }?.nodes.first { $0.id == fixture.pageInstance })
+        XCTAssertEqual(Set(A.overrides(on: afterReset).keys), [.fill])
+        try session.undo()
+        XCTAssertEqual(session.document.pages, document.pages)
+        XCTAssertNil(A.resetCommand(.shadowEffects, instance: copy, pageID: fixture.pageID), "Nothing to reset")
+        let definitionRoot = try XCTUnwrap(document.componentDefinitions.first { $0.id == fixture.outerDefinition }?.nodes.first)
+        let backToOriginal = try XCTUnwrap(A.editCommand(.borderCorners, values: A.rootValues(.borderCorners, on: definitionRoot),
+                                                         definitionRoot: definitionRoot, instance: copy, pageID: fixture.pageID))
+        try session.execute(backToOriginal)
+        let restored = try XCTUnwrap(session.document.pages.first { $0.id == fixture.pageID }?.nodes.first { $0.id == fixture.pageInstance })
+        XCTAssertEqual(Set(A.overrides(on: restored).keys), [.fill], "An edit back to the definition's values is a reset")
+        try session.undo()
+        XCTAssertEqual(session.document.pages, document.pages)
+
+        // On an inner copy through a path (push-down), atomically.
+        let radius = CanonicalComponentPaths.key(steps: [fixture.outerCopy], typed: "appearance.style.box.v1.radius.uniform")
+        XCTAssertEqual(CanonicalComponentPaths.parse(radius).flatMap { CanonicalComponentPaths.kind(ofTyped: $0.typed) }, .appearance)
+        try overridePathSet(radius, .number(20), on: fixture.pageInstance, page: fixture.pageID, in: &document)
+        try document.validate()
+        let nested = try ComponentGraphResolver.resolvedPage(try XCTUnwrap(document.pages.first { $0.id == fixture.pageID }),
+                                                             in: document, breakpoint: .desktop)
+        let innerRoot = NodeID(DocumentPage.deterministicUUID(namespace: fixture.pageInstance.rawValue,
+                                                              label: "component-child:" + fixture.outerCopy.description))
+        XCTAssertEqual(nested.nodes.first { $0.id == innerRoot }?.insertionNumberProperty("style.box.v1.radius.uniform"), 20)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DocumentSerializer.encode(document)) as? [String: Any])
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope))) {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+    }
+
+    // MARK: OD-167 inner spacing — one value + content-box marker (schema 29)
+
+    private struct InnerSpacingLegacyEdit {
+        var remove: Set<PropertyID> = []
+        var replace: [NodeProperty] = []
+        var append: [NodeProperty] = []
+    }
+
+    private func innerSpacingDocument(_ children: [DocumentNode], rootID: NodeID, pageID: PageID) -> CanonicalDocument {
+        let root = DocumentNode(id: rootID, kind: .frame, name: "Root", parent: .page(pageID), childIDs: children.map(\.id))
+        var document = BlankProjectDefaults.document()
+        document.pages.append(DocumentPage(id: pageID, name: "Spacing", route: .init(rawValue: "/spacing"),
+                                           rootNodeIDs: [rootID], nodes: [root] + children))
+        return document
+    }
+
+    private func innerSpacingSection(_ id: NodeID, _ name: String, parent: NodeID, _ extra: [NodeProperty]) -> DocumentNode {
+        let base: [NodeProperty] = [
+            .init(key: .init(rawValue: "layout.container.kind"), value: .string("section"), origin: .defaulted),
+            .init(key: .init(rawValue: "layout.axis"), value: .string("vertical"), origin: .defaulted),
+        ]
+        return DocumentNode(id: id, kind: .section, name: name, parent: .node(parent), properties: base + extra)
+    }
+
+    private func innerSpacingValue(_ value: Double, id: PropertyID = PropertyID(), origin: PropertyOrigin = .authored) -> NodeProperty {
+        NodeProperty(id: id, key: .init(rawValue: CanonicalInnerSpacing.paddingKey), value: .number(value), origin: origin)
+    }
+
+    private func innerSpacingLegacyBox(_ value: Double, id: PropertyID = PropertyID()) -> NodeProperty {
+        NodeProperty(id: id, key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey), value: .number(value), origin: .authored)
+    }
+
+    private func innerSpacingMarker(_ node: NodeID) -> NodeProperty {
+        NodeProperty(id: CanonicalInnerSpacing.contentBoxPropertyID(for: node),
+                     key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true), origin: .authored)
+    }
+
+    private func innerSpacingPropertyObject(_ property: NodeProperty) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(property)) as? [String: Any])
+    }
+
+    /// The stored schema-29 envelope of `document`, rewritten as a schema-28
+    /// file: per node, properties are removed by ID, replaced by ID, appended.
+    private func innerSpacingLegacyData(_ document: CanonicalDocument, edits: [NodeID: InnerSpacingLegacyEdit]) throws -> Data {
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DocumentSerializer.encode(document)) as? [String: Any])
+        var stored = try XCTUnwrap(envelope["document"] as? [String: Any])
+        var pages = try XCTUnwrap(stored["pages"] as? [[String: Any]])
+        for pageIndex in pages.indices {
+            var nodes = try XCTUnwrap(pages[pageIndex]["nodes"] as? [[String: Any]])
+            for nodeIndex in nodes.indices {
+                guard let raw = nodes[nodeIndex]["id"] as? String, let nodeID = NodeID(uuidString: raw),
+                      let change = edits[nodeID] else { continue }
+                var properties = try XCTUnwrap(nodes[nodeIndex]["properties"] as? [[String: Any]])
+                properties.removeAll { property in
+                    guard let value = property["id"] as? String, let id = PropertyID(uuidString: value) else { return false }
+                    return change.remove.contains(id)
+                }
+                for replacement in change.replace {
+                    let index = try XCTUnwrap(properties.firstIndex { ($0["id"] as? String) == replacement.id.description })
+                    properties[index] = try innerSpacingPropertyObject(replacement)
+                }
+                for added in change.append { properties.append(try innerSpacingPropertyObject(added)) }
+                nodes[nodeIndex]["properties"] = properties
+            }
+            pages[pageIndex]["nodes"] = nodes
+        }
+        stored["pages"] = pages
+        envelope["document"] = stored
+        envelope["schemaVersion"] = 28
+        return try JSONSerialization.data(withJSONObject: envelope)
+    }
+
+    // OD-167 box only: a schema-28 Frame/Section whose spacing was Design
+    // content padding opens as Inner spacing + marker, and the static build
+    // writes the same declarations the box padding wrote (byte-identical).
+    func testInnerSpacingBoxOnlyUpgradeKeepsStaticBuildByteIdentical() throws {
+        XCTAssertEqual(DocumentMigrations.steps.last?.fromSchema, 28)
+        XCTAssertEqual(DocumentMigrations.steps.last?.toSchema, 29)
+        XCTAssertNoThrow(try DocumentMigrations.validateRegistry())
+        let pageID = PageID(), rootID = NodeID(), frameID = NodeID(), sectionID = NodeID()
+        let frameSpacing = innerSpacingValue(24)
+        // A Section always stores a structural Inner spacing; a defaulted one
+        // counts as unset, so the Section keeps its box padding (20).
+        let sectionDefault = innerSpacingValue(48, origin: .defaulted)
+        let frame = DocumentNode(id: frameID, kind: .frame, name: "Card", parent: .node(rootID),
+                                 properties: [frameSpacing, innerSpacingMarker(frameID)])
+        let section = innerSpacingSection(sectionID, "Band", parent: rootID,
+                                          [innerSpacingValue(20, id: sectionDefault.id), innerSpacingMarker(sectionID)])
+        let expected = innerSpacingDocument([frame, section], rootID: rootID, pageID: pageID)
+        try expected.validate()
+        let legacy = try innerSpacingLegacyData(expected, edits: [
+            frameID: InnerSpacingLegacyEdit(remove: [frameSpacing.id, innerSpacingMarker(frameID).id],
+                                            append: [innerSpacingLegacyBox(24, id: frameSpacing.id)]),
+            sectionID: InnerSpacingLegacyEdit(remove: [innerSpacingMarker(sectionID).id], replace: [sectionDefault],
+                                              append: [innerSpacingLegacyBox(20)]),
+        ])
+        let migrated = try DocumentSerializer.decodeReportingConversions(legacy)
+        XCTAssertEqual(migrated.document, expected)
+        XCTAssertEqual(migrated.conversions, [])
+        let page = try XCTUnwrap(migrated.document.pages.first { $0.id == pageID })
+        let migratedFrame = try XCTUnwrap(page.nodes.first { $0.id == frameID })
+        XCTAssertEqual(CanonicalInnerSpacing.contentBoxPadding(migratedFrame, breakpoint: .desktop), 24)
+        XCTAssertEqual(CanonicalInnerSpacing.contentBoxPadding(migratedFrame, breakpoint: .mobile), 24,
+                       "A content box keeps one value at every breakpoint, as box padding did")
+        let plan = try MultiPageStaticBuildPlanner.plan(document: migrated.document)
+        XCTAssertEqual(plan, try MultiPageStaticBuildPlanner.plan(document: expected))
+        let stylesheet = try XCTUnwrap(plan.files.first { $0.path == "styles.css" }?.contents)
+        // The declarations schema-28 box padding wrote (SF-0506, see
+        // testMultiPageStaticBuildPlanProjectsClosedFrameBoxStyle).
+        XCTAssertTrue(stylesheet.contains("\(CanonicalCSSRule.selector(for: frameID)) { padding: 24.0px; }"), stylesheet)
+        XCTAssertTrue(stylesheet.contains("\(CanonicalCSSRule.selector(for: sectionID)) { padding: 20.0px; }"), stylesheet)
+        let report = try DocumentMigrations.dryRun(legacy)
+        XCTAssertEqual(report.steps.map(\.toSchema), [29])
+        XCTAssertEqual(report.conversions, [])
+        XCTAssertEqual(report.detailLines, report.stepLines)
+    }
+
+    // OD-167 container only: nothing changes, so the build is byte-identical.
+    func testInnerSpacingContainerOnlyUpgradeIsUnchangedAndStaticBuildByteIdentical() throws {
+        let pageID = PageID(), rootID = NodeID(), frameID = NodeID(), sectionID = NodeID()
+        let frame = DocumentNode(id: frameID, kind: .frame, name: "Panel", parent: .node(rootID), properties: [innerSpacingValue(16)])
+        let section = innerSpacingSection(sectionID, "Band", parent: rootID, [innerSpacingValue(32)])
+        let document = innerSpacingDocument([frame, section], rootID: rootID, pageID: pageID)
+        try document.validate()
+        let legacy = try innerSpacingLegacyData(document, edits: [:])
+        let migrated = try DocumentSerializer.decodeReportingConversions(legacy)
+        XCTAssertEqual(migrated.document, document)
+        XCTAssertEqual(migrated.conversions, [])
+        XCTAssertFalse(migrated.document.pages.contains { $0.nodes.contains(where: CanonicalInnerSpacing.isContentBox) })
+        XCTAssertEqual(try MultiPageStaticBuildPlanner.plan(document: migrated.document),
+                       try MultiPageStaticBuildPlanner.plan(document: document))
+    }
+
+    // OD-167 migration on decode: box only / container only / both equal /
+    // both differ (container value kept, box value dropped and reported).
+    func testInnerSpacingUpgradeConvertsTheFourCasesAndReportsADroppedValue() throws {
+        let pageID = PageID(), rootID = NodeID()
+        let boxID = NodeID(), containerID = NodeID(), equalID = NodeID(), differID = NodeID()
+        let boxSpacing = innerSpacingValue(24)
+        let boxNode = DocumentNode(id: boxID, kind: .frame, name: "Box only", parent: .node(rootID),
+                                   properties: [boxSpacing, innerSpacingMarker(boxID)])
+        let containerNode = DocumentNode(id: containerID, kind: .frame, name: "Container only", parent: .node(rootID),
+                                         properties: [innerSpacingValue(16)])
+        let equalNode = innerSpacingSection(equalID, "Both equal", parent: rootID, [innerSpacingValue(32), innerSpacingMarker(equalID)])
+        let differNode = innerSpacingSection(differID, "Both differ", parent: rootID, [innerSpacingValue(40), innerSpacingMarker(differID)])
+        let expected = innerSpacingDocument([boxNode, containerNode, equalNode, differNode], rootID: rootID, pageID: pageID)
+        try expected.validate()
+        let legacy = try innerSpacingLegacyData(expected, edits: [
+            boxID: InnerSpacingLegacyEdit(remove: [boxSpacing.id, innerSpacingMarker(boxID).id],
+                                          append: [innerSpacingLegacyBox(24, id: boxSpacing.id)]),
+            equalID: InnerSpacingLegacyEdit(remove: [innerSpacingMarker(equalID).id], append: [innerSpacingLegacyBox(32)]),
+            differID: InnerSpacingLegacyEdit(remove: [innerSpacingMarker(differID).id], append: [innerSpacingLegacyBox(12)]),
+        ])
+        let line = "Node Both differ: inner spacing 12 dropped, kept 40"
+        let migrated = try DocumentSerializer.decodeReportingConversions(legacy)
+        XCTAssertEqual(migrated.document, expected)
+        XCTAssertEqual(migrated.conversions, [line])
+        let report = try DocumentMigrations.dryRun(legacy)
+        XCTAssertEqual(report.conversions, [line])
+        XCTAssertEqual(report.detailLines, report.stepLines + [line])
+        XCTAssertTrue(report.summary.hasSuffix(" Changed 1 value(s) during the upgrade; see the details."), report.summary)
+        XCTAssertEqual(try DocumentSerializer.decode(DocumentSerializer.encode(migrated.document)), migrated.document)
+        let page = try XCTUnwrap(migrated.document.pages.first { $0.id == pageID })
+        let paddings: [Double?] = page.nodes.map { CanonicalInnerSpacing.contentBoxPadding($0, breakpoint: .desktop) }
+        XCTAssertEqual(paddings, [nil, 24, nil, 32, 40])
+    }
+
+    // OD-167: the marker is closed (true only), needs one Inner spacing value,
+    // and only schema 29 stores it; box padding itself is refused from 29.
+    func testInnerSpacingContentBoxMarkerIsClosedNeedsInnerSpacingAndSchema29() throws {
+        let pageID = PageID(), rootID = NodeID(), frameID = NodeID()
+        func card(_ properties: [NodeProperty]) -> CanonicalDocument {
+            innerSpacingDocument([DocumentNode(id: frameID, kind: .frame, name: "Card", parent: .node(rootID), properties: properties)],
+                                 rootID: rootID, pageID: pageID)
+        }
+        let valid = card([innerSpacingValue(24), innerSpacingMarker(frameID)])
+        XCTAssertNoThrow(try valid.validate())
+        XCTAssertThrowsError(try card([innerSpacingMarker(frameID)]).validate(), "The marker needs an Inner spacing value") {
+            XCTAssertEqual($0 as? ModelValidationError, .invalidBoxStyleState)
+        }
+        let falseMarker = NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(false), origin: .authored)
+        XCTAssertThrowsError(try card([innerSpacingValue(24), falseMarker]).validate(), "Closed: true only") {
+            XCTAssertEqual($0 as? ModelValidationError, .invalidBoxStyleState)
+        }
+        XCTAssertThrowsError(try card([innerSpacingValue(24), innerSpacingLegacyBox(24)]).validate(), "Box padding moved") {
+            XCTAssertEqual($0 as? ModelValidationError, .invalidBoxStyleState)
+        }
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DocumentSerializer.encode(valid)) as? [String: Any])
+        XCTAssertEqual(envelope["schemaVersion"] as? Int, 29)
+        XCTAssertEqual(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope)), valid)
+        envelope["schemaVersion"] = 28
+        XCTAssertThrowsError(try DocumentSerializer.decode(JSONSerialization.data(withJSONObject: envelope)), "28 never holds the marker") {
+            XCTAssertEqual($0 as? DocumentSerializationError, .malformedInput)
+        }
+        // A malformed schema-28 box padding is not repaired by the upgrade.
+        let broken = try innerSpacingLegacyData(card([]), edits: [frameID: InnerSpacingLegacyEdit(append: [
+            NodeProperty(key: .init(rawValue: CanonicalInnerSpacing.legacyBoxPaddingKey), value: .number(-1), origin: .authored)])])
+        XCTAssertThrowsError(try DocumentSerializer.decode(broken))
+        XCTAssertEqual(CanonicalInnerSpacing.spacingText(12), "12")
+        XCTAssertEqual(CanonicalInnerSpacing.spacingText(12.5), "12.5")
     }
 
     func testStaticPageStaleCancelledUnavailableAndNoOpAreNeutral() throws {
@@ -6109,6 +6916,184 @@ final class CommandKernelTests: XCTestCase {
             XCTAssertEqual(session.document.guides, document.guides)
         }
     }
+    // Lane C4 (owner 2026-12-01 3:14 PM EST): Rename Layer is one typed,
+    // undoable history entry; the name is normalized like a page name.
+    func testLayerRenameIsOneUndoableHistoryEntryWithExactInverse() throws {
+        let session = DocumentSession(document: populatedDocument())
+        let before = session.document
+        let prepared = try LayerCommandRegistry().prepare(.rename(childNodeID, name: "  Title  "), pageID: pageID,
+                                                          in: session.document)
+        XCTAssertEqual(prepared.command, .renameNode(RenameNodeCommand(pageID: pageID, nodeID: childNodeID, name: "Title")))
+        XCTAssertEqual(prepared.pageID, pageID)
+        XCTAssertEqual(prepared.title, "Rename Layer")
+        XCTAssertEqual(prepared.announcement, "Renamed Heading to Title.")
+        XCTAssertEqual(prepared.nodeIDs, [childNodeID])
+        try session.execute(prepared.command)
+        XCTAssertEqual(session.document.pages[0].nodes.first { $0.id == childNodeID }?.name, "Title")
+        let entries = session.historySnapshot().undoEntries
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.commandName, .renameNode)
+        XCTAssertEqual(entries.first?.label, "Rename Layer")
+        XCTAssertEqual(entries.first?.inverse,
+                       .renameNode(RenameNodeCommand(pageID: pageID, nodeID: childNodeID, name: "Heading")))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, before.pages)
+        try session.redo()
+        XCTAssertEqual(session.document.pages[0].nodes.first { $0.id == childNodeID }?.name, "Title")
+        let encoded = try JSONEncoder().encode(prepared.command)
+        XCTAssertEqual(try JSONDecoder().decode(DocumentCommand.self, from: encoded), prepared.command)
+        let blank = DocumentCommand.renameNode(RenameNodeCommand(pageID: pageID, nodeID: childNodeID, name: " "))
+        XCTAssertEqual(CommandRegistry().availability(for: blank, in: session.document),
+                       .disabled(reason: "Layer names cannot be empty."))
+        let missing = DocumentCommand.renameNode(RenameNodeCommand(pageID: pageID, nodeID: NodeID(), name: "X"))
+        XCTAssertEqual(CommandRegistry().availability(for: missing, in: session.document),
+                       .disabled(reason: "The layer no longer exists on this page."))
+    }
+
+    // Lane C4: managed rows (navigation links), the page structure root and
+    // component instances are refused with an explanation; nothing changes.
+    func testLayerRenameAndLockRefuseStructureNavigationLinksInstancesAndBadNames() throws {
+        var document = populatedDocument()
+        let linkID = NodeID(), instanceID = NodeID()
+        document.pages[0].nodes.append(DocumentNode(id: linkID, kind: .link, name: "About", parent: .node(rootNodeID),
+            properties: [NodeProperty(key: PropertyKey(rawValue: CanonicalPageFlow.memberKey), value: .boolean(true))]))
+        document.pages[0].nodes.append(DocumentNode(id: instanceID, kind: .component, name: "Card", parent: .node(rootNodeID),
+            properties: [NodeProperty(key: PropertyKey(rawValue: CanonicalComponentReference.key),
+                                      value: .string(UUID().uuidString))]))
+        document.pages[0].nodes[0].childIDs += [linkID, instanceID]
+        let fixture = document
+        let homeID = pageID
+        func refusal(_ edit: LayerEdit, page: PageID? = nil) -> LayerEditError? {
+            do {
+                _ = try LayerCommandRegistry.plan(edit, pageID: page ?? homeID, in: fixture)
+                return nil
+            } catch {
+                return error as? LayerEditError
+            }
+        }
+        XCTAssertEqual(refusal(.rename(rootNodeID, name: "Page")), .pageStructure)
+        XCTAssertEqual(refusal(.setLocked([rootNodeID], locked: true)), .pageStructure)
+        XCTAssertEqual(refusal(.rename(linkID, name: "Team")), .navigationLink)
+        XCTAssertEqual(refusal(.setLocked([childNodeID, linkID], locked: true)), .navigationLink,
+                       "One refused object refuses the whole edit")
+        XCTAssertEqual(refusal(.rename(instanceID, name: "Pricing card")), .componentInstance)
+        XCTAssertNil(refusal(.setLocked([instanceID], locked: true)), "Instances can be locked")
+        XCTAssertEqual(refusal(.rename(childNodeID, name: "   ")), .invalidName)
+        XCTAssertEqual(refusal(.rename(childNodeID, name: "Heading")), .unchangedName)
+        XCTAssertEqual(refusal(.rename(NodeID(), name: "X")), .missingNode)
+        XCTAssertEqual(refusal(.rename(childNodeID, name: "X"), page: PageID()), .missingPage)
+        XCTAssertEqual(refusal(.setLocked([], locked: true)), .noTargets)
+        XCTAssertEqual(refusal(.setLocked([childNodeID], locked: false)), .unchangedLock(locked: false))
+        XCTAssertNil(LayerCommandRegistry.renameRefusal(nodeID: childNodeID, pageID: homeID, in: fixture))
+        XCTAssertEqual(LayerCommandRegistry.renameRefusal(nodeID: linkID, pageID: homeID, in: fixture),
+                       LayerEditError.navigationLink.errorDescription)
+        XCTAssertEqual(LayerCommandRegistry.lockRefusal(nodeIDs: [linkID], locked: true, pageID: homeID, in: fixture),
+                       LayerEditError.navigationLink.errorDescription)
+        XCTAssertThrowsError(try LayerCommandRegistry().prepare(.rename(childNodeID, name: "Title"), pageID: homeID,
+                                                                in: fixture, cancelled: true)) {
+            XCTAssertEqual($0 as? LayerEditError, .cancelled)
+        }
+        let errors: [LayerEditError] = [.cancelled, .missingPage, .missingNode, .noTargets, .invalidName, .unchangedName,
+                                        .unchangedLock(locked: true), .unchangedLock(locked: false), .navigationLink,
+                                        .pageStructure, .componentInstance, .siteChromeGraphRoot, .siteChromeElsewhere,
+                                        .mixedGraphs, .rejected("The document changed."), .rejected("Stale. Nothing changed.")]
+        for error in errors {
+            XCTAssertEqual(error.errorDescription?.hasSuffix("Nothing changed."), true, "\(error)")
+        }
+        XCTAssertEqual(LayerEditError.rejected("Stale. Nothing changed.").errorDescription, "Stale. Nothing changed.")
+    }
+
+    // Lane C4: Lock/Unlock reuse the existing `locked` node property; each
+    // commit is one history entry and Undo restores the exact property.
+    func testLayerLockAndUnlockReuseTheLockedPropertyAsOneHistoryEntryEach() throws {
+        var document = populatedDocument()
+        let secondID = NodeID()
+        document.pages[0].nodes.append(DocumentNode(id: secondID, kind: .text, name: "Caption", parent: .node(rootNodeID),
+            properties: [NodeProperty(key: PropertyKey(rawValue: "text.content"), value: .string("More"))]))
+        document.pages[0].nodes[0].childIDs.append(secondID)
+        try document.validate()
+        let session = DocumentSession(document: document)
+        let registry = LayerCommandRegistry()
+        let lock = try registry.prepare(.setLocked([childNodeID, secondID, childNodeID], locked: true), pageID: pageID,
+                                        in: session.document)
+        XCTAssertEqual(lock.nodeIDs, [childNodeID, secondID])
+        XCTAssertEqual(lock.title, "Lock Layers")
+        XCTAssertEqual(lock.announcement, "Locked 2 layers.")
+        try session.execute(lock.command)
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, 1)
+        let locked = session.document.pages[0].nodes.filter { $0.id == childNodeID || $0.id == secondID }
+        XCTAssertEqual(locked.count, 2)
+        XCTAssertTrue(locked.allSatisfy { $0.selectionBooleanProperty("locked") })
+        XCTAssertTrue(locked.allSatisfy { $0.insertionProperty("locked")?.origin == .authored })
+        XCTAssertThrowsError(try registry.prepare(.setLocked([childNodeID], locked: true), pageID: pageID,
+                                                  in: session.document)) {
+            XCTAssertEqual($0 as? LayerEditError, .unchangedLock(locked: true))
+        }
+        try session.undo()
+        XCTAssertEqual(session.document.pages, document.pages)
+        try session.redo()
+        let lockedPages = session.document.pages
+        let stored = try XCTUnwrap(session.document.pages[0].nodes.first { $0.id == childNodeID }?.insertionProperty("locked"))
+        let unlock = try registry.prepare(.setLocked([childNodeID], locked: false), pageID: pageID, in: session.document)
+        XCTAssertEqual(unlock.command,
+                       .removeProperty(RemovePropertyCommand(pageID: pageID, nodeID: childNodeID, propertyID: stored.id)))
+        XCTAssertEqual(unlock.title, "Unlock Layer")
+        XCTAssertEqual(unlock.announcement, "Unlocked Heading.")
+        try session.execute(unlock.command)
+        XCTAssertEqual(session.historySnapshot().undoEntries.count, 2)
+        XCTAssertNil(session.document.pages[0].nodes.first { $0.id == childNodeID }?.insertionProperty("locked"))
+        try session.undo()
+        XCTAssertEqual(session.document.pages, lockedPages, "Undo restores the same property identity and position")
+        // A locked page structure root can always be unlocked (recovery), never newly locked.
+        var lockedRoot = populatedDocument()
+        lockedRoot.pages[0].nodes[0].properties.append(
+            NodeProperty(key: PropertyKey(rawValue: "locked"), value: .boolean(true)))
+        XCTAssertNil(LayerCommandRegistry.lockRefusal(nodeIDs: [rootNodeID], locked: false, pageID: pageID, in: lockedRoot))
+        XCTAssertEqual(LayerCommandRegistry.lockRefusal(nodeIDs: [rootNodeID], locked: true, pageID: pageID,
+                                                        in: populatedDocument()),
+                       LayerEditError.pageStructure.errorDescription)
+    }
+
+    // Lane C4 + ADR-0165 D4: shared site header content is edited in place
+    // from a page that uses it (the command addresses the site chrome graph);
+    // from a page that doesn't use it, and for the graph root, it is refused.
+    func testLayerEditsOnSharedSiteHeaderAddressTheGraphOnlyFromPagesThatUseIt() throws {
+        var document = populatedDocument()
+        let graphID = PageID(), graphRootID = NodeID(), headerID = NodeID(), logoID = NodeID()
+        let logo = DocumentNode(id: logoID, kind: .text, name: "Logo", parent: .node(headerID),
+            properties: [NodeProperty(key: PropertyKey(rawValue: "text.content"), value: .string("Aurora"))])
+        let header = DocumentNode(id: headerID, kind: .section, name: "Header", parent: .node(graphRootID), childIDs: [logoID],
+            properties: [NodeProperty(key: PropertyKey(rawValue: CanonicalPageFlow.roleKey),
+                                      value: .string(PageFlowRole.header.rawValue))])
+        let graphRoot = DocumentNode(id: graphRootID, kind: .frame, name: "Root", parent: .page(graphID), childIDs: [headerID])
+        document.pages.append(DocumentPage(id: graphID, name: CanonicalSiteChrome.graphName, role: .siteChrome,
+                                           rootNodeIDs: [graphRootID], nodes: [graphRoot, header, logo]))
+        XCTAssertThrowsError(try LayerCommandRegistry.plan(.rename(logoID, name: "Brand"), pageID: pageID, in: document)) {
+            XCTAssertEqual($0 as? LayerEditError, .siteChromeElsewhere)
+        }
+        document.pages[0].nodes[0].properties.append(try XCTUnwrap(CanonicalSiteChrome.siteModeProperty(.header)))
+        let rename = try LayerCommandRegistry.plan(.rename(logoID, name: "Brand"), pageID: pageID, in: document)
+        XCTAssertEqual(rename.pageID, graphID)
+        XCTAssertEqual(rename.command, .renameNode(RenameNodeCommand(pageID: graphID, nodeID: logoID, name: "Brand")))
+        XCTAssertEqual(rename.announcement, "Renamed Logo to Brand in the shared site header and footer, used on 1 page.")
+        let lock = try LayerCommandRegistry.plan(.setLocked([logoID], locked: true), pageID: pageID, in: document)
+        XCTAssertEqual(lock.pageID, graphID)
+        XCTAssertThrowsError(try LayerCommandRegistry.plan(.setLocked([childNodeID, logoID], locked: true), pageID: pageID,
+                                                           in: document)) {
+            XCTAssertEqual($0 as? LayerEditError, .mixedGraphs)
+        }
+        XCTAssertThrowsError(try LayerCommandRegistry.plan(.setLocked([graphRootID], locked: true), pageID: graphID,
+                                                           in: document)) {
+            XCTAssertEqual($0 as? LayerEditError, .siteChromeGraphRoot)
+        }
+        XCTAssertThrowsError(try LayerCommandRegistry.plan(.rename(graphRootID, name: "Shared"), pageID: pageID,
+                                                           in: document)) {
+            XCTAssertEqual($0 as? LayerEditError, .siteChromeGraphRoot, "The graph root is named, not 'elsewhere' (review R3-F10)")
+        }
+        XCTAssertEqual(try LayerCommandRegistry.plan(.rename(logoID, name: "Brand"), pageID: graphID, in: document).command,
+                       rename.command, "The graph page addresses the same command directly")
+    }
+
     private let documentID = DocumentID(UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
     private let pageID = PageID(UUID(uuidString: "00000000-0000-0000-0000-000000000002")!)
     private let rootNodeID = NodeID(UUID(uuidString: "00000000-0000-0000-0000-000000000003")!)

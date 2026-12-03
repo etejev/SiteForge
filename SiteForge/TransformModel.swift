@@ -33,13 +33,107 @@ struct CanonicalShadow: Equatable, Sendable {
     }
 }
 
+/// SF-0702-002/004: the one headless keyboard grammar for every style field.
+/// `string(_:)` is the precise display form; `parse` accepts everything it
+/// displays (including its exponent form) and the locale's decimal separator.
+/// Incomplete drafts (`-`, `12.`), grouping, hexadecimal, units and
+/// non-finite text never commit.
+enum StyleFieldNumberGrammar {
+    static func string(_ value: Double, locale: Locale = .current) -> String {
+        let text = String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), value)
+        // R4-F1 (lane PBC): where "." groups thousands, "1.125" would also read
+        // as 1125. One trailing zero keeps the exact value and is unambiguous.
+        return isAmbiguousGrouping(text, locale: locale) ? text + "0" : text
+    }
+
+    /// R4-F1 (lane PBC, SF-0702-004): in a locale whose grouping separator is
+    /// "." (de_DE, es_ES, it_IT, nl_NL, pt_BR …), "1.000" can mean 1000 or 1.
+    /// The grammar also accepts "." as a decimal point, so such text is refused
+    /// (nothing commits) instead of silently becoming the smaller number.
+    static func isAmbiguousGrouping(_ text: String, locale: Locale = .current) -> Bool {
+        guard locale.groupingSeparator == ".", locale.decimalSeparator != "." else { return false }
+        var digits = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let sign = digits.first, sign == "+" || sign == "-" || sign == "\u{2212}" { digits = digits.dropFirst() }
+        let parts = digits.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let integer = parts[0], fraction = parts[1]
+        return (1...3).contains(integer.count) && integer.first != "0" && fraction.count == 3
+            && integer.allSatisfy { $0.isASCII && $0.isNumber } && fraction.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    static func parse(_ text: String, locale: Locale = .current) -> Double? {
+        guard !isAmbiguousGrouping(text, locale: locale) else { return nil }
+        var rest = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        var normalized = ""
+        if let sign = rest.first, sign == "+" || sign == "-" || sign == "\u{2212}" {
+            if sign != "+" { normalized = "-" }
+            rest = rest.dropFirst()
+        }
+        let separators = Set<Character>([".", locale.decimalSeparator ?? "."].compactMap { $0.count == 1 ? $0.first : nil })
+        var integerDigits = 0
+        var fractionDigits = 0
+        var exponentDigits = 0
+        var inFraction = false
+        var inExponent = false
+        var exponentSignAllowed = false
+        for character in rest {
+            let signAllowed = exponentSignAllowed
+            exponentSignAllowed = false
+            if ("0"..."9").contains(character) {
+                if inExponent { exponentDigits += 1 } else if inFraction { fractionDigits += 1 } else { integerDigits += 1 }
+                normalized.append(character)
+            } else if separators.contains(character), !inFraction, !inExponent {
+                if integerDigits == 0 { normalized.append("0") }
+                inFraction = true
+                normalized.append(".")
+            } else if character == "e" || character == "E", !inExponent, integerDigits + fractionDigits > 0,
+                      !inFraction || fractionDigits > 0 {
+                inExponent = true
+                exponentSignAllowed = true
+                normalized.append("e")
+            } else if signAllowed, character == "+" || character == "-" || character == "\u{2212}" {
+                if character != "+" { normalized.append("-") }
+            } else {
+                return nil
+            }
+        }
+        guard integerDigits + fractionDigits > 0, !inFraction || fractionDigits > 0, !inExponent || exponentDigits > 0,
+              let value = Double(normalized), value.isFinite else { return nil }
+        return value
+    }
+}
+
 enum ShadowInspectorDraftParser {
+    /// SF-0506-001/005: the field shows each authored component exactly, so
+    /// editing one component never rounds the others on commit.
+    static func text(for shadow: CanonicalShadow) -> String {
+        [shadow.offsetX, shadow.offsetY, shadow.blur, shadow.spread]
+            .map { StyleFieldNumberGrammar.string($0) }
+            .joined(separator: ", ")
+    }
+
     static func parse(_ text: String, color: CanonicalSolidColor) -> CanonicalShadow? {
         let pieces = text.split(separator: ",", omittingEmptySubsequences: false)
-        let values = pieces.map { $0.trimmingCharacters(in: .whitespaces) }.compactMap(Double.init)
+        let values = pieces.map { $0.trimmingCharacters(in: .whitespaces) }.compactMap { StyleFieldNumberGrammar.parse($0) }
         guard pieces.count == 4, values.count == 4, values.allSatisfy(\.isFinite) else { return nil }
         let shadow = CanonicalShadow(color: color, offsetX: values[0], offsetY: values[1], blur: values[2], spread: values[3])
         return shadow.isValid ? shadow : nil
+    }
+}
+
+/// R11-F3 (lane E3U, E1 §B3): a copy's Fill / Border & Corners / Shadow &
+/// Effects override is drawn only when the original's outer element can show
+/// it (`CanonicalInstanceAppearance.apply` probes the definition root's kind
+/// with the fill-layer and box validators, which accept exactly these kinds).
+/// The Inspector shows such a group read-only with this reason.
+enum InstanceAppearanceAvailability {
+    static func unsupportedReason(_ group: CanonicalInstanceAppearance.Group, rootKind: NodeKind) -> String? {
+        guard !DesignBoxStyleCommandRegistry.applicableKinds.contains(rootKind) else { return nil }
+        switch group {
+        case .fill: return "This component's outer element has no fill."
+        case .borderCorners: return "This component's outer element has no border or corners."
+        case .shadowEffects: return "This component's outer element has no shadow."
+        }
     }
 }
 
@@ -196,19 +290,29 @@ struct DesignBoxStyleCommandRegistry: Sendable {
         guard let first = values.first, values.dropFirst().allSatisfy({ $0 == first }) else {
             return .mixed(applicableCount: applicable.count, skippedCount: nodes.count - applicable.count)
         }
-        let origin = applicable.flatMap(\.properties).contains { $0.key.rawValue.hasPrefix(namespace) } ? PropertyOrigin.authored : .defaulted
+        let origin = applicable.flatMap(\.properties).contains { isBoxAppearanceKey($0.key.rawValue) } ? PropertyOrigin.authored : .defaulted
         return .single(first, origin)
     }
+
+    /// OD-167 (lane E2U): the content-box marker shares the `style.box.v1.`
+    /// prefix but belongs to Inner spacing (Layout); box appearance edits
+    /// never write or remove it.
+    static func isBoxAppearanceKey(_ key: String) -> Bool {
+        key.hasPrefix(namespace) && key != CanonicalInnerSpacing.contentBoxKey
+    }
+
+    /// OD-167 (lane E2U): the retired Design padding field's message.
+    static let innerSpacingMovedMessage = "Inner spacing is set in Layout \u{203A} Inner spacing. Nothing changed."
 
     func prepare(_ command: DesignBoxStyleCommand, in document: CanonicalDocument, context: TransformValidationContext) throws -> PreparedDesignInspectorEdit {
         guard !command.cancelled else { throw DesignBoxStyleError.cancelled }
         guard context.isLifecycleAvailable else { throw DesignBoxStyleError.unavailable(context.lifecycleDisabledReason ?? "Appearance editing is unavailable.") }
         guard command.identity.documentID == document.id, command.identity.revision == document.revision,
-              command.identity.pageID == context.activePageID, command.identity.sceneID == context.currentSceneID,
+              context.accepts(command.identity.pageID), command.identity.sceneID == context.currentSceneID,
               command.identity.rendererGeneration == context.rendererGeneration,
               command.orderedNodeIDs == context.selectedNodeIDs, !command.orderedNodeIDs.isEmpty else { throw DesignBoxStyleError.stale }
         guard Set(command.orderedNodeIDs).count == command.orderedNodeIDs.count,
-              let page = document.pages.first(where: { $0.id == command.identity.pageID }) else { throw DesignBoxStyleError.stale }
+              let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else { throw DesignBoxStyleError.stale }
         var applicable: [NodeID] = [], skipped: [NodeID] = [], reasons: [NodeID: String] = [:], changes: [DocumentCommand] = []
         for id in command.orderedNodeIDs {
             guard let node = page.nodes.first(where: { $0.id == id }) else { throw DesignBoxStyleError.stale }
@@ -255,10 +359,10 @@ struct DesignBoxStyleCommandRegistry: Sendable {
                 guard style.shadow != nil else { throw DesignBoxStyleError.unavailable("Add an outer shadow before changing its enabled state.") }
                 style = .init(border: style.border, cornerRadius: style.cornerRadius, shadow: style.shadow,
                               shadowEnabled: value, padding: style.padding, clipsContent: style.clipsContent)
-            case .padding(let value):
-                if let value, (!value.isFinite || !(0...10_000).contains(value)) { throw DesignBoxStyleError.invalidValue }
-                style = .init(border: style.border, cornerRadius: style.cornerRadius, shadow: style.shadow, shadowEnabled: style.shadowEnabled,
-                              padding: value, clipsContent: style.clipsContent)
+            case .padding:
+                // OD-167 (lane E2U): `style.box.v1.padding.uniform` is no longer
+                // stored (schema 29); Inner spacing is `layout.padding`.
+                throw DesignBoxStyleError.unavailable(Self.innerSpacingMovedMessage)
             case .clipsContent(let value):
                 style = .init(border: style.border, cornerRadius: style.cornerRadius, shadow: style.shadow, shadowEnabled: style.shadowEnabled,
                               padding: style.padding, clipsContent: value)
@@ -266,7 +370,7 @@ struct DesignBoxStyleCommandRegistry: Sendable {
             guard style.isValid else { throw DesignBoxStyleError.invalidValue }
             applicable.append(id)
             let desired = Self.propertyValues(for: style)
-            let owned = node.properties.filter { $0.key.rawValue.hasPrefix(Self.namespace) }
+            let owned = node.properties.filter { Self.isBoxAppearanceKey($0.key.rawValue) }
             let byKey = Dictionary(uniqueKeysWithValues: owned.map { ($0.key.rawValue, $0) })
             for key in desired.keys.sorted() {
                 guard let value = desired[key] else { continue }
@@ -297,7 +401,8 @@ struct DesignBoxStyleCommandRegistry: Sendable {
             set(border.color, prefix: namespace + "border.color", into: &result)
         }
         if let radius = style.cornerRadius { result[namespace + "radius.uniform"] = .number(radius) }
-        if let padding = style.padding { result[namespace + "padding.uniform"] = .number(padding) }
+        // OD-167 (lane E2U): `style.box.v1.padding.uniform` is refused at schema
+        // 29 and never written; inner spacing is `layout.padding`.
         if let clipsContent = style.clipsContent { result[namespace + "clip.content"] = .boolean(clipsContent) }
         if let shadow = style.shadow {
             result[namespace + "shadow.offsetX"] = .number(shadow.offsetX)
@@ -407,14 +512,14 @@ struct TypographyCommandRegistry: Sendable {
         guard !command.cancelled else { throw TypographyCommandError.cancelled }
         guard context.isLifecycleAvailable else { throw TypographyCommandError.unavailable(context.lifecycleDisabledReason ?? "Typography editing is unavailable.") }
         guard command.identity.documentID == document.id,
-              command.identity.pageID == context.activePageID,
+              context.accepts(command.identity.pageID),
               command.identity.revision == document.revision,
               command.identity.sceneID == context.currentSceneID,
               command.identity.rendererGeneration == context.rendererGeneration,
               command.orderedNodeIDs == context.selectedNodeIDs,
               !command.orderedNodeIDs.isEmpty,
               Set(command.orderedNodeIDs).count == command.orderedNodeIDs.count,
-              let page = document.pages.first(where: { $0.id == command.identity.pageID }) else {
+              let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else {
             throw TypographyCommandError.stale
         }
         var applicable: [NodeID] = [], skipped: [NodeID] = [], reasons: [NodeID: String] = [:]
@@ -866,7 +971,7 @@ enum DesignInspectorEdit: Sendable { case fill(CanonicalSolidColor?), opacity(Do
 /// geometry-less ownership Root. Never guess between multiple authored roots.
 enum PageBackgroundPolicy {
     static func root(in page: DocumentPage?) -> DocumentNode? {
-        guard let page, page.role != .componentDefinition, page.rootNodeIDs.count == 1,
+        guard let page, page.role.isWebsiteRoute, page.rootNodeIDs.count == 1,
               let root = page.nodes.first(where: { $0.id == page.rootNodeIDs[0] }),
               root.parent == .page(page.id), root.kind == .frame,
               root.insertionGeometry == nil else { return nil }
@@ -875,7 +980,7 @@ enum PageBackgroundPolicy {
 
     static func unavailableReason(in page: DocumentPage?) -> String? {
         guard let root = root(in: page) else {
-            return "Page Background needs a website page with one structural Root. Edit individual object fills in Design instead."
+            return "Page Background needs a website page with one structural Root. Edit individual object fills in Properties › Fill instead."
         }
         if root.selectionBooleanProperty("locked") { return "Unlock the page Root in Layers before editing its background." }
         if root.selectionBooleanProperty("hidden") { return "Show the page Root in Layers before editing its background." }
@@ -1167,6 +1272,14 @@ enum ComponentEdit: Sendable {
     case resetPropertyOrganization(nodeID: NodeID, property: ComponentOverridePropertyIdentity)
     case resetAllOverrides(NodeID)
     case resetOverrideConflicts(instanceID: NodeID, expectedPropertyIDs: [PropertyID], confirmed: Bool)
+    /// OD-141 (lane E2U, ADR-0168): a value for the inner copy `steps` names,
+    /// stored on the selected copy as `component.path.v1.<steps>.<typed>`
+    /// (`typed` is the one-level key suffix, e.g. `text.<id>`). Slot paths are
+    /// not edited here (their supplied content needs the slot editor).
+    case setPathOverride(instanceID: NodeID, steps: [NodeID], typed: String, value: PropertyValue)
+    case resetPathOverride(instanceID: NodeID, steps: [NodeID], typed: String)
+    /// Every non-slot value this copy sets on the inner copy `steps`.
+    case resetAllPathOverrides(instanceID: NodeID, steps: [NodeID])
 
     /// SF-0903-008: slot edits are also recorded under the slot module's
     /// requirement, so diagnostics name the capability that changed.
@@ -1293,12 +1406,29 @@ struct PageStructureCommandRegistry {
                   value >= 1, value <= LayoutPolicy.maximumDimension else { throw TransformError.incompatibleGeometry }
             guard scope != .desktop || CanonicalSizingConstraints.effectiveMode(.height, node: owner,
                 breakpoint: scope, width: viewportWidth) == .fixed else { throw TransformError.incompatibleGeometry }
+            // Lanes U3/PBC (SF-0404, SF-0606-004): name the Header/Footer height
+            // floor the document rule enforces instead of failing as an invalid document.
+            if let minimum = CanonicalPageFlow.minimumHeight(for: owner, in: page, editing: scope), value < minimum {
+                throw DesignInspectorError.unavailable(CanonicalPageFlow.minimumHeightExplanation(owner, minimum: minimum) + " Nothing changed.")
+            }
             let key = scope == .desktop ? "layout.height" : ResponsiveGeometryResolver.key(.height, breakpoint: scope)
             set(owner, key, .number(value))
         case .padding(_, let value, let scope):
-            guard CanonicalPageFlow.role(owner) != nil, scope == breakpoint, value.isFinite, (0...10_000).contains(value),
-                  DesignBoxStyleCommandRegistry.resolvedStyle(for: owner)?.padding == nil else { throw TransformError.incompatibleGeometry }
-            let key = scope == .desktop ? "layout.padding" : ResponsiveContainerLayoutResolver.key(.padding, breakpoint: scope)
+            guard CanonicalPageFlow.role(owner) != nil, scope == breakpoint, value.isFinite,
+                  (0...10_000).contains(value) else { throw TransformError.incompatibleGeometry }
+            // OD-167 (lane E2U): one Inner spacing value. A content box keeps one
+            // value at every screen size, so it always edits the base value.
+            let key = scope == .desktop || CanonicalInnerSpacing.isContentBox(owner)
+                ? "layout.padding" : ResponsiveContainerLayoutResolver.key(.padding, breakpoint: scope)
+            // Lane PBC (owner 2026-12-01 12:52): more Inner spacing than the
+            // height allows gets the same named preflight as a height edit.
+            var spaced = owner
+            spaced.properties.removeAll { $0.key.rawValue == key }
+            spaced.properties.append(NodeProperty(id: owner.insertionProperty(key)?.id ?? PropertyID(),
+                key: PropertyKey(rawValue: key), value: .number(value), origin: .authored))
+            if let shortfall = CanonicalPageFlow.navigationOwnerHeightShortfall(spaced, in: page) {
+                throw DesignInspectorError.unavailable(CanonicalPageFlow.innerSpacingExplanation(spaced, shortfall: shortfall) + " Nothing changed.")
+            }
             set(owner, key, .number(value))
         case .navigationGap(_, let value, let scope):
             try requireNavigation()
@@ -1573,8 +1703,8 @@ enum ComponentDefinitionGraphCopy {
                           let old = PageID(uuidString: raw), let mapped = definitionMap[old] {
                     // OD-034: an inner instance follows its definition's import.
                     value = .string(mapped.description)
-                } else if key.hasPrefix(LocalColorTokenBinding.prefix), case .string(let raw) = value,
-                          let old = ColorTokenID(uuidString: raw), let mapped = tokenMap[old] {
+                } else if key.hasPrefix(LocalColorTokenBinding.prefix) || CanonicalInstanceAppearance.isTokenReferenceKey(key),
+                          case .string(let raw) = value, let old = ColorTokenID(uuidString: raw), let mapped = tokenMap[old] {
                     value = .string(mapped.description)
                 } else if key == CanonicalReusableStyleIndex.appliedKey, case .string(let raw) = value {
                     value = .string(try raw.split(separator: ",", omittingEmptySubsequences: false).map { part in
@@ -1659,6 +1789,16 @@ enum ComponentDefinitionGraphCopy {
                           let old = ComponentSlotPropertyID(uuidString: raw) {
                     guard let mapped = slotMap[old] else { throw Failure.missingDependency }
                     value = .string(mapped.description)
+                } else if let mapped = CanonicalComponentPaths.remappedKey(key, steps: definitionNodes, text: textMap,
+                        visibility: visibilityMap, choice: choiceMap, media: mediaMap, action: actionMap, slot: slotMap) {
+                    // OD-141 (ADR-0168): path steps follow the copied definitions'
+                    // node maps; the typed key maps like its one-level form.
+                    outputKey = mapped
+                    // Review R10-F4: a path media value names an asset like its one-level form.
+                    if CanonicalComponentPaths.parse(mapped).flatMap({ CanonicalComponentPaths.kind(ofTyped: $0.typed) }) == .media,
+                       case .string(let raw) = value, let asset = AssetID(uuidString: raw), let remapped = assetMap[asset] {
+                        value = .string(remapped.description)
+                    }
                 }
                 return NodeProperty(id: propertyID, key: .init(rawValue: outputKey), value: value, origin: property.origin)
             }
@@ -1672,6 +1812,40 @@ enum ComponentDefinitionGraphCopy {
 }
 
 struct ComponentCommandRegistry {
+    /// OD-141 (lane E2U): component definitions by ID, for override paths.
+    static func definitionsByID(_ document: CanonicalDocument) -> [PageID: DocumentPage] {
+        Dictionary(document.componentDefinitions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// OD-141 (lane E2U): a path key the Inspector edits (every kind but slot,
+    /// whose supplied content needs the slot editor).
+    static func isEditablePathKey(_ raw: String) -> Bool {
+        guard let key = CanonicalComponentPaths.parse(raw) else { return false }
+        return CanonicalComponentPaths.kind(ofTyped: key.typed) != .slot
+    }
+
+    /// OD-141 (lane E2U): text and visibility values must name a property the
+    /// inner copy's definition exposes; other kinds are checked by validation.
+    static func innerCopy(_ inner: DocumentNode, exposes typed: String, kind: CanonicalComponentPaths.TypedKind,
+                          in document: CanonicalDocument) -> Bool {
+        guard let definitionID = CanonicalComponentReference.definitionID(for: inner),
+              let definition = document.componentDefinitions.first(where: { $0.id == definitionID }) else { return false }
+        let oneLevel = CanonicalComponentReference.namespace + typed
+        switch kind {
+        case .text:
+            guard let id = CanonicalComponentText.overrideID(oneLevel) else { return false }
+            return CanonicalComponentText.properties(in: definition).contains { $0.id == id }
+        case .visibility:
+            return CanonicalComponentVisibility.properties(in: definition).contains {
+                CanonicalComponentVisibility.overrideKey($0.id) == oneLevel
+            }
+        default:
+            // Other kinds (choice, media, action, variant, appearance…) are
+            // checked by document validation; `default` keeps this switch
+            // valid as lane E2M adds typed kinds.
+            return true
+        }
+    }
     static let inboundInteractionReason = "Remove or retarget interactions on other objects that point at objects inside this container before creating this component."
     /// Shared preflight for native eligibility and the canonical create command.
     /// It allocates no new identities and never changes the selected graph.
@@ -1927,9 +2101,11 @@ struct ComponentCommandRegistry {
              .setVisibilityOverride, .resetVisibilityOverride, .resetAllVisibilityOverrides,
              .setChoiceOverride, .resetChoiceOverride, .setMediaOverride, .resetMediaOverride,
              .setActionOverride, .resetActionOverride, .resetAllOverrides, .resetOverrideConflicts,
-             .customizeSlot, .makeSlotEmpty, .useSlotDefault, .addToSlot, .moveSlotItem:
+             .customizeSlot, .makeSlotEmpty, .useSlotDefault, .addToSlot, .moveSlotItem,
+             .setPathOverride, .resetPathOverride, .resetAllPathOverrides:
             // OD-034: instances may be placed, detached and given values on a
             // page or inside a definition. Insertion checks the graph below.
+            // OD-141 D-141-2 B: path values may live on any copy.
             break
         default:
             guard page.role != .componentDefinition else {
@@ -2432,7 +2608,31 @@ struct ComponentCommandRegistry {
                     || $0.hasPrefix(CanonicalComponentChoice.overrideNamespace)
                     || $0.hasPrefix(CanonicalComponentMedia.overrideNamespace)
                     || $0.hasPrefix(CanonicalComponentAction.overrideNamespace)
+                    || Self.isEditablePathKey($0)
+                    // R11-F2 (E1 §B3, approved 3:47 PM): Reset All includes this copy's appearance.
+                    || CanonicalInstanceAppearance.isAppearanceKey($0)
             }))
+        case .setPathOverride(let id, let steps, let typed, let value):
+            let node = try selected(id)
+            guard node.kind == .component, !steps.isEmpty, steps.count <= CanonicalComponentPaths.maximumSteps,
+                  let kind = CanonicalComponentPaths.kind(ofTyped: typed), kind != .slot,
+                  CanonicalComponentPaths.isValidValue(value, kind: kind),
+                  let inner = CanonicalComponentPaths.innerInstance(at: steps, from: node,
+                      definitions: Self.definitionsByID(document)),
+                  Self.innerCopy(inner, exposes: typed, kind: kind, in: document) else {
+                throw CommandExecutionError.disabled("The inner component or its value is unavailable, or the value doesn't fit. Nothing changed.")
+            }
+            return try properties(node, setting: [(CanonicalComponentPaths.key(steps: steps, typed: typed), value)])
+        case .resetPathOverride(let id, let steps, let typed):
+            let node = try selected(id)
+            guard node.kind == .component, !steps.isEmpty else { throw TransformError.incompatibleGeometry }
+            return try properties(node, removing: [CanonicalComponentPaths.key(steps: steps, typed: typed)])
+        case .resetAllPathOverrides(let id, let steps):
+            let node = try selected(id)
+            guard node.kind == .component, !steps.isEmpty else { throw TransformError.incompatibleGeometry }
+            return try properties(node, removing: Set(CanonicalComponentPaths.entries(on: node).filter { entry in
+                entry.key.steps == steps && CanonicalComponentPaths.kind(ofTyped: entry.key.typed) != .slot
+            }.map { entry in entry.property.key.rawValue }))
         case .create(let id), .createNamed(let id, _):
             let root = try selected(id)
             let included = try Self.creationSourceIDs(id, page: page, document: document)
@@ -2574,7 +2774,7 @@ struct WebsiteMetadataCommandRegistry {
                  cancelled: Bool = false) throws -> DocumentCommand {
         guard !cancelled else { throw TransformError.cancelled }
         guard context.isLifecycleAvailable else {
-            throw TransformError.lifecycleUnavailable("Site Settings are unavailable while the document is busy.")
+            throw TransformError.lifecycleUnavailable("Website Settings are unavailable while the document is busy.")
         }
         guard identity.documentID == document.id else { throw TransformError.staleDocument }
         guard identity.revision == document.revision else { throw TransformError.staleRevision }
@@ -2583,7 +2783,7 @@ struct WebsiteMetadataCommandRegistry {
               identity.rendererGeneration == context.rendererGeneration,
               identity.rendererGeneration == document.revision else { throw TransformError.staleRenderer }
         guard identity.pageID == context.activePageID,
-              document.pages.contains(where: { $0.id == identity.pageID && $0.role != .componentDefinition })
+              document.pages.contains(where: { $0.id == identity.pageID && $0.role.isWebsiteRoute })
         else { throw TransformError.pageUnavailable }
         let normalized = metadata?.isEmpty == true ? nil : metadata
         var candidate = document
@@ -2867,8 +3067,12 @@ enum CanonicalValueTrace {
                 add(.fluid, .number(value), key: CanonicalFluidValueCodec.key(target))
             }
         }
-        // Container queries win last, in rule order (SF-0605-003).
+        // Container queries win last, in rule order (SF-0605-003). Lane Q07:
+        // only when the evaluation applied that setting. On a page with page
+        // flow a Show rule can't show an object hidden at this breakpoint
+        // (`showWithoutLayout`), so it is not a source of what the canvas draws.
         if let key = setting.containerQueryKey, let statuses = containerQueries.statuses[node.id],
+           containerQueries.winners[node.id]?[key] != nil,
            let rules = try? CanonicalContainerQueries.rules(on: node) {
             for status in statuses where status.matches {
                 guard let rule = rules.first(where: { $0.id == status.ruleID }),
@@ -2904,7 +3108,7 @@ enum CanonicalValueTrace {
         }
         guard let winner = trace.winner, trace.canClearWinner else {
             switch trace.winner?.source {
-            case .linkedStyle?: throw CommandExecutionError.disabled("This value comes from a linked style. Unlink the style in Design, or set a value here.")
+            case .linkedStyle?: throw CommandExecutionError.disabled("This value comes from a linked style. Unlink the style in Properties › Styles & States, or set a value here.")
             case .desktop?: throw CommandExecutionError.disabled("Desktop geometry is required. Change it instead of clearing it.")
             case .layout?: throw CommandExecutionError.disabled("Layout places this value. Change the object's sizing or its Stack or Grid instead.")
             default: throw CommandExecutionError.disabled("This value is the SiteForge default; there is nothing to clear.")
@@ -3308,6 +3512,41 @@ struct PreparedComponentVariantEdit: Equatable, Sendable {
 /// ordinary property commands, so undo, redo, autosave, recovery and history
 /// need nothing new. Stale identity, a busy lifecycle, invalid names, limits
 /// and the default rules refuse with a specific reason and change nothing.
+/// OD-142 cascade (lane E3U; LANE-PE-E2M "required in TransformModel",
+/// R10-F12): a variant's text translations must sit beside its text override
+/// (`CanonicalVariantTranslations.validate`), so every edit that removes or
+/// re-keys that override carries them in the same batch (one undo entry).
+enum VariantTranslationCascade {
+    /// `target`'s translations on `node`, removed, when `propertyKey` is the
+    /// node's translatable text key (text content or a link label).
+    static func removals(_ target: CanonicalVariantTarget, propertyKey: String, on node: DocumentNode,
+                         pageID: PageID) -> [DocumentCommand] {
+        guard SiteTranslationField.text.baseKey(for: node.kind) == propertyKey else { return [] }
+        return CanonicalVariantTranslations.translations(on: node).filter { $0.key.target == target }.map { entry in
+            DocumentCommand.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: entry.property.id))
+        }
+    }
+
+    /// Translations whose target changed shape: moved to the new target, or
+    /// removed when `remap` returns nil (the variant no longer exists).
+    static func remapped(_ node: DocumentNode, pageID: PageID,
+                         remap: (CanonicalVariantTarget) -> CanonicalVariantTarget?)
+        -> (removals: [DocumentCommand], additions: [DocumentCommand]) {
+        var removals: [DocumentCommand] = [], additions: [DocumentCommand] = []
+        for entry in CanonicalVariantTranslations.translations(on: node) {
+            let mapped = remap(entry.key.target)
+            guard mapped != entry.key.target else { continue }
+            removals.append(.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: entry.property.id)))
+            if let mapped {
+                let key = SiteVariantTranslationKey(localeID: entry.key.localeID, target: mapped)
+                additions.append(.setProperty(.init(pageID: pageID, nodeID: node.id,
+                    property: .init(key: .init(rawValue: key.rawValue), value: entry.property.value, origin: .authored))))
+            }
+        }
+        return (removals, additions)
+    }
+}
+
 struct ComponentVariantCommandRegistry: Sendable {
     static let requirementIDs: Set<String> = Set((1...8).map { String(format: "SF-0904-%03d", $0) })
     typealias V = CanonicalComponentVariants
@@ -3340,7 +3579,8 @@ struct ComponentVariantCommandRegistry: Sendable {
             let keys: Set<String> = [V.overrideKey(target, propertyKey), V.unsetKey(target, propertyKey)]
             let removals = node.properties.filter { keys.contains($0.key.rawValue) }
                 .map { DocumentCommand.removeProperty(.init(pageID: definitionID, nodeID: nodeID, propertyID: $0.id)) }
-            result = (removals, 0, "This variant uses the base value again.")
+            let translations = VariantTranslationCascade.removals(target, propertyKey: propertyKey, on: node, pageID: definitionID)
+            result = (removals + translations, 0, "This variant uses the base value again.")
         default:
             result = try setCommands(edit, definition: definition, root: root, set: current, document: document,
                                      countingRepairs: forCommit)
@@ -3579,6 +3819,9 @@ struct ComponentVariantCommandRegistry: Sendable {
                         property: .init(key: .init(rawValue: newKey), value: property.value, origin: .authored))))
                 }
             }
+            let translations = VariantTranslationCascade.remapped(node, pageID: definition.id, remap: remap)
+            removals += translations.removals
+            additions += translations.additions
         }
         return removals + additions
     }
@@ -3755,6 +3998,9 @@ extension CanonicalComponentVariants {
                 for property in [existingOverride, existingUnset].compactMap({ $0 }) {
                     result.append(.removeProperty(.init(pageID: definitionID, nodeID: node.id, propertyID: property.id)))
                 }
+                if existingOverride != nil {
+                    result += VariantTranslationCascade.removals(target, propertyKey: key, on: node, pageID: definitionID)
+                }
                 return result
             }
             if let value {
@@ -3766,6 +4012,7 @@ extension CanonicalComponentVariants {
             } else {
                 if let existingOverride {
                     result.append(.removeProperty(.init(pageID: definitionID, nodeID: node.id, propertyID: existingOverride.id)))
+                    result += VariantTranslationCascade.removals(target, propertyKey: key, on: node, pageID: definitionID)
                 }
                 if existingUnset == nil {
                     result.append(.setProperty(.init(pageID: definitionID, nodeID: node.id,
@@ -3960,13 +4207,13 @@ struct DesignInspectorCommandRegistry: Sendable {
             )
         }
         guard command.identity.documentID == document.id, command.identity.revision == document.revision else { throw DesignInspectorError.stale }
-        guard command.identity.pageID == context.activePageID,
+        guard context.accepts(command.identity.pageID),
               command.identity.sceneID == context.currentSceneID,
               command.identity.rendererGeneration == context.rendererGeneration else { throw DesignInspectorError.stale }
         guard command.orderedNodeIDs == context.selectedNodeIDs, !command.orderedNodeIDs.isEmpty else { throw DesignInspectorError.stale }
         guard Set(command.orderedNodeIDs).count == command.orderedNodeIDs.count else { throw DesignInspectorError.unavailable("A Design edit cannot contain the same object twice.") }
         guard document.revision < UInt64.max else { throw DesignInspectorError.unavailable("The document revision cannot accept another Design edit.") }
-        guard let page = document.pages.first(where: { $0.id == command.identity.pageID }) else { throw DesignInspectorError.unavailable("The active page is unavailable.") }
+        guard let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else { throw DesignInspectorError.unavailable("The active page is unavailable.") }
         guard case .opacity(let opacity) = command.edit else {
             throw DesignInspectorError.unavailable("The Design edit is unavailable.")
         }
@@ -4011,7 +4258,7 @@ struct DesignInspectorCommandRegistry: Sendable {
         }
         guard command.identity.documentID == document.id,
               command.identity.revision == document.revision,
-              command.identity.pageID == context.activePageID,
+              context.accepts(command.identity.pageID),
               command.identity.sceneID == context.currentSceneID,
               command.identity.rendererGeneration == context.rendererGeneration else {
             throw DesignInspectorError.stale
@@ -4025,7 +4272,7 @@ struct DesignInspectorCommandRegistry: Sendable {
         guard document.revision < UInt64.max else {
             throw DesignInspectorError.unavailable("The document revision cannot accept another Design layer edit.")
         }
-        guard let page = document.pages.first(where: { $0.id == command.identity.pageID }) else {
+        guard let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else {
             throw DesignInspectorError.unavailable("The active page is unavailable.")
         }
 
@@ -4367,7 +4614,7 @@ struct AdvancedStyleCommandRegistry: Sendable {
         }
         guard command.identity.documentID == document.id,
               command.identity.revision == document.revision,
-              command.identity.pageID == context.activePageID,
+              context.accepts(command.identity.pageID),
               command.identity.sceneID == context.currentSceneID,
               command.identity.rendererGeneration == context.rendererGeneration,
               command.orderedNodeIDs == context.selectedNodeIDs else {
@@ -4380,7 +4627,7 @@ struct AdvancedStyleCommandRegistry: Sendable {
         guard Set(command.orderedNodeIDs).count == command.orderedNodeIDs.count else {
             throw AdvancedStyleCommandError.duplicateTarget
         }
-        guard let page = document.pages.first(where: { $0.id == command.identity.pageID }) else {
+        guard let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else {
             throw AdvancedStyleCommandError.unavailable("The active page is unavailable.")
         }
         let index = try styleIndex ?? CanonicalReusableStyleIndex(document: document)
@@ -4927,8 +5174,9 @@ struct LocalColorTokenCommandRegistry {
             tokens[index].darkColor = color
         case .delete(let id):
             guard tokens.contains(where: { $0.id == id }) else { throw LocalColorTokenCommandError.stale }
+            // Review R10-F11: appearance overrides on copies count as uses too (CanonicalGraphReferences.tokens).
             let uses = document.pages.flatMap(\.nodes).reduce(0) { count, node in
-                count + LocalColorTarget.allCases.filter { LocalColorTokenBinding.id(for: node, target: $0) == id }.count
+                count + CanonicalGraphReferences.tokens(node).filter { $0 == id }.count
             }
             guard uses == 0 else { throw LocalColorTokenCommandError.inUse(uses) }
             tokens.removeAll { $0.id == id }
@@ -5100,6 +5348,11 @@ struct TransformValidationContext: Equatable, Sendable {
     let availableNodeIDs: Set<NodeID>
     let isLifecycleAvailable: Bool
     let lifecycleDisabledReason: String?
+    /// ADR-0165 (S4 step 7): graphs besides the active page that edits made
+    /// on it may mutate (the site chrome graph when the page shows shared
+    /// nodes). Defaulted, so existing memberwise inits are unchanged; see
+    /// `accepts(_:)` and `EditingGraphResolver.editingPage`.
+    var editableGraphIDs: Set<PageID> = []
 }
 
 enum TransformError: Error, Equatable, LocalizedError, Sendable {
@@ -5155,6 +5408,107 @@ struct TransformAvailability: Equatable, Sendable {
     static let enabled = Self(isEnabled: true, disabledReason: nil)
     static func disabled(_ reason: String) -> Self {
         Self(isEnabled: false, disabledReason: reason)
+    }
+}
+
+/// OD-090 part 1b (lane E1U, owner 2026-12-01 3:47 PM; amends ADR-0087 and
+/// ADR-0014): moving and resizing on the mirrored right-to-left canvas. Each
+/// object has one horizontal sign: -1 when its parent mirrors its children
+/// (`SiteRightToLeftCanvasLayout.mirrored`: laid-out children of a laid-out
+/// parent), else +1 (absolute children, roots, page flow), where a screen delta
+/// already equals the authored delta. The mapping is an involution, so the same
+/// code maps canvas to authored and back. Pure and headless.
+struct RightToLeftTransformMapping: Equatable, Sendable {
+    /// +1 or -1.
+    let sign: Int
+
+    static let identity = RightToLeftTransformMapping(sign: 1)
+
+    /// A selection whose objects run in opposite directions is refused.
+    static let mixedDirectionRefusal = "These objects run in opposite directions on the mirrored canvas, "
+        + "so they can't be moved together. Move them one container at a time."
+
+    init(sign: Int) {
+        self.sign = sign < 0 ? -1 : 1
+    }
+
+    /// nil when `signs` mix directions; the identity for no objects.
+    init?(signs: [Int]) {
+        guard let first = signs.first else {
+            self.init(sign: 1)
+            return
+        }
+        guard signs.allSatisfy({ ($0 < 0) == (first < 0) }) else { return nil }
+        self.init(sign: first)
+    }
+
+    /// -1 when `nodeID`'s parent mirrors it on a right-to-left canvas. Asks
+    /// `SiteRightToLeftCanvasLayout.mirrored` itself with a two-frame probe, so
+    /// the rule can never drift from the drawing.
+    static func horizontalSign(of nodeID: NodeID, in page: DocumentPage,
+                               breakpoint: ResponsiveBreakpoint, viewportWidth: Double?) -> Int {
+        guard let node = page.nodes.first(where: { $0.id == nodeID }),
+              case .node(let parentID) = node.parent else { return 1 }
+        let probe: [NodeID: InsertionGeometry] = [
+            parentID: InsertionGeometry(origin: WorldPoint(x: 0, y: 0), size: WorldSize(width: 100, height: 100)),
+            nodeID: InsertionGeometry(origin: WorldPoint(x: 10, y: 0), size: WorldSize(width: 20, height: 20)),
+        ]
+        let mirrored = SiteRightToLeftCanvasLayout.mirrored(probe, page: page, breakpoint: breakpoint,
+                                                            viewportWidth: viewportWidth)
+        guard let x = mirrored[nodeID]?.frame.minX else { return 1 }
+        return abs(x - 10) < 0.5 ? 1 : -1
+    }
+
+    /// Swaps the three left/right handle pairs; top and bottom stay.
+    static func mirroredHorizontally(_ handle: TransformHandle) -> TransformHandle {
+        switch handle {
+        case .topLeft: return .topRight
+        case .topRight: return .topLeft
+        case .left: return .right
+        case .right: return .left
+        case .bottomLeft: return .bottomRight
+        case .bottomRight: return .bottomLeft
+        case .top: return .top
+        case .bottom: return .bottom
+        }
+    }
+
+    func handle(_ handle: TransformHandle) -> TransformHandle {
+        sign < 0 ? Self.mirroredHorizontally(handle) : handle
+    }
+
+    func vector(_ vector: WorldVector) -> WorldVector {
+        sign < 0 ? WorldVector(dx: -vector.dx, dy: vector.dy) : vector
+    }
+
+    /// Canvas operation <-> authored operation (an involution).
+    func map(_ operation: TransformOperation) -> TransformOperation {
+        guard sign < 0 else { return operation }
+        switch operation {
+        case .move(let delta, let constraint):
+            return .move(delta: vector(delta), constraint: constraint)
+        case .resize(let handle, let delta, let constraint):
+            return .resize(handle: self.handle(handle), delta: vector(delta), constraint: constraint)
+        }
+    }
+
+    /// Keyboard, menu and accessibility moves are spatial (they go where the
+    /// arrow points on screen); their resizes are semantic ("1 px wider") and
+    /// keep their meaning.
+    func mapSpatialMove(_ operation: TransformOperation) -> TransformOperation {
+        if case .move = operation { return map(operation) }
+        return operation
+    }
+
+    /// The drawn live frame: the drawn frame plus the stored change. For -1 the
+    /// right (start) edge stays where the layout puts it: x' = x - dx - dw.
+    func drawn(original stored: WorldRect, preview live: WorldRect, drawnFrame frame: WorldRect) -> WorldRect {
+        let width = max(TransformPolicy.minimumDimension, frame.size.width + (live.size.width - stored.size.width))
+        let height = max(TransformPolicy.minimumDimension, frame.size.height + (live.size.height - stored.size.height))
+        let dx = live.origin.x - stored.origin.x
+        let x = sign < 0 ? frame.origin.x - dx - (width - frame.size.width) : frame.origin.x + dx
+        return WorldRect(origin: WorldPoint(x: x, y: frame.origin.y + (live.origin.y - stored.origin.y)),
+                         size: WorldSize(width: width, height: height))
     }
 }
 
@@ -5305,6 +5659,18 @@ struct LayoutInspectorNumericDraft: Equatable, Sendable {
         if text == committed { return true }
         guard case .success(let current) = GeometryInspectorNumberParser.parse(text),
               case .success(let original) = GeometryInspectorNumberParser.parse(committed) else { return false }
+        return current == original
+    }
+    /// SF-0702-002: style fields (opacity, typography) display POSIX text and
+    /// commit through `StyleFieldNumberGrammar`, so their no-op check parses
+    /// with that grammar. In a comma-decimal locale "0,5" and the displayed
+    /// "0.5" are then the same value. Geometry fields keep
+    /// `hasUnchangedNumericValue` and their locale grammar unchanged.
+    func hasUnchangedStyleNumericValue(locale: Locale = .current) -> Bool {
+        guard conflict == nil else { return false }
+        if text == committed { return true }
+        guard let current = StyleFieldNumberGrammar.parse(text, locale: locale),
+              let original = StyleFieldNumberGrammar.parse(committed, locale: locale) else { return false }
         return current == original
     }
     init(text: String, committed: String, scope: LayoutInspectorDraftScope) {
@@ -6948,6 +7314,76 @@ struct ContainerLayoutCommandRegistry: Sendable {
         }
     }
 
+    /// OD-167 (lane E2U): the one Inner spacing field also edits content boxes
+    /// (the retired Design padding): a Frame or Section with the
+    /// `style.box.v1.contentBox` marker, and a Frame without inner spacing,
+    /// which becomes a content box when it gets a value (as Design's Add did).
+    /// A Frame that stores `layout.padding` without the marker is left as it is.
+    static func usesContentBoxInnerSpacing(_ field: ContainerLayoutField, node: DocumentNode) -> Bool {
+        guard field == .padding else { return false }
+        if CanonicalInnerSpacing.isContentBox(node) { return true }
+        return node.kind == .frame && node.insertionProperty(field.propertyKey) == nil
+    }
+
+    static func supports(_ field: ContainerLayoutField, node: DocumentNode) -> Bool {
+        supports(field, kind: node.kind) || usesContentBoxInnerSpacing(field, node: node)
+    }
+
+    /// A content box's one value (base `layout.padding`, every screen size);
+    /// a Frame without one shows the default 0.
+    static func contentBoxInnerSpacing(_ node: DocumentNode) -> (ContainerLayoutValue, PropertyOrigin) {
+        guard let padding = CanonicalInnerSpacing.contentBoxPadding(node, breakpoint: .desktop) else {
+            return (.number(0), .defaulted)
+        }
+        return (.number(padding), node.insertionProperty(ContainerLayoutField.padding.propertyKey)?.origin ?? .authored)
+    }
+
+    /// OD-167 (lane E2U): a number sets the base value at any screen size
+    /// (content boxes are non-responsive); a Frame without inner spacing also
+    /// gets the marker. Reset (`nil` at Desktop) makes the object an ordinary
+    /// Frame or Section again: the marker goes, a Frame loses `layout.padding`
+    /// and a Section returns to its default. A screen-size reset changes nothing.
+    static func contentBoxInnerSpacingMutations(_ command: ContainerLayoutCommand, node: DocumentNode,
+                                                pageID: PageID) throws -> [DocumentCommand] {
+        guard !command.removesOverride else { return [] }
+        let key = ContainerLayoutField.padding.propertyKey
+        let base = node.insertionProperty(key)
+        let marker = node.insertionProperty(CanonicalInnerSpacing.contentBoxKey)
+        guard let value = command.value else {
+            guard let marker else { return [] }
+            var changes: [DocumentCommand] = [.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: marker.id))]
+            if let base {
+                if node.kind == .frame {
+                    changes.append(.removeProperty(.init(pageID: pageID, nodeID: node.id, propertyID: base.id)))
+                } else if let fallback = defaultValue(for: .padding, kind: node.kind),
+                          base.value != fallback.propertyValue || base.origin != .defaulted {
+                    changes.append(.setProperty(.init(pageID: pageID, nodeID: node.id,
+                        property: .init(id: base.id, key: base.key, value: fallback.propertyValue, origin: .defaulted))))
+                }
+            }
+            return changes
+        }
+        guard case .number(let number) = value else { throw ContainerLayoutError.invalidValue }
+        var changes: [DocumentCommand] = []
+        if let base {
+            if base.value != .number(number) || base.origin != .authored {
+                changes.append(.setProperty(.init(pageID: pageID, nodeID: node.id,
+                    property: .init(id: base.id, key: base.key, value: .number(number), origin: .authored))))
+            }
+        } else {
+            guard number != 0 else { return [] }
+            changes.append(.setProperty(.init(pageID: pageID, nodeID: node.id,
+                property: .init(key: .init(rawValue: key), value: .number(number), origin: .authored),
+                insertionIndex: node.properties.count)))
+        }
+        if marker == nil {
+            changes.append(.setProperty(.init(pageID: pageID, nodeID: node.id,
+                property: .init(key: .init(rawValue: CanonicalInnerSpacing.contentBoxKey), value: .boolean(true), origin: .authored),
+                insertionIndex: node.properties.count + (base == nil ? 1 : 0))))
+        }
+        return changes
+    }
+
     static func defaultValue(for field: ContainerLayoutField, kind: NodeKind) -> ContainerLayoutValue? {
         switch (kind, field) {
         case (.section, .padding): .number(48)
@@ -6996,13 +7432,14 @@ struct ContainerLayoutCommandRegistry: Sendable {
             return .unavailable("The active page is unavailable.")
         }
         let selected = context.selectedNodeIDs.compactMap { id in page.nodes.first(where: { $0.id == id }) }
-        let applicable = selected.filter { Self.supports(field, kind: $0.kind) }
+        let applicable = selected.filter { Self.supports(field, node: $0) }
         guard !applicable.isEmpty else {
             return .unavailable("The selection does not support \(field.title.lowercased()).")
         }
         let values = applicable.compactMap { node -> (ContainerLayoutValue, PropertyOrigin)? in
-            ResponsiveContainerLayoutResolver.value(for: field, node: node, breakpoint: breakpoint,
-                                                   viewportWidth: viewportWidth)
+            if Self.usesContentBoxInnerSpacing(field, node: node) { return Self.contentBoxInnerSpacing(node) }
+            return ResponsiveContainerLayoutResolver.value(for: field, node: node, breakpoint: breakpoint,
+                                                          viewportWidth: viewportWidth)
                 .map { ($0.0, $0.1) }
         }
         guard values.count == applicable.count, let first = values.first else {
@@ -7046,10 +7483,18 @@ struct ContainerLayoutCommandRegistry: Sendable {
         for id in command.orderedNodeIDs {
             guard !cancellation.isCancelled() else { throw ContainerLayoutError.cancelled }
             guard let node = page.nodes.first(where: { $0.id == id }) else { throw ContainerLayoutError.missingTarget }
-            guard Self.supports(command.field, kind: node.kind) else { skipped.append(id); continue }
+            guard Self.supports(command.field, node: node) else { skipped.append(id); continue }
             guard !node.insertionBooleanProperty("locked") else { throw ContainerLayoutError.lockedTarget }
             guard !node.insertionBooleanProperty("hidden") else { throw ContainerLayoutError.hiddenTarget }
             guard context.availableNodeIDs.contains(id) else { throw ContainerLayoutError.unavailableTarget }
+            if Self.usesContentBoxInnerSpacing(command.field, node: node) {
+                let changes = try Self.contentBoxInnerSpacingMutations(command, node: node, pageID: page.id)
+                if !changes.isEmpty {
+                    applicable.append(id)
+                    mutations.append(contentsOf: changes)
+                }
+                continue
+            }
             guard let baseProperty = node.insertionProperty(command.field.propertyKey),
                   let defaultValue = Self.defaultValue(for: command.field, kind: node.kind) else {
                 throw ContainerLayoutError.invalidValue
@@ -7180,7 +7625,7 @@ struct ResponsiveVisibilityCommandRegistry: Sendable {
         context: TransformValidationContext,
         breakpoint: ResponsiveBreakpoint
     ) -> ResponsiveVisibilityInspectorValue {
-        guard let page = document.pages.first(where: { $0.id == context.activePageID }) else {
+        guard let page = EditingGraphResolver.editingPage(for: context.selectedNodeIDs, requested: context.activePageID, in: document, context: context) else {
             return .unavailable("The active page is unavailable.")
         }
         let selected = context.selectedNodeIDs.compactMap { id in page.nodes.first(where: { $0.id == id }) }
@@ -7207,8 +7652,8 @@ struct ResponsiveVisibilityCommandRegistry: Sendable {
         guard command.identity.documentID == document.id else { throw ResponsiveVisibilityError.staleDocument }
         guard command.identity.revision == document.revision else { throw ResponsiveVisibilityError.staleRevision }
         guard document.revision < UInt64.max else { throw ResponsiveVisibilityError.revisionExhausted }
-        guard command.identity.pageID == context.activePageID,
-              let page = document.pages.first(where: { $0.id == context.activePageID }) else {
+        guard context.accepts(command.identity.pageID),
+              let page = EditingGraphResolver.editingPage(for: command.orderedNodeIDs, requested: command.identity.pageID, in: document, context: context) else {
             throw ResponsiveVisibilityError.pageUnavailable
         }
         guard command.identity.sceneID == context.currentSceneID,
@@ -8218,7 +8663,7 @@ struct FormFieldInspectorPresentation: Equatable, Sendable {
         let skipped = max(0, totalSelectionCount - fields.count)
         let status = configuredCount == fields.count
             ? "\(fields.count) configured Form field\(fields.count == 1 ? "" : "s"); \(skipped) incompatible selection\(skipped == 1 ? "" : "s") unchanged."
-            : "\(configuredCount) of \(fields.count) Form fields configured; edit missing metadata in Content."
+            : "\(configuredCount) of \(fields.count) Form fields configured; edit missing metadata in Properties."
         return .init(applicableCount: fields.count, skippedCount: skipped,
                      kind: aggregate(kinds), accessibleName: aggregate(labels),
                      machineName: aggregate(names), help: aggregate(helps),
@@ -8247,7 +8692,7 @@ struct FormContainerAccessibilityPresentation: Equatable, Sendable {
         let submits = configured.filter { $0.insertionStringProperty(CanonicalFormField.kindKey) == FormFieldKind.submit.rawValue }
         let status = configured.count == fields.count
             ? "All \(fields.count) Form fields have canonical accessible labels and control types. Submission remains disabled until a destination is approved."
-            : "\(fields.count - configured.count) Form field\(fields.count - configured.count == 1 ? " needs" : "s need") accessible label and control metadata in Content."
+            : "\(fields.count - configured.count) Form field\(fields.count - configured.count == 1 ? " needs" : "s need") accessible label and control metadata in Properties."
         return .init(fieldCount: fields.count, configuredCount: configured.count,
                      requiredCount: required.count, submitCount: submits.count, status: status)
     }
@@ -8633,8 +9078,8 @@ struct LinkInspectorCommandRegistry: Sendable {
         guard identity.sceneID == context.currentSceneID,
               identity.rendererGeneration == context.rendererGeneration else { throw LinkInspectorError.staleRenderer }
         guard context.isLifecycleAvailable else { throw TransformError.lifecycleUnavailable(context.lifecycleDisabledReason ?? "Editing is unavailable.") }
-        guard identity.pageID == context.activePageID,
-              let page = document.pages.first(where: { $0.id == identity.pageID }) else { throw LinkInspectorError.pageUnavailable }
+        guard context.accepts(identity.pageID),
+              let page = EditingGraphResolver.editingPage(for: identity.selectedNodeIDs, requested: identity.pageID, in: document, context: context) else { throw LinkInspectorError.pageUnavailable }
         guard !identity.selectedNodeIDs.isEmpty else { throw LinkInspectorError.emptySelection }
         guard Set(identity.selectedNodeIDs).count == identity.selectedNodeIDs.count else { throw LinkInspectorError.duplicateTarget }
         guard identity.selectedNodeIDs == context.selectedNodeIDs else { throw LinkInspectorError.selectionMismatch }
@@ -8705,8 +9150,8 @@ struct ImageInspectorCommandRegistry: Sendable {
               identity.rendererGeneration == context.rendererGeneration else {
             throw ImageInspectorError.staleRenderer
         }
-        guard identity.pageID == context.activePageID,
-              let page = document.pages.first(where: { $0.id == identity.pageID }) else {
+        guard context.accepts(identity.pageID),
+              let page = EditingGraphResolver.editingPage(for: identity.selectedNodeIDs, requested: identity.pageID, in: document, context: context) else {
             throw ImageInspectorError.pageUnavailable
         }
         guard !identity.selectedNodeIDs.isEmpty else { throw ImageInspectorError.emptySelection }

@@ -67,6 +67,10 @@ enum PersistedHistoryError: Error, Equatable, LocalizedError, Sendable {
     case revisionMismatch
     case identityMismatch
     case inverseMismatch
+    /// Review R21-F3 / R14-F3 (OD-167): the project was upgraded from an older
+    /// document schema whose Design padding became Inner spacing, so undo
+    /// entries written before the upgrade are not replayed.
+    case upgradedDocument(fromSchema: Int)
 
     var errorDescription: String? {
         switch self {
@@ -80,6 +84,7 @@ enum PersistedHistoryError: Error, Equatable, LocalizedError, Sendable {
         case .revisionMismatch: "A persisted transaction does not apply to its declared parent revision."
         case .identityMismatch: "A persisted transaction references inconsistent stable identities."
         case .inverseMismatch: "A persisted inverse does not restore the expected document state."
+        case .upgradedDocument(let version): "This project was upgraded from document schema \(version). Undo history from before the upgrade could change converted inner spacing, so a clean history baseline was established."
         }
     }
 }
@@ -307,6 +312,7 @@ private extension PersistedHistoryStore {
         case "insertNode": try requireCommandPayload(value, keys: ["pageID", "node", "index"])
         case "removeNode": try requireCommandPayload(value, keys: ["pageID", "nodeID"])
         case "moveNode": try requireCommandPayload(value, keys: ["pageID", "nodeID", "destination", "index"])
+        case "renameNode": try requireCommandPayload(value, keys: ["pageID", "nodeID", "name"])
         case "setProperty":
             guard let payload = value as? [String: Any] else { throw PersistedHistoryError.corrupt }
             // `insertionIndex` is omitted by Codable when nil; both current
@@ -511,6 +517,7 @@ private extension PersistedHistoryError {
         case .revisionMismatch: "revision-mismatch"
         case .identityMismatch: "identity-mismatch"
         case .inverseMismatch: "inverse-mismatch"
+        case .upgradedDocument: "upgraded-document"
         }
     }
 }

@@ -71,7 +71,7 @@ struct DesignColorEditor: View {
                 TextField("Alpha", text: Binding(get: { alphaText }, set: { text in
                     guard text != alphaText else { return }
                     alphaDraft = text
-                    guard let value = Double(text), value.isFinite, (0...100).contains(value) else {
+                    guard let value = DesignStyleNumberText.parse(text), (0...100).contains(value) else {
                         validation = "Alpha must be 0–100%."; return
                     }
                     update(.init(red: displayed.red, green: displayed.green, blue: displayed.blue, alpha: value / 100), context: context)
@@ -170,10 +170,11 @@ struct FastFillInspectorView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Unbind the fill token below to edit literal colors.").font(.caption)
             } else {
-                Picker("Fill type", selection: Binding(get: { active?.kind ?? .solid }, set: { kind in changeKind(kind) })) {
-                    Text("Solid").tag(CanonicalFillLayerKind.solid)
-                    Text("Linear gradient").tag(CanonicalFillLayerKind.linearGradient)
-                }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("inspector.design.fill.kind")
+                ViewThatFits(in: .horizontal) {
+                    fillKindPicker.pickerStyle(.segmented)
+                    fillKindPicker.pickerStyle(.segmented).controlSize(.small)
+                    fillKindPicker.pickerStyle(.menu)
+                }
                 if let active {
                     if active.kind == .solid {
                         DesignColorEditor(state: state, color: layers.count <= 1 ? resolvedSolid : active.solidColor ?? .legacySurface, isEnabled: active.isEnabled,
@@ -207,6 +208,16 @@ struct FastFillInspectorView: View {
             }
         }
     }
+
+    private var fillKindPicker: some View {
+        Picker("Fill type", selection: Binding(get: { active?.kind ?? .solid }, set: changeKind)) {
+            Text("Solid").tag(CanonicalFillLayerKind.solid)
+            Text("Linear gradient").tag(CanonicalFillLayerKind.linearGradient)
+        }
+        .labelsHidden()
+        .accessibilityIdentifier("inspector.design.fill.kind")
+    }
+
     private func changeKind(_ kind: CanonicalFillLayerKind) {
         guard active?.kind != kind, state.prepareForWorkspaceAction(.context) else { return }
         let color = active?.solidColor ?? active?.stops.first?.color ?? .legacySurface
@@ -988,6 +999,12 @@ final class NativeAuthoredFillSurfaceView: NSView {
 /// by tenths. Display formatting never rewrites a canonical value on inspection.
 enum DesignStyleNumberText {
     static func string(_ value: Double) -> String {
-        String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), value)
+        StyleFieldNumberGrammar.string(value)
+    }
+
+    /// SF-0702-002/003: every style field parses keyboard drafts with the one
+    /// headless `StyleFieldNumberGrammar` (see TransformModel.swift).
+    static func parse(_ text: String, locale: Locale = .current) -> Double? {
+        StyleFieldNumberGrammar.parse(text, locale: locale)
     }
 }
