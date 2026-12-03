@@ -14,6 +14,9 @@ CORE = "SiteForgeTests"
 UI = "SiteForgeUITests"
 UI_PREFIX = f"{UI}/SiteForgeLaunchTests/"
 TIMINGS = Path(__file__).with_name("ci-ui-timings.txt")
+SMOKE = Path(__file__).with_name("ci-ui-smoke.txt")
+PROFILES = ("smoke", "full")
+UI_JOBS = ("ui-smoke", *(f"ui-{i}" for i in range(1, SHARDS + 1)))
 SELECTOR = re.compile(r"(SiteForgeTests|SiteForgeUITests)/[A-Za-z_][\w]*/test[A-Za-z_0-9]+", re.ASCII)
 SKIPS = {
     UI_PREFIX + "testOwnerDarkFlowNativeThemeAndFlow": "Requires the owner-open independent Dark Flow project",
@@ -81,6 +84,35 @@ def discovery(payload, groups):
     return sorted(core)
 
 
+def smoke_selectors(groups, path=SMOKE):
+    keys = [selector(UI_PREFIX + line.strip()) for line in path.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    require(keys, "Empty native smoke catalog")
+    exact(keys, keys, "Smoke catalog")
+    full = {key for group in groups for key in group}
+    require(set(keys) <= full - SKIPS.keys(),
+            f"Smoke selectors must be in the full manifest without owner skips: {sorted(set(keys) - (full - SKIPS.keys()))}")
+    return keys
+
+
+def ui_schedule(groups, profile):
+    smoke = smoke_selectors(groups)
+    if profile == "smoke":
+        return {"ui-smoke": smoke}
+    require(profile == "full", f"Unknown verification profile: {profile}")
+    return dict(zip(UI_JOBS[1:], groups))
+
+
+def event_profile(event, ref_type, ref_name):
+    if event == "workflow_dispatch":
+        return "full"
+    if event == "push" and ref_type == "tag" and ref_name.startswith("v"):
+        return "full"
+    if event == "pull_request" or (event, ref_type, ref_name) == ("push", "branch", "main"):
+        return "smoke"
+    raise ValueError(f"Unsupported CI trigger: {event} {ref_type} {ref_name}")
+
+
 def records(payload):
     def visit(nodes, target=None):
         for node in nodes:
@@ -116,8 +148,9 @@ def approved_skip(record):
             and record["reasons"] in ([reason], ["Test skipped - " + reason]))
 
 
-def reconcile(receipts, groups, sha):
-    labels = ["core", *(f"ui-{i}" for i in range(1, SHARDS + 1))]
+def reconcile(receipts, groups, sha, profile="full"):
+    schedule = ui_schedule(groups, profile)
+    labels = ["core", *schedule]
     errors = []
     try:
         exact([item["job"] for item in receipts], labels, "Job receipts")
@@ -130,12 +163,13 @@ def reconcile(receipts, groups, sha):
         core = discovery(by_job["core"]["enumeration"], groups)
     except (ValueError, KeyError, TypeError) as error:
         errors.append(f"Core discovery unavailable: {error}")
-    for label, expected in zip(labels, [core, *groups], strict=True):
+    for label, expected in zip(labels, [core, *schedule.values()]):
         receipt = by_job.get(label)
         if receipt is None:
             print(f"{label}: no receipt; not recorded={len(expected) if expected else 'unknown'}")
             continue
         require(receipt["sha"] == sha, f"{label}: receipt SHA mismatch")
+        require(receipt["profile"] == profile, f"{label}: receipt profile mismatch")
         entries = receipt["records"]
         keys = [selector(record["selector"]) for record in entries]
         counts = {result: sum(entry["outcome"] == result for entry in entries)
@@ -147,7 +181,7 @@ def reconcile(receipts, groups, sha):
             exact(keys, expected, label)
         except ValueError as error:
             errors.append(str(error))
-        for key, record in zip(keys, entries, strict=True):
+        for key, record in zip(keys, entries):
             outcome = record["outcome"]
             if approved_skip(record):
                 print(f"  {key}: {SKIPS[key]}")
@@ -162,7 +196,8 @@ def load(path):
 
 
 def create_receipt(args):
-    result = dict(sha=args.sha, job=args.job, execution=args.execution, records=[], error="")
+    result = dict(sha=args.sha, job=args.job, profile=args.profile,
+                  execution=args.execution, records=[], error="")
     try:
         if args.job == "core":
             result["enumeration"] = load(args.directory / "enumeration.json")
@@ -190,32 +225,51 @@ def main():
     commands.add_parser("plan")
     selected = commands.add_parser("selectors")
     selected.add_argument("shard", type=int, choices=range(1, SHARDS + 1))
+    job_selectors = commands.add_parser("job-selectors")
+    job_selectors.add_argument("profile", choices=PROFILES)
+    job_selectors.add_argument("job", choices=UI_JOBS)
+    jobs = commands.add_parser("jobs")
+    jobs.add_argument("profile", choices=PROFILES)
+    event = commands.add_parser("event-profile")
+    event.add_argument("event")
+    event.add_argument("ref_type")
+    event.add_argument("ref_name")
     discover = commands.add_parser("discover")
     discover.add_argument("enumeration", type=Path)
     receipt = commands.add_parser("receipt")
     receipt.add_argument("directory", type=Path)
-    receipt.add_argument("job", choices=["core", *(f"ui-{i}" for i in range(1, SHARDS + 1))])
+    receipt.add_argument("job", choices=["core", *UI_JOBS])
     receipt.add_argument("sha")
     receipt.add_argument("execution", choices=["success", "failure", "cancelled", "skipped"])
+    receipt.add_argument("--profile", choices=PROFILES, default="full")
     verify = commands.add_parser("verify")
     verify.add_argument("directory", type=Path)
     verify.add_argument("sha")
+    verify.add_argument("--profile", choices=PROFILES, default="full")
     args = parser.parse_args()
     try:
+        if args.command == "event-profile":
+            print(event_profile(args.event, args.ref_type, args.ref_name))
+            return 0
         groups, loads = partition()
         if args.command == "plan":
-            for i, (group, load_seconds) in enumerate(zip(groups, loads, strict=True), 1):
+            for i, (group, load_seconds) in enumerate(zip(groups, loads), 1):
                 print(f"UI shard {i}: {len(group)} selectors; {load_seconds}s historical")
         elif args.command == "selectors":
             print("\n".join(groups[args.shard - 1]))
+        elif args.command == "job-selectors":
+            print("\n".join(ui_schedule(groups, args.profile)[args.job]))
+        elif args.command == "jobs":
+            print(json.dumps(list(ui_schedule(groups, args.profile))))
         elif args.command == "discover":
+            smoke_selectors(groups)
             core = discovery(load(args.enumeration), groups)
             print(f"Discovered {len(core)} non-UI and {sum(map(len, groups))} UI selectors.")
         elif args.command == "receipt":
             return create_receipt(args)
         else:
             reconcile([load(path) for path in sorted(args.directory.glob("*/receipt.json"))],
-                      groups, args.sha)
+                      groups, args.sha, args.profile)
     except (ValueError, KeyError, OSError, TypeError) as error:
         print(error, file=sys.stderr)
         return 1

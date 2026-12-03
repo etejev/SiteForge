@@ -162,9 +162,11 @@ successful save/autosave measures the document and the status bar warns from
 
 ## OD-031 — Hosted verification capacity
 
-Status: owner approved eight independent macOS UI jobs plus one non-UI
-job, the 90-minute per-job cap, complete selector accounting, and retained
-diagnostics. No broader runner/settings or coverage changes authorized.
+Status: owner approved routine native smoke and an explicit full
+profile. Both keep full regular coverage, exact selector accounting
+and retained diagnostics. Full keeps the eight independent macOS UI
+jobs. See [ADR-0172](architecture-decisions/ADR-0172-verification-profiles.md)
+for trigger and catalog rules. The 90-minute cap below is historical.
 Affected: SF-1605-008 and SF-LOCAL-BUILDER-012–016 UI acceptance evidence.
 
 Run 42746959758's single Verify job was canceled after 90m21s (the workflow

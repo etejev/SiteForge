@@ -551,6 +551,23 @@ final class WorkspaceMaterialPolicyTests: XCTestCase {
     }
 
     // SF-0201-008, SF-1605-008, SF-1902-008
+    func testHostedContentMinimumLeavesRoomForNativeWindowChrome() {
+        let hosted = CGSize(width: 1_024, height: 674)
+        let preferred = WorkspaceMetrics.minimumWindowSize
+        let content = WorkspaceMetrics.fittedTestContentMinimum(
+            visibleSize: hosted, frameOverhead: 28, requested: preferred
+        )
+        XCTAssertEqual(content, CGSize(width: 1_024, height: 646))
+        XCTAssertEqual(content.height + 28, hosted.height)
+        XCTAssertEqual(WorkspaceMetrics.fittedTestContentMinimum(
+            visibleSize: CGSize(width: 1_710, height: 990), frameOverhead: 28, requested: preferred
+        ), preferred)
+        XCTAssertEqual(WorkspaceMetrics.fittedTestContentMinimum(
+            visibleSize: hosted, frameOverhead: 28, requested: CGSize(width: 1_100, height: 1)
+        ), CGSize(width: 1_024, height: 1))
+    }
+
+    // SF-0201-008, SF-1605-008, SF-1902-008
     func testConstrainedDisplayPlacementPreservesProductionMetricsAndExposesEveryRequestedEdge() {
         let visibleFrame = CGRect(x: 0, y: 0, width: 1_024, height: 768)
         let windowFrame = CGRect(

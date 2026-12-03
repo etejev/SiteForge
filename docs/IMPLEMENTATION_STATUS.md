@@ -167,6 +167,38 @@ title parity at `3cf262e4fa84bbab24a0af5a5427aef14c81252cd828074968aed28d6779e25
 Every originally failed selector now has a passing replay. The earlier
 passing cases were retained under the owner's failed-only verification
 scope.
+Build `26.12.03` was installed and signature-verified at that fingerprint.
+GitHub Desktop delivered `1de0c0eadbd8e26baaba45e6760c5871278c64f3` to
+`main`. [SiteForge CI run 47161869249](https://github.com/etejev/SiteForge/actions/runs/47161869249)
+failed at compilation on Xcode 26.6 / Swift 6.3.3 before tests executed.
+The fill picker scalar-binding follow-up (SF-0508-002/006, SF-0702-002/006)
+passed a fresh arm64 and x86_64 build-for-testing on Xcode 27.2 / Swift
+6.4.2. Both native fill and gradient journeys passed in
+`20261203-130554-c460465b`. Hosted run 47181540721 on `de7eff7`
+subsequently compiled both targets and reached test execution.
+The five hosted regular failures passed locally in
+`20261203-152410-5732fd9b`, including 25 real Chrome checks. The two
+UI replay attempts reached XCTest discovery and were blocked while
+enabling UI automation.
+The one-case readiness probe `20261203-164123-a072d04a` reproduced the
+same pre-execution block. The [hosted failure inventory](evidence/SF-HOSTED-RUN-131.md)
+tracks all 38 confirmed UI failures and the remaining verification.
+The follow-up noninteractive candidate compiled both test targets on
+Xcode 27.2. Its sizing, Inspector, focus and Safari changes target 20
+hosted assertions. The other 18 remain open, and all 38 still require
+native acceptance. The evidence page records the exact source and local
+checks. That stabilization pass left the installed build and hosted gate intact.
+
+The owner-approved [verification profiles](architecture-decisions/ADR-0172-verification-profiles.md)
+are implemented for SF-0201-002/008, SF-1605-008 and SF-1902-007/008.
+Routine hosted CI selects five native journeys and full regular coverage.
+Manual and version-tag CI retain the full eight-shard native coverage.
+The Testing window shares the smoke catalog, keeps exact and full native
+access, and records the chosen profile in its run history. Both test targets
+compiled with Xcode 27.2, all 183 native catalog entries matched the built
+test bundle, and eight accounting checks, 48 collector checks, and three
+standalone Swift checks passed. The regular XCTest replay timed out before
+executing a case. Native acceptance is pending.
 
 Chapter 3 review has started. A second Mac build-for-testing and strict
 disposable signature check passed at

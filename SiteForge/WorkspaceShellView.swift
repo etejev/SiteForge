@@ -2324,6 +2324,9 @@ struct WorkspaceShellView: View {
                                 .frame(height: max(0, geometry.size.height), alignment: .top)
                         }
                     }
+                    // Keep AppKit's split view at the viewport proposal when
+                    // adopting a new Inspector document or revealing a field.
+                    .frame(height: geometry.size.height)
                 }
             }
 

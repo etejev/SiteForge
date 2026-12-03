@@ -374,6 +374,23 @@ final class SupportSettingsTests: XCTestCase {
         XCTAssertEqual(TestingRunSnapshot.clock(snapshot.elapsed(at: .now)), "0:15")
     }
 
+    func testTestingSmokeReceiptUsesOnlyDiscoveredNativeCases() throws {
+        let selector = "SiteForgeUITests/SiteForgeLaunchTests/testNativeCanvasRendererAdoptsAuthoredObjectsAndPreservesInput"
+        let json = """
+        {"status":"running","mode":"smoke","scope":{"mode":"smoke","selectors":["\(selector)"]},"stages":{
+        "ui":{"status":"running","completed":1,"total":2,"currentTest":"\(selector)"},
+        "code":{"status":"skipped","completed":0}}}
+        """
+        let snapshot = try JSONDecoder().decode(TestingRunSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.modeLabel, "UI smoke tests")
+        XCTAssertEqual(snapshot.currentSelector, selector)
+        XCTAssertEqual(snapshot.completed, 1)
+        XCTAssertEqual(snapshot.total, 2)
+        let record = TestingRunRecord(url: URL(fileURLWithPath: "/fixture/run"),
+                                      status: "running", mode: snapshot.resolvedMode)
+        XCTAssertEqual(record.subtitle, "UI smoke tests · Running")
+    }
+
     func testTestingPreparationHasDistinctActivityAndMeasuredPhaseEstimate() throws {
         let json = """
         {"status":"running","mode":"code","stages":{

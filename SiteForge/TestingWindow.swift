@@ -49,7 +49,7 @@ struct TestingRunSnapshot: Decodable, Equatable, Sendable {
     }
     var isOngoing: Bool { ["running", "pausing", "paused", "resuming", "cancelling"].contains(status) }
     var selectedStages: [Stage] {
-        let names = resolvedMode == "ui" ? ["ui"] : resolvedMode == "code" ? ["code"] : ["code", "ui"]
+        let names = ["ui", "smoke"].contains(resolvedMode) ? ["ui"] : resolvedMode == "code" ? ["code"] : ["code", "ui"]
         return names.compactMap { stages?[$0] }.filter { $0.status != "skipped" }
     }
     var activeStage: String? {
@@ -96,7 +96,8 @@ struct TestingRunSnapshot: Decodable, Equatable, Sendable {
         return "Preparing testing"
     }
     var modeLabel: String {
-        resolvedMode == "code" ? "Regular testing" : resolvedMode == "ui" ? "UI testing"
+        resolvedMode == "code" ? "Regular testing" : resolvedMode == "ui" ? "Full UI / selected journeys"
+            : resolvedMode == "smoke" ? "UI smoke tests"
             : resolvedMode == "full" ? (scope?.selectors.isEmpty == false ? "Combined testing" : "Full verification") : "Recorded testing"
     }
     var scopeSummary: String {
@@ -106,6 +107,7 @@ struct TestingRunSnapshot: Decodable, Equatable, Sendable {
     var scopeLabel: String {
         if let selectors = scope?.selectors, !selectors.isEmpty { return selectors.joined(separator: "\n") }
         if scope == nil { return "Recorded \(resolvedMode) inventory; see exact methods below" }
+        if resolvedMode == "smoke" { return "Checked-in native smoke catalog" }
         return resolvedMode == "code" ? "All regular tests" : resolvedMode == "ui" ? "All UI journeys" : "Full verification"
     }
     var completed: Int { selectedStages.reduce(0) { $0 + $1.completed } }
@@ -167,7 +169,7 @@ struct TestingRunRecord: Identifiable, Equatable, Sendable {
         guard let date = TestingRunSnapshot.date(startedAt) else { return "Undated run" }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
-    var subtitle: String { "\(mode == "code" ? "Regular testing" : mode == "ui" ? "UI testing" : mode == "focused" ? "Combined testing" : mode == "full" ? "Full verification" : "Recorded testing") · \(status.capitalized)" }
+    var subtitle: String { "\(mode == "code" ? "Regular testing" : mode == "ui" ? "UI testing" : mode == "smoke" ? "UI smoke tests" : mode == "focused" ? "Combined testing" : mode == "full" ? "Full verification" : "Recorded testing") · \(status.capitalized)" }
     var label: String { title + " · " + subtitle }
 
 }
@@ -252,31 +254,32 @@ struct SiteForgeTestingWindow: View {
                                 .accessibilityIdentifier("testing.scope.description")
                             HStack {
                                 Button { store.startPrepared(mode: "code") } label: {
-                                    Text("Start Regular Testing").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
+                                    Text("Regular Tests").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
                                 }
                                     .disabled(!store.canStart(mode: "code")).accessibilityIdentifier("testing.start.code")
                                 Button { store.startPrepared(mode: "ui") } label: {
-                                    Text("Start UI Testing").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
+                                    Text("UI Tests").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
                                 }
                                     .disabled(!store.canStart(mode: "ui")).accessibilityIdentifier("testing.start.ui")
+                                    .help("Run all native UI journeys or the journeys in the selected scope.")
                             }
-                            Text("Regular: unit and integration tests. UI: native macOS journeys. Exact methods are discovered from the prepared build.")
+                            Text("Regular and UI Tests follow the selected scope.")
                                 .font(.caption).foregroundStyle(.secondary)
                             Divider()
                             HStack {
                                 Button { store.startUISmoke() } label: {
-                                    Text("Start UI Smoke Test").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
+                                    Text("UI Smoke Tests").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
                                 }
                                 .accessibilityIdentifier("testing.start.smoke")
                                 Button { store.run(mode: "full") } label: {
-                                    Text("Start Full Verification").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
+                                    Text("Full Verification").frame(width: SiteForgeVisualSystem.testingStartLabelWidth)
                                 }
                                 .accessibilityIdentifier("testing.start.full")
                             }
                             .disabled(store.running || !store.harnessAvailable)
-                            Text("UI Smoke checks launch, editor layout and canvas input.")
+                            Text("UI Smoke runs the fixed launch, keyboard, canvas and Preview journeys.")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Text("Explicit repository checks and both complete targets for major changes and pre-commit verification.")
+                            Text("Full Verification runs repository checks and both complete targets. UI Smoke and Full Verification use their own scopes.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }.padding(8)
                     }

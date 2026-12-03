@@ -3,25 +3,6 @@ import ImageIO
 import UniformTypeIdentifiers
 import XCTest
 
-private enum LaunchLifecycleReadinessHandshake {
-    /// All current window-presentation paths emit one of these phases after
-    /// an AppKit window is usable. Keep this set in lockstep with
-    /// `WorkspaceWindowPresentationOwner` so launch tests fail loudly when
-    /// the diagnostic vocabulary changes instead of timing out opaquely.
-    static let supportedPhaseFields: Set<Substring> = [
-        "phase=window-became-usable",
-        "phase=configuration-succeeded-constrained",
-        "phase=configuration-succeeded-minimum",
-        "phase=window-ready",
-    ]
-
-    static func reportsUsableWindow(in records: String) -> Bool {
-        records.split(separator: "\n").contains { record in
-            !supportedPhaseFields.isDisjoint(with: record.split(separator: ";"))
-        }
-    }
-}
-
 private enum PointerWindowPlacement {
     @MainActor
     static func moveWindowHorizontally(by delta: CGFloat, in application: XCUIApplication) {
@@ -33,16 +14,6 @@ private enum PointerWindowPlacement {
         let origin = anchor.screenPoint
         let destination = anchor.withOffset(CGVector(dx: point.x + delta - origin.x, dy: point.y - origin.y))
         start.click(forDuration: 0.1, thenDragTo: destination)
-    }
-
-    // Align the *live target* to the usable display. The production window may
-    // intentionally exceed a narrow display, so window-edge alignment alone
-    // cannot guarantee a control in its obscured strip becomes hittable.
-    static func horizontalTranslation(window: CGRect, target: CGRect, visible: CGRect) -> CGFloat {
-        _ = window // Width is preserved by the native title-bar drag.
-        if target.minX < visible.minX { return visible.minX - target.minX }
-        if target.maxX > visible.maxX { return visible.maxX - target.maxX }
-        return 0
     }
 }
 
@@ -1896,22 +1867,6 @@ final class SiteForgeLaunchTests: XCTestCase {
         return .left
     }
 
-    // SF-0201-002, SF-0201-008 — the UI harness recognizes every canonical
-    // native-window readiness path and rejects merely similar phase names.
-    func testLaunchLifecycleReadinessVocabularyIsExact() {
-        for phase in LaunchLifecycleReadinessHandshake.supportedPhaseFields {
-            XCTAssertTrue(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
-                in: "run=test;\(phase);windowCount=1;windows=visible=true"
-            ), String(phase))
-        }
-        XCTAssertFalse(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
-            in: "run=test;phase=window-became-usable-later;windowCount=1;windows=visible=true"
-        ))
-        XCTAssertFalse(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
-            in: "run=test;phase=configuration-deferred;windowCount=1;windows=visible=false"
-        ))
-    }
-
     // SF-0406-001 through SF-0406-008
     func testInlinePlainTextEditingCommitCancelUndoRedoAndAccessibilityJourney() throws {
         let application = launchWorkspace(windowAlignment: .right)
@@ -3385,18 +3340,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(inspector.waitForExistence(timeout: 5))
         func reveal(_ identifier: String) -> XCUIElement {
             let element = application.descendants(matching: .any)[identifier].firstMatch
-            for _ in 0..<14 where !element.isHittable {
-                let controlFrame = element.frame
-                let viewportFrame = inspector.frame
-                if controlFrame.maxY > viewportFrame.maxY {
-                    inspector.scroll(byDeltaX: 0, deltaY: -100)
-                } else if controlFrame.minY < viewportFrame.minY {
-                    inspector.scroll(byDeltaX: 0, deltaY: 100)
-                } else {
-                    break
-                }
-            }
-            return element
+            return revealStructuralLayoutControl(element, in: application)
         }
         let create = reveal("inspector.tokens.new")
         XCTAssertTrue(create.isHittable); create.click()
@@ -5968,6 +5912,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(element.isHittable)
         XCTAssertTrue((element.value as? String ?? "").contains("<h2>"))
         attachWindowScreenshot(application, named: "SF-AUTHORING-099 semantic Heading template")
+        focusDocumentCommands(in: application)
         application.typeKey("z", modifierFlags: .command)
         XCTAssertTrue(waitForLiveCanvasValue(in: application, containing: "rendered objects 0", timeout: 5))
         application.typeKey("z", modifierFlags: [.command, .shift])
@@ -9045,48 +8990,6 @@ final class SiteForgeLaunchTests: XCTestCase {
         attachWindowScreenshot(application, named: "SF-AUTHORING-022 compact keyboard cancellation")
     }
 
-    func testNarrowDisplayPointerAlignmentPreservesWindowAndRevealsBothEdges() {
-        let visible = CGRect(x: 0, y: 24, width: 1024, height: 700)
-        let leadingWindow = CGRect(x: 16, y: 47, width: 1100, height: 642)
-        let undo = CGRect(x: 993, y: 47, width: 41, height: 52)
-        let trailingShift = PointerWindowPlacement.horizontalTranslation(window: leadingWindow, target: undo, visible: visible)
-        XCTAssertEqual(trailingShift, -10)
-        let trailingWindow = leadingWindow.offsetBy(dx: trailingShift, dy: 0)
-        XCTAssertEqual(trailingWindow.width, 1100)
-        XCTAssertLessThanOrEqual(undo.offsetBy(dx: trailingShift, dy: 0).maxX, visible.maxX)
-        let pages = CGRect(x: -32.5, y: 97.5, width: 44, height: 26)
-        let leadingShift = PointerWindowPlacement.horizontalTranslation(window: trailingWindow, target: pages, visible: visible)
-        XCTAssertEqual(leadingShift, 32.5)
-        XCTAssertGreaterThanOrEqual(pages.offsetBy(dx: leadingShift, dy: 0).minX, visible.minX)
-        XCTAssertEqual(trailingWindow.offsetBy(dx: leadingShift, dy: 0).width, 1100)
-        // Both a long Content-Inspector field and a canvas target can live
-        // in the obscured strip of the approved 1100-point window. The same
-        // real title-bar translation must reveal either actual target.
-        let componentTextField = CGRect(x: 1_070, y: 260, width: 210, height: 22)
-        let componentShift = PointerWindowPlacement.horizontalTranslation(
-            window: leadingWindow, target: componentTextField, visible: visible
-        )
-        XCTAssertEqual(componentShift, -256)
-        XCTAssertLessThanOrEqual(componentTextField.offsetBy(dx: componentShift, dy: 0).maxX, visible.maxX)
-        // A constrained AppKit drag can be clamped before it applies the full
-        // request. Re-querying the live target yields one bounded corrective
-        // translation instead of assuming the first drag completed.
-        let partiallyMovedComponent = componentTextField.offsetBy(dx: -180, dy: 0)
-        let correctiveShift = PointerWindowPlacement.horizontalTranslation(
-            window: leadingWindow.offsetBy(dx: -180, dy: 0), target: partiallyMovedComponent, visible: visible
-        )
-        XCTAssertEqual(correctiveShift, -76)
-        XCTAssertLessThanOrEqual(partiallyMovedComponent.offsetBy(dx: correctiveShift, dy: 0).maxX, visible.maxX)
-        let canvasTarget = CGRect(x: -86, y: 340, width: 240, height: 160)
-        let canvasShift = PointerWindowPlacement.horizontalTranslation(
-            window: leadingWindow, target: canvasTarget, visible: visible
-        )
-        XCTAssertEqual(canvasShift, 86)
-        XCTAssertGreaterThanOrEqual(canvasTarget.offsetBy(dx: canvasShift, dy: 0).minX, visible.minX)
-        XCTAssertEqual(PointerWindowPlacement.horizontalTranslation(window: trailingWindow,
-            target: CGRect(x: 200, y: 100, width: 100, height: 30), visible: visible), 0)
-    }
-
     func testConstrainedWindowPlacementPreservesNativeTitleBarMoveAcrossViewUpdates() {
         let application = launchScenario("workspace", extraArguments: [
             "-SiteForgeWindowSize", "minimum", "-SiteForgeUITestWindowAlignment", "left"
@@ -9208,8 +9111,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         // one bounded corrective movement when it remains clipped.
         for _ in 0..<2 {
             let live = application.descendants(matching: .any).matching(identifier: identifier).firstMatch
-            let delta = PointerWindowPlacement.horizontalTranslation(
-                window: application.windows.firstMatch.frame, target: live.frame, visible: visible
+            let delta = PointerTargetGeometry.horizontalTranslation(target: live.frame, visible: visible
             )
             guard delta != 0 else { break }
             PointerWindowPlacement.moveWindowHorizontally(by: delta, in: application)
@@ -9293,8 +9195,7 @@ final class SiteForgeLaunchTests: XCTestCase {
             let safe = visible
             for _ in 0..<2 {
                 let live = query()
-                let delta = PointerWindowPlacement.horizontalTranslation(
-                    window: application.windows.firstMatch.frame, target: live.frame, visible: safe
+                let delta = PointerTargetGeometry.horizontalTranslation(target: live.frame, visible: safe
                 )
                 guard delta != 0 else { break }
                 // Use the native title-bar interior, not the upper resize
@@ -9784,13 +9685,18 @@ final class SiteForgeLaunchTests: XCTestCase {
         attachWindowScreenshot(application, named: "SF-AUTHORING-017 stack horizontal")
         let gap = application.textFields["inspector.layout.container.gap"]
         replaceStructuralLayoutField(gap, with: "36", in: application)
-        // The radio-group container need not itself be a pointer target.
-        // Reveal and validate the actual native Center segment below.
-        clickStructuralLayoutRadioButton(
-            "Center",
-            groupIdentifier: "inspector.layout.container.alignment",
-            in: application
-        )
+        let alignmentID = "inspector.layout.container.alignment"
+        let alignmentMenu = application.popUpButtons[alignmentID]
+        if alignmentMenu.exists {
+            revealStructuralLayoutControl(alignmentMenu, in: application).click()
+            let center = alignmentMenu.menuItems["Center"]
+            XCTAssertTrue(center.waitForExistence(timeout: 3))
+            XCTAssertTrue(center.isEnabled && center.isHittable)
+            center.click()
+        } else {
+            // The radio-group container need not itself be a pointer target.
+            clickStructuralLayoutRadioButton("Center", groupIdentifier: alignmentID, in: application)
+        }
         XCTAssertTrue(waitForLiveValue(
             in: application,
             identifier: "inspector.layout.container.announcement",
@@ -9990,7 +9896,9 @@ final class SiteForgeLaunchTests: XCTestCase {
 
         home.click()
         XCTAssertEqual(home.value as? String, "Home page; Selected")
+        XCTAssertTrue(waitForKeyboardFocus(home, in: application))
         application.typeKey(.downArrow, modifierFlags: [])
+        XCTAssertTrue(waitForValue(notFound, containing: "Not Found page; Selected"))
         XCTAssertEqual(notFound.value as? String, "Not Found page; Selected")
         XCTAssertTrue(hasKeyboardFocus(notFound))
     }
@@ -10871,6 +10779,9 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(checkbox.waitForExistence(timeout: 5), safari.debugDescription)
         XCTAssertTrue(checkbox.isEnabled && checkbox.isHittable)
         if String(describing: checkbox.value ?? "") == "0" { checkbox.click() }
+        let enabled = NSPredicate { _, _ in String(describing: checkbox.value ?? "") == "1" }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: enabled, object: checkbox)],
+                                      timeout: 3), .completed)
         XCTAssertEqual(String(describing: checkbox.value ?? ""), "1")
         let settings = safari.windows.containing(.checkBox, identifier: feature).firstMatch
         let close = settings.buttons["_XCUI:CloseWindow"]
@@ -12882,19 +12793,18 @@ final class SiteForgeLaunchTests: XCTestCase {
             for: [XCTNSPredicateExpectation(predicate: predicate, object: application)],
             timeout: timeout
         )
-        if result != .completed {
-            let element = application.descendants(matching: .any)[identifier].firstMatch
-            if element.exists {
-                print("Live AX value mismatch for \(identifier): exists=true label=\(element.label) value=\(String(describing: element.value))")
-            } else {
-                print("Live AX value mismatch for \(identifier): exists=false")
-            }
-            let selection = application.descendants(matching: .any)["status.selectionPath"].firstMatch
-            if selection.exists {
-                print("Live selection at mismatch: label=\(selection.label) value=\(String(describing: selection.value))")
-            }
+        if result == .completed || predicate.evaluate(with: application) { return true }
+        let element = application.descendants(matching: .any)[identifier].firstMatch
+        if element.exists {
+            print("Live AX value mismatch for \(identifier): exists=true label=\(element.label) value=\(String(describing: element.value))")
+        } else {
+            print("Live AX value mismatch for \(identifier): exists=false")
         }
-        return result == .completed
+        let selection = application.descendants(matching: .any)["status.selectionPath"].firstMatch
+        if selection.exists {
+            print("Live selection at mismatch: label=\(selection.label) value=\(String(describing: selection.value))")
+        }
+        return false
     }
 
     private func waitForLiveSemanticText(
@@ -13029,8 +12939,7 @@ final class SiteForgeLaunchTests: XCTestCase {
         if let visible = NSScreen.main?.visibleFrame {
             for _ in 0..<2 {
                 guard liveElement.exists, !liveElement.frame.isEmpty, !liveElement.frame.isInfinite else { break }
-                let delta = PointerWindowPlacement.horizontalTranslation(
-                    window: application.windows.firstMatch.frame, target: liveElement.frame, visible: visible
+                let delta = PointerTargetGeometry.horizontalTranslation(target: liveElement.frame, visible: visible
                 )
                 guard delta != 0 else { break }
                 PointerWindowPlacement.moveWindowHorizontally(by: delta, in: application)

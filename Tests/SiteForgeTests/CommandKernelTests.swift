@@ -5918,7 +5918,7 @@ final class CommandKernelTests: XCTestCase {
         for invalid in ["", "/", "/404", "/a//b", "/a/", "/a?x=1", "/a#b", "/../x", "/a%2fb", "/a b", "/a\\b"] {
             XCTAssertThrowsError(try apply(.route(invalid), pageID: created), invalid)
         }
-        XCTAssertThrowsError(try apply(.create(name: "Other", route: "/TEAM"), pageID: home))
+        XCTAssertThrowsError(try apply(.create(name: "Other", route: "/TEAM_V2/DETAILS_PAGE"), pageID: home))
         XCTAssertThrowsError(try apply(.delete, pageID: home))
         XCTAssertThrowsError(try apply(.route("/home"), pageID: home))
         for invalid in ["", "\n", "bad\u{0000}name", String(repeating: "x", count: 257)] {

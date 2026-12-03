@@ -571,7 +571,7 @@ class Collector:
                 if path.is_file(): digest.update(path.read_bytes())
         self.state.update(sourceRevision=revision.stdout.strip(), dirtyFingerprint=digest.hexdigest(),
                           sourceFingerprint=source_fingerprint(self.root))
-        if self.mode == "ui": self.finish("code", "skipped", "UI-only run; code target not requested")
+        if self.mode in ("ui", "smoke"): self.finish("code", "skipped", "UI-only run; code target not requested")
         if self.mode == "code": self.finish("ui", "skipped", "Regular testing; UI target not requested")
         ready = self.preflight()
         expected = self.state.get("installedHarnessFingerprint")
@@ -579,6 +579,16 @@ class Collector:
             self.finish("preflight", "blocked", "stale-source: reinstall the current owner-local build", 2)
             self.state["failureCategory"] = "stale-source"
             ready = False
+        if ready and self.mode == "smoke":
+            try:
+                accounting = runpy.run_path(str(self.root / "scripts/ci-test-accounting.py"))
+                groups, _ = accounting["partition"]()
+                self.selectors = tuple(accounting["smoke_selectors"](groups))
+                self.state["scope"]["selectors"] = list(self.selectors)
+            except (OSError, ValueError) as error:
+                self.state["failureCategory"] = "smoke-catalog-unavailable"
+                self.finish("preflight", "blocked", f"Native smoke catalog unavailable: {error}", 2)
+                ready = False
         if ready:
             toolchain = subprocess.run(["xcodebuild", "-version"], capture_output=True, text=True, env=self.env)
             self.state["toolchain"] = toolchain.stdout.strip()
@@ -800,7 +810,7 @@ def finish_startup(collector, parent, status, category, detail, code):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--mode", choices=("full", "ui", "code"), default="full")
+    parser.add_argument("--mode", choices=("full", "ui", "code", "smoke"), default="full")
     parser.add_argument("--selector", action="append", default=[])
     parser.add_argument("--source-check-progress", action="store_true")
     parser.add_argument("--fingerprint-result", type=Path, help=argparse.SUPPRESS)
@@ -809,6 +819,8 @@ def main():
     parser.add_argument("--reports-root", type=Path)
     parser.add_argument("--expected-source-fingerprint")
     args = parser.parse_args()
+    if args.mode == "smoke" and args.selector:
+        parser.error("Native smoke uses the checked-in catalog. Use UI mode for custom selectors.")
     if any(not re.fullmatch(r"SiteForge(?:UI)?Tests/[A-Za-z_][A-Za-z0-9_]*(?:/test[A-Za-z0-9_]+)?", item) for item in args.selector):
         parser.error("Selectors must name an exact SiteForge test target/class or target/class/method.")
     requested = "SiteForgeTests" if args.mode == "code" else "SiteForgeUITests" if args.mode == "ui" else None

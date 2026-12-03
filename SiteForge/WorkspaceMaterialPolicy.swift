@@ -97,7 +97,14 @@ enum SiteForgeVisualSystem {
     // resolve with appearance/accessibility; authored page colors remain data.
     static let launchSurfaceNSColor = NSColor.windowBackgroundColor
     static let chromeSurfaceNSColor = NSColor.windowBackgroundColor
-    static let elevatedSurfaceNSColor = NSColor.underPageBackgroundColor
+    static let elevatedSurfaceNSColor = NSColor(name: "SiteForgeOpaqueElevatedSurface") { appearance in
+        var resolved = NSColor.windowBackgroundColor
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = NSColor.underPageBackgroundColor.usingColorSpace(.deviceRGB)?
+                .withAlphaComponent(1) ?? NSColor.windowBackgroundColor
+        }
+        return resolved
+    }
     static let chromeSelectionNSColor = NSColor(name: "SiteForgeChromeSelection") { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return dark ? NSColor.controlAccentColor.withAlphaComponent(0.20)

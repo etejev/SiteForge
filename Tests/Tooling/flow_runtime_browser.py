@@ -259,6 +259,21 @@ class Browser:
         self.page.call('Runtime.enable')
         self.page.call('Page.bringToFront')
         self.viewport(*VIEWPORT)
+        self.ambient_motion = self.page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
+        self.set_reduced_motion(False)
+
+    def set_reduced_motion(self, reduced):
+        # This owned page exercises both branches independently of the
+        # runner's accessibility preference.
+        value = 'reduce' if reduced else 'no-preference'
+        self.page.call('Emulation.setEmulatedMedia', dict(media='', features=[
+            dict(name='prefers-reduced-motion', value=value)]))
+
+    def runtime_diagnostics(self):
+        return dict(ambientReducedMotion=self.ambient_motion,
+                    exceptions=[event['params']['exceptionDetails'].get('exception', {}).get(
+                        'description', event['params']['exceptionDetails'].get('text'))
+                        for event in self.page.events if event.get('method') == 'Runtime.exceptionThrown'])
 
     def viewport(self, width, height):
         self.size = (width, height)
@@ -493,11 +508,11 @@ def run_cases(browser, base, captures):
         return dict(statistics=statistics, difference=difference)
 
     def reduced_motion():
-        browser.page.call('Emulation.setEmulatedMedia', dict(media='', features=[dict(name='prefers-reduced-motion', value='reduce')]))
+        browser.set_reduced_motion(True)
         try:
             return static_fallback('large-reduced-motion')
         finally:
-            browser.page.call('Emulation.setEmulatedMedia', dict(media='', features=[]))
+            browser.set_reduced_motion(False)
 
     def no_hover():
         browser.page.call('Emulation.setTouchEmulationEnabled', dict(enabled=True, maxTouchPoints=1))
@@ -603,7 +618,7 @@ def main():
     for name in ('small', 'large', 'link'):
         if not (args.root / name / 'index.html').is_file():
             raise SystemExit(f'Missing compiled fixture site: {name}')
-    cases, webgl, version, failure, browser = [], None, None, None, None
+    cases, webgl, version, failure, browser, diagnostics = [], None, None, None, None, None
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *values, **options):
@@ -637,6 +652,7 @@ def main():
                 browser = Browser(chrome, profile, log)
                 version = browser.version
                 cases, webgl = run_cases(browser, base, args.captures)
+                diagnostics = browser.runtime_diagnostics()
                 browser.close()
                 browser = None
     except BaseException as error:
@@ -653,7 +669,7 @@ def main():
             cases.append(dict(case=name, outcome='failed', seconds=0, detail=failure or 'not executed'))
     passed = sum(entry['outcome'] == 'passed' for entry in cases)
     args.report.write_text(json.dumps(dict(version=1, kind='actual-local-browser-checks', requirements=REQUIREMENTS,
-        browser=version, webgl=webgl, failure=failure, cases=cases, total=len(cases), passed=passed,
+        browser=version, webgl=webgl, diagnostics=diagnostics, failure=failure, cases=cases, total=len(cases), passed=passed,
         failed=len(cases) - passed), indent=2, default=str) + '\n')
     return 0 if passed == len(CASES) == len(cases) else 1
 

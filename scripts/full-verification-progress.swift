@@ -38,6 +38,7 @@ private struct TestingProgressState: Decodable {
         case "source-access-unavailable": "Could not read the provisioned source."
         case "xctest-host-unavailable": "Xcode could not start UI automation."
         case "test-inventory-unavailable": "Xcode could not discover tests."
+        case "smoke-catalog-unavailable": "The native smoke catalog could not be loaded."
         case "scope-unresolved": "The selected tests could not be resolved."
         default: "Open Testing for the reason and logs."
         }
@@ -83,7 +84,7 @@ private struct TestingProgressState: Decodable {
     var currentTest: String? { activeStage.flatMap { stages[$0]?.currentTest } }
 
     private var selectedStages: [Stage] {
-        let targets = mode == "ui" ? ["ui"] : mode == "code" ? ["code"] : ["code", "ui"]
+        let targets = ["ui", "smoke"].contains(mode) ? ["ui"] : mode == "code" ? ["code"] : ["code", "ui"]
         return targets.compactMap { stages[$0] }
     }
 

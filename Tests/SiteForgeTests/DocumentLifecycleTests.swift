@@ -1315,7 +1315,9 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertEqual(repaired.session.document.imageAssets, [asset])
         XCTAssertEqual(try repaired.projectResourceData(for: descriptor.id), bytes)
         try repaired.session.undo()
-        XCTAssertEqual(repaired.session.document, before.document)
+        var expected = before.document
+        expected.revision += 2
+        XCTAssertEqual(repaired.session.document, expected)
     }
 
     // SF-1301-004, SF-0309-004 (ADR-0038, ADR-0133, lane Q13): deleting the

@@ -1418,8 +1418,14 @@ enum WorkspaceMetrics {
               let visible = NSScreen.main?.visibleFrame.size else {
             return effectiveMinimumWindowSize(composition: composition)
         }
-        return CGSize(width: min(visible.width, minimumWindowSize.width),
-                      height: min(visible.height, effectiveMinimumWindowSize(composition: composition).height))
+        let titleBar = NSWindow.frameRect(forContentRect: .zero, styleMask: .titled).height
+        return fittedTestContentMinimum(visibleSize: visible, frameOverhead: titleBar,
+                                        requested: effectiveMinimumWindowSize(composition: composition))
+    }
+
+    static func fittedTestContentMinimum(visibleSize: CGSize, frameOverhead: CGFloat, requested: CGSize) -> CGSize {
+        CGSize(width: min(visibleSize.width, requested.width),
+               height: min(max(1, visibleSize.height - frameOverhead), requested.height))
     }
 
     static func effectiveMinimumWindowSize(

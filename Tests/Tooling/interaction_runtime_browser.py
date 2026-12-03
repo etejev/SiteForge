@@ -336,14 +336,14 @@ def run_cases(page, base, captures):
         return before
 
     def visible_without_motion():
-        page.browser.page.call('Emulation.setEmulatedMedia', dict(media='', features=[dict(name='prefers-reduced-motion', value='reduce')]))
+        page.browser.set_reduced_motion(True)
         try:
             page.load(site)
             reduced = page.evaluate("""(()=>{const c=document.querySelector('[data-siteforge-entrance]');
                 return {ready:document.documentElement.classList.contains('sf-motion-ready'),
                 opacities:__sf.group(c).map(e=>getComputedStyle(e).opacity)};})()""")
         finally:
-            page.browser.page.call('Emulation.setEmulatedMedia', dict(media='', features=[]))
+            page.browser.set_reduced_motion(False)
         require(not reduced['ready'] and all(v == '1' for v in reduced['opacities']), f'Reduce Motion hid content {reduced}')
         page.browser.page.call('Emulation.setScriptExecutionDisabled', dict(value=True))
         try:
@@ -507,7 +507,7 @@ def main():
     for fixture in (FIXTURE, RELEASE_FIXTURE):
         if not (args.root / fixture / 'index.html').is_file():
             raise SystemExit(f'Missing compiled fixture site: {fixture}')
-    cases, version, failure, browser = [], None, None, None
+    cases, version, failure, browser, diagnostics = [], None, None, None, None
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *values, **options):
@@ -541,6 +541,7 @@ def main():
                 browser = FLOW.Browser(chrome, profile, log)
                 version = browser.version
                 cases = run_cases(Page(browser), base, args.captures)
+                diagnostics = browser.runtime_diagnostics()
                 browser.close()
                 browser = None
     except BaseException as error:
@@ -557,7 +558,7 @@ def main():
             cases.append(dict(case=name, outcome='failed', seconds=0, detail=failure or 'not executed'))
     passed = sum(entry['outcome'] == 'passed' for entry in cases)
     args.report.write_text(json.dumps(dict(version=1, kind='actual-local-browser-checks', requirements=REQUIREMENTS,
-        browser=version, failure=failure, cases=cases, total=len(cases), passed=passed,
+        browser=version, diagnostics=diagnostics, failure=failure, cases=cases, total=len(cases), passed=passed,
         failed=len(cases) - passed), indent=2, default=str) + '\n')
     return 0 if passed == len(CASES) == len(cases) else 1
 

@@ -1,5 +1,19 @@
 # SiteForge Development Changelog
 
+## December 3 — Testing profiles
+
+- Testing offers Regular Tests, UI Tests, UI Smoke Tests and Full
+  Verification. Native smoke covers five editor and launch journeys.
+- Routine GitHub CI pairs the complete regular target with the shared
+  native smoke catalog. Manual and version-tag runs retain all native
+  journeys across eight shards.
+
+## December 3 — Hosted compiler compatibility
+
+- The native fill type picker uses a scalar binding to avoid the Swift
+  6.3.3 compiler crash while retaining fill editing behavior.
+  (SF-0508-002/006, SF-0702-002/006)
+
 ## December 3 — AWS Quick Mac review follow-ups
 
 - Legacy clipboard copies that migrate Design padding can round-trip through

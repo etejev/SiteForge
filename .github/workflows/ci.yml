@@ -4,19 +4,40 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.schedule.outputs.name }}
+      jobs: ${{ steps.schedule.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Plan native tests
+        id: schedule
+        run: |
+          set -euo pipefail
+          profile=$(python3 scripts/ci-test-accounting.py event-profile "$GITHUB_EVENT_NAME" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME")
+          jobs=$(python3 scripts/ci-test-accounting.py jobs "$profile")
+          printf 'name=%s\n' "$profile" >> "$GITHUB_OUTPUT"
+          printf 'jobs=%s\n' "$jobs" >> "$GITHUB_OUTPUT"
+
   core:
+    needs: profile
     runs-on: macos-latest
     timeout-minutes: 105
     env:
+      PROFILE: ${{ needs.profile.outputs.name }}
       SITEFORGE_CI_PREBUILT_TESTS: '1'
     steps:
       - uses: actions/checkout@v5
@@ -63,7 +84,7 @@ jobs:
       - name: Collect non-UI accounting
         if: always()
         timeout-minutes: 2
-        run: python3 scripts/ci-test-accounting.py receipt "$RUNNER_TEMP/siteforge-ci" core "$GITHUB_SHA" "${{ steps.tests.outcome || 'skipped' }}"
+        run: python3 scripts/ci-test-accounting.py receipt "$RUNNER_TEMP/siteforge-ci" core "$GITHUB_SHA" "${{ steps.tests.outcome || 'skipped' }}" --profile "$PROFILE"
       - name: Upload non-UI accounting
         if: always()
         timeout-minutes: 2
@@ -84,14 +105,16 @@ jobs:
           retention-days: 7
 
   ui:
+    needs: profile
     runs-on: macos-latest
     timeout-minutes: 105
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        job: ${{ fromJSON(needs.profile.outputs.jobs) }}
     env:
+      PROFILE: ${{ needs.profile.outputs.name }}
       SITEFORGE_CI_PREBUILT_TESTS: '1'
     steps:
       - uses: actions/checkout@v5
@@ -109,16 +132,16 @@ jobs:
           set -o pipefail
           xcodebuild -project SiteForge.xcodeproj -scheme SiteForge -destination platform=macOS \
             -derivedDataPath "$SITEFORGE_DERIVED_DATA" build-for-testing 2>&1 | tee "$RUNNER_TEMP/siteforge-ci/build.log"
-      - name: Run exact UI shard
+      - name: Run exact native selectors
         id: tests
-        timeout-minutes: 65
+        timeout-minutes: ${{ matrix.job == 'ui-smoke' && 15 || 65 }}
         shell: zsh {0}
         env:
-          SHARD: ${{ matrix.shard }}
+          UI_JOB: ${{ matrix.job }}
           TEST_RUNNER_SITEFORGE_HOSTED_SAFARI_SETUP: '1'
         run: |
           set -euo pipefail
-          selectors=$(python3 scripts/ci-test-accounting.py selectors "$SHARD")
+          selectors=$(python3 scripts/ci-test-accounting.py job-selectors "$PROFILE" "$UI_JOB")
           print -r -- "$selectors" | tee "$RUNNER_TEMP/siteforge-ci/selectors.txt"
           if [[ "$selectors" =~ 'Safari|BrowserPreview|GeneratedWebsiteMenuEscape|ManagedChromeTitle|FastStyleVisibleColors' ]]; then
             # Initialize this disposable desktop's Safari before the real
@@ -129,13 +152,13 @@ jobs:
       - name: Collect UI accounting
         if: always()
         timeout-minutes: 2
-        run: python3 scripts/ci-test-accounting.py receipt "$RUNNER_TEMP/siteforge-ci" "ui-${{ matrix.shard }}" "$GITHUB_SHA" "${{ steps.tests.outcome || 'skipped' }}"
+        run: python3 scripts/ci-test-accounting.py receipt "$RUNNER_TEMP/siteforge-ci" "${{ matrix.job }}" "$GITHUB_SHA" "${{ steps.tests.outcome || 'skipped' }}" --profile "$PROFILE"
       - name: Upload UI accounting
         if: always()
         timeout-minutes: 2
         uses: actions/upload-artifact@v5
         with:
-          name: siteforge-accounting-ui-${{ matrix.shard }}
+          name: siteforge-accounting-${{ matrix.job }}
           path: ${{ runner.temp }}/siteforge-ci/receipt.json
           if-no-files-found: error
           retention-days: 7
@@ -144,14 +167,14 @@ jobs:
         timeout-minutes: 4
         uses: actions/upload-artifact@v5
         with:
-          name: siteforge-diagnostics-ui-${{ matrix.shard }}
+          name: siteforge-diagnostics-${{ matrix.job }}
           path: ${{ runner.temp }}/siteforge-ci/
           if-no-files-found: error
           retention-days: 7
 
   verify:
     if: always()
-    needs: [core, ui]
+    needs: [profile, core, ui]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -162,9 +185,11 @@ jobs:
           path: receipts
       - name: Require complete, passing selector accounting
         env:
+          PROFILE: ${{ needs.profile.outputs.name }}
+          PROFILE_RESULT: ${{ needs.profile.result }}
           CORE_RESULT: ${{ needs.core.result }}
           UI_RESULT: ${{ needs.ui.result }}
         run: |
-          set -o pipefail
-          python3 scripts/ci-test-accounting.py verify receipts "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$CORE_RESULT" = success && test "$UI_RESULT" = success
+          set -euo pipefail
+          python3 scripts/ci-test-accounting.py verify receipts "$GITHUB_SHA" --profile "$PROFILE" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$PROFILE_RESULT" = success && test "$CORE_RESULT" = success && test "$UI_RESULT" = success

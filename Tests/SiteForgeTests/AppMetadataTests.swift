@@ -543,4 +543,54 @@ final class AppMetadataTests: XCTestCase {
             ]
         )
     }
+
+    func testLaunchLifecycleReadinessVocabularyIsExact() {
+        for phase in LaunchLifecycleReadinessHandshake.supportedPhaseFields {
+            XCTAssertTrue(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
+                in: "run=test;\(phase);windowCount=1;windows=visible=true"
+            ), String(phase))
+        }
+        XCTAssertFalse(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
+            in: "run=test;phase=window-became-usable-later;windowCount=1;windows=visible=true"
+        ))
+        XCTAssertFalse(LaunchLifecycleReadinessHandshake.reportsUsableWindow(
+            in: "run=test;phase=configuration-deferred;windowCount=1;windows=visible=false"
+        ))
+    }
+
+    func testNarrowDisplayPointerAlignmentPreservesWindowAndRevealsBothEdges() {
+        let visible = CGRect(x: 0, y: 24, width: 1024, height: 700)
+        let leadingWindow = CGRect(x: 16, y: 47, width: 1100, height: 642)
+        let undo = CGRect(x: 993, y: 47, width: 41, height: 52)
+        let trailingShift = PointerTargetGeometry.horizontalTranslation(target: undo, visible: visible)
+        XCTAssertEqual(trailingShift, -10)
+        let trailingWindow = leadingWindow.offsetBy(dx: trailingShift, dy: 0)
+        XCTAssertEqual(trailingWindow.width, 1100)
+        XCTAssertLessThanOrEqual(undo.offsetBy(dx: trailingShift, dy: 0).maxX, visible.maxX)
+        let pages = CGRect(x: -32.5, y: 97.5, width: 44, height: 26)
+        let leadingShift = PointerTargetGeometry.horizontalTranslation(target: pages, visible: visible)
+        XCTAssertEqual(leadingShift, 32.5)
+        XCTAssertGreaterThanOrEqual(pages.offsetBy(dx: leadingShift, dy: 0).minX, visible.minX)
+        XCTAssertEqual(trailingWindow.offsetBy(dx: leadingShift, dy: 0).width, 1100)
+        // Both a long Content-Inspector field and a canvas target can live
+        // in the obscured strip of the approved 1100-point window. The same
+        // real title-bar translation must reveal either actual target.
+        let componentTextField = CGRect(x: 1_070, y: 260, width: 210, height: 22)
+        let componentShift = PointerTargetGeometry.horizontalTranslation(target: componentTextField, visible: visible)
+        XCTAssertEqual(componentShift, -256)
+        XCTAssertLessThanOrEqual(componentTextField.offsetBy(dx: componentShift, dy: 0).maxX, visible.maxX)
+        // A constrained AppKit drag can be clamped before it applies the full
+        // request. Re-querying the live target yields one bounded corrective
+        // translation instead of assuming the first drag completed.
+        let partiallyMovedComponent = componentTextField.offsetBy(dx: -180, dy: 0)
+        let correctiveShift = PointerTargetGeometry.horizontalTranslation(target: partiallyMovedComponent, visible: visible)
+        XCTAssertEqual(correctiveShift, -76)
+        XCTAssertLessThanOrEqual(partiallyMovedComponent.offsetBy(dx: correctiveShift, dy: 0).maxX, visible.maxX)
+        let canvasTarget = CGRect(x: -86, y: 340, width: 240, height: 160)
+        let canvasShift = PointerTargetGeometry.horizontalTranslation(target: canvasTarget, visible: visible)
+        XCTAssertEqual(canvasShift, 86)
+        XCTAssertGreaterThanOrEqual(canvasTarget.offsetBy(dx: canvasShift, dy: 0).minX, visible.minX)
+        XCTAssertEqual(PointerTargetGeometry.horizontalTranslation(
+            target: CGRect(x: 200, y: 100, width: 100, height: 30), visible: visible), 0)
+    }
 }

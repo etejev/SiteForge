@@ -37,13 +37,15 @@ mapping cannot identify an affected subsystem.
 Local feedback levels prepare which XCTest cases the native Testing window
 will run. Open **Settings → Advanced → Open Testing** directly, or use a CLI
 request below to open the same window with a scope ready to review. Press
-**Start Regular Testing** for code tests or **Start UI Testing** for native
-journeys. The window starts on **Affected features**. Use **Exact selectors**
-when the changed scope is unresolved. **Start UI Smoke Test** runs three
-native journeys covering keyboard launch, the minimum-size editor and canvas
-input. Use it early on changes that touch the editor. **Start Full
-Verification** explicitly requests repository checks and both complete
-targets. A CLI request does not automatically press Start.
+**Regular Tests** for unit and integration tests or **UI Tests** for native
+journeys. Both follow the selected scope, including all methods, affected
+features or exact selectors. The window starts on **Affected features**.
+Use **Exact selectors** when that scope is unresolved. **UI Smoke Tests**
+runs the five fixed native journeys in the shared smoke catalog, covering
+keyboard launch, the minimum-size editor, keyboard commands, authored
+canvas input and local Preview. **Full Verification** requests repository
+checks and both complete targets. Smoke and Full Verification use their own
+scopes. A CLI request does not automatically press Start.
 
 | Command | Coverage | Intended use |
 | --- | --- | --- |
@@ -63,10 +65,16 @@ production files, and test-orchestration changes stop with guidance to choose
 explicit focused selectors or intentionally run `./sf verify`; they never
 automatically start the full suite.
 
-On the Mac, `./sf verify` opens the native Testing window. **Start Full
+On the Mac, `./sf verify` opens the native Testing window. **Full
 Verification** runs repository checks, a test build and both suites for the
 provisioned source fingerprint. Prefer focused selectors for bounded changes.
-Hosted and headless verification retain their direct path.
+Hosted and headless verification retain their direct path. Routine GitHub
+PRs and pushes to `main` run all regular tests and the same native smoke
+catalog. For a substantial UI change, manually run **SiteForge CI** on
+the exact candidate ref. Manual dispatches and `v*` tag pushes run all
+regular tests and all eight broad UI shards. The unsigned alpha workflow
+also retains its full verification path. See the [profile and selector
+accounting contract](architecture-decisions/ADR-0172-verification-profiles.md).
 
 Changed-path collection includes deletion and both sides of identical-content
 renames, using NUL-delimited Git paths. Deleted suites never become executable
@@ -79,7 +87,7 @@ inventory validation. Explicit full hosted verification remains unchanged.
 
 For focused tooling regression, prepare
 `SiteForgeTests/SupportSettingsTests/testAffectedScopeToolingGitAndInventoryRegressions`
-in Testing and press Start Regular Testing. This single XCTest wrapper attaches
+in Testing and press **Regular Tests**. This single XCTest wrapper attaches
 an exact nested tooling ledger and raw log. Those supplementary counts are
 separate from the built XCTest inventory and included in the persistent report.
 Its input files are copied with hashes beside the products, so the isolated test

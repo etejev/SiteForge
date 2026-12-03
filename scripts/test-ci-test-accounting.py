@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -22,11 +23,63 @@ class AccountingTests(unittest.TestCase):
         }]}
         self.receipts = []
         for job, keys in zip(["core", *(f"ui-{i}" for i in range(1, 9))],
-                             [self.core, *self.groups], strict=True):
-            self.receipts.append(dict(sha="candidate", job=job, execution="success", error="",
+                             [self.core, *self.groups]):
+            self.receipts.append(dict(sha="candidate", job=job, profile="full", execution="success", error="",
                                       records=[dict(selector=key, outcome="Skipped" if key in CI.SKIPS else "Passed",
                                                     reasons=[CI.SKIPS[key]] if key in CI.SKIPS else []) for key in keys]))
         self.receipts[0]["enumeration"] = self.enumeration
+
+    def test_hosted_triggers_select_the_expected_schedule(self):
+        triggers = [
+            (("push", "branch", "main"), "smoke"),
+            (("pull_request", "", "17/merge"), "smoke"),
+            (("workflow_dispatch", "branch", "review"), "full"),
+            (("push", "tag", "v1.0"), "full"),
+        ]
+        for event, profile in triggers:
+            with self.subTest(event=event):
+                self.assertEqual(CI.event_profile(*event), profile)
+                schedule = CI.ui_schedule(self.groups, profile)
+                self.assertEqual(len(schedule), 1 if profile == "smoke" else CI.SHARDS)
+        with self.assertRaises(ValueError):
+            CI.event_profile("push", "branch", "review")
+
+    def test_smoke_catalog_rejects_empty_duplicates_renames_and_owner_cases(self):
+        key = CI.smoke_selectors(self.groups)[0].split("/")[-1]
+        owner = next(iter(CI.SKIPS)).split("/")[-1]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "smoke.txt"
+            for content in ("", f"{key}\n{key}\n", "testRemoved\n", owner):
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    with self.assertRaises(ValueError):
+                        CI.smoke_selectors(self.groups, path)
+
+    def test_smoke_requires_full_discovery_and_only_its_exact_fresh_results(self):
+        core = copy.deepcopy(self.receipts[0])
+        core["profile"] = "smoke"
+        ui = dict(sha="candidate", profile="smoke", job="ui-smoke", execution="success",
+                  error="", records=[dict(selector=key, outcome="Passed", reasons=[])
+                                     for key in CI.smoke_selectors(self.groups)])
+        CI.reconcile([core, ui], self.groups, "candidate", "smoke")
+        for change in ("omission", "duplicate", "wrong-profile", "non-smoke-missing", "extra-job", "skip"):
+            with self.subTest(change=change):
+                candidate = copy.deepcopy([core, ui])
+                if change == "omission":
+                    candidate[1]["records"].pop()
+                elif change == "duplicate":
+                    candidate[1]["records"].append(candidate[1]["records"][0])
+                elif change == "wrong-profile":
+                    candidate[1]["profile"] = "full"
+                elif change == "non-smoke-missing":
+                    enabled = candidate[0]["enumeration"]["values"][0]["enabledTests"]
+                    enabled.remove({"identifier": next(iter(CI.SKIPS)) + "()"})
+                elif change == "extra-job":
+                    candidate.append(self.receipts[1])
+                else:
+                    candidate[1]["records"][0]["outcome"] = "Skipped"
+                with self.assertRaises(ValueError):
+                    CI.reconcile(candidate, self.groups, "candidate", "smoke")
 
     def test_complete_balanced_exact_union_and_owner_skips(self):
         self.assertEqual(len(self.ui), len(set(self.ui)))

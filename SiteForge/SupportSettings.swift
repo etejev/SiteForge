@@ -1496,13 +1496,7 @@ final class ExperimentalTestingStore: ObservableObject {
         let target = mode == "ui" ? "SiteForgeUITests" : "SiteForgeTests"
         run(mode: mode, selectors: preparedSelectors.filter { $0.hasPrefix(target + "/") })
     }
-    static let uiSmokeSelectors = [
-        "SiteForgeUITests/SiteForgeLaunchTests/testInitialLaunchOffersKeyboardFocusedNativeProjectActions",
-        "SiteForgeUITests/SiteForgeLaunchTests/testApplicationLaunchesCompleteNativeShellAtPracticalMinimumSize",
-        "SiteForgeUITests/SiteForgeLaunchTests/testNativeCanvasRendererAdoptsAuthoredObjectsAndPreservesInput",
-    ]
-
-    func startUISmoke() { run(mode: "ui", selectors: Self.uiSmokeSelectors) }
+    func startUISmoke() { run(mode: "smoke") }
 
     func showRun(_ url: URL?) {
         if let url, url.deletingLastPathComponent().standardizedFileURL != reportsRoot.standardizedFileURL { return }
@@ -1612,7 +1606,7 @@ final class ExperimentalTestingStore: ObservableObject {
 
     func run(mode: String, selectors: [String] = []) {
         refresh()
-        guard ["full", "ui", "code"].contains(mode), !running,
+        guard ["full", "ui", "code", "smoke"].contains(mode), !running,
               let workspace, Self.validWorkspace(workspace),
               let resources, let expectedFingerprint else {
             status = running ? "A testing run is already active." : "Testing unavailable: install a current owner-local build with its provisioned harness."; return
