@@ -210,9 +210,15 @@ struct FastFillInspectorView: View {
     }
 
     private var fillKindPicker: some View {
-        Picker("Fill type", selection: Binding(get: { active?.kind ?? .solid }, set: changeKind)) {
-            Text("Solid").tag(CanonicalFillLayerKind.solid)
-            Text("Linear gradient").tag(CanonicalFillLayerKind.linearGradient)
+        // Swift 6.3.3 crashes in IR generation when the enum setter is
+        // passed to Binding as an isolated method reference.
+        let usesGradient = Binding<Bool>(
+            get: { active?.kind == .linearGradient },
+            set: { changeKind($0 ? .linearGradient : .solid) }
+        )
+        return Picker("Fill type", selection: usesGradient) {
+            Text("Solid").tag(false)
+            Text("Linear gradient").tag(true)
         }
         .labelsHidden()
         .accessibilityIdentifier("inspector.design.fill.kind")
