@@ -11336,7 +11336,9 @@ final class SiteForgeLaunchTests: XCTestCase {
             NSPredicate(format: "label CONTAINS[c] %@", "already shows the current revision")
         ).firstMatch.waitForExistence(timeout: 3))
         application.buttons["preview.done"].click()
-        XCTAssertTrue(hasKeyboardFocus(application.buttons["navigator.tab.pages"]))
+        XCTAssertTrue(application.descendants(matching: .any)["preview.local"].waitForNonExistence(timeout: 5))
+        // The workspace restores focus asynchronously from the sheet's onDismiss.
+        XCTAssertTrue(waitForKeyboardFocus(identifier: "navigator.tab.pages", in: application))
     }
 
     // SF-1102-002/003/004/006, SF-1201-001/002/003/004/006 — committed

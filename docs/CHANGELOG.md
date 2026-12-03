@@ -7,6 +7,8 @@
 - Routine GitHub CI pairs the complete regular target with the shared
   native smoke catalog. Manual and version-tag runs retain all native
   journeys across eight shards.
+- The Preview smoke test checks that the sheet has closed before
+  waiting for keyboard focus to return to Pages.
 
 ## December 3 — Hosted compiler compatibility
 
