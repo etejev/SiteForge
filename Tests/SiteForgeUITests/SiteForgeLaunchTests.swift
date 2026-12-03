@@ -11339,6 +11339,13 @@ final class SiteForgeLaunchTests: XCTestCase {
         XCTAssertTrue(application.descendants(matching: .any)["preview.local"].waitForNonExistence(timeout: 5))
         // The workspace restores focus asynchronously from the sheet's onDismiss.
         XCTAssertTrue(waitForKeyboardFocus(identifier: "navigator.tab.pages", in: application))
+
+        componentMenu("Preview", "Canvas Device Preview", in: application)
+        let preview = application.descendants(matching: .any)["preview.local"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 3))
+        application.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(waitForKeyboardFocus(identifier: "navigator.tab.pages", in: application))
     }
 
     // SF-1102-002/003/004/006, SF-1201-001/002/003/004/006 — committed

@@ -206,7 +206,13 @@ The only failure was Pages keyboard focus immediately after closing
 Canvas Device Preview. The smoke journey now observes sheet dismissal
 and uses the exact native-focus waiter. The focus contract and Preview
 refresh checks still apply (SF-0201-006, SF-1201-006/008,
-SF-1902-008). Hosted confirmation of the revised journey is pending.
+SF-1902-008). [Hosted run #133](https://github.com/etejev/SiteForge/actions/runs/47224051157)
+confirmed that the sheet closed while the navigator overflow held
+accessibility focus. Pages now has a dedicated native responder using
+the existing tab presentation. The workspace router restores it in
+the same key window after dismissal and drops stale requests. The
+smoke journey now verifies both Done and Escape. Hosted confirmation
+of the production repair is pending.
 
 Chapter 3 review has started. A second Mac build-for-testing and strict
 disposable signature check passed at

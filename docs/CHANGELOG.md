@@ -1,5 +1,10 @@
 # SiteForge Development Changelog
 
+## December 3 — Preview keyboard focus
+
+- Closing Canvas Device Preview with Done or Escape returns keyboard
+  focus to Pages in the owning workspace window.
+
 ## December 3 — Testing profiles
 
 - Testing offers Regular Tests, UI Tests, UI Smoke Tests and Full

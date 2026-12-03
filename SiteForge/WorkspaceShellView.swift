@@ -2296,7 +2296,7 @@ struct WorkspaceShellView: View {
                             gap: 0)))
                     HSplitView {
                         if !state.isFocusModeEnabled {
-                            NavigatorView(state: state, focus: $focusedControl)
+                            NavigatorView(state: state, focus: $focusedControl, tabRouter: tabRouter)
                                 .frame(
                                     minWidth: panes.navigatorMinimum,
                                     idealWidth: max(panes.navigatorMinimum, min(WorkspaceMetrics.navigatorIdealWidth(for: geometry.size.width), panes.navigatorMaximum)),
@@ -2343,7 +2343,12 @@ struct WorkspaceShellView: View {
         .accessibilityLabel("SiteForge workspace")
         .accessibilityIdentifier("workspace.shell")
         .task(id: state.formattingActionCapture) { await state.prepareFormattingCopies() }
-        .onDisappear { state.cancelFormattingTransferIfPending(); state.cancelPageChromeCopyPreparation(); state.cancelBuildFindingReveal(silent: true) }
+        .onDisappear {
+            tabRouter.cancelPreviewFocusRestoration()
+            state.cancelFormattingTransferIfPending()
+            state.cancelPageChromeCopyPreparation()
+            state.cancelBuildFindingReveal(silent: true)
+        }
         .background {
             ZStack {
                 SiteForgeVisualSystem.canvasPasteboard
@@ -2395,11 +2400,12 @@ struct WorkspaceShellView: View {
         }
         .sheet(isPresented: $state.isPreviewPresented, onDismiss: {
             state.closePreview()
-            DispatchQueue.main.async {
-                focusedControl = .navigatorPages
-            }
+            tabRouter.restoreFocusAfterPreview(to: state.isFocusModeEnabled ? .viewportCanvas : .navigatorPages)
         }) {
             LocalPreviewView(state: state)
+        }
+        .onChange(of: state.isPreviewPresented) { _, isPresented in
+            if isPresented { tabRouter.cancelPreviewFocusRestoration() }
         }
         .sheet(isPresented: $state.isBuildDiagnosticsPresented, onDismiss: {
             state.cancelStaticBuild(silent: true)
@@ -2439,7 +2445,7 @@ struct WorkspaceShellView: View {
         DispatchQueue.main.async {
             guard state.hasCurrentBuildFindingEditorRequest, state.buildFindingEditorRequest?.id == requestID,
                   let request = state.buildFindingEditorRequest else {
-                if returnToPages { focusedControl = .navigatorPages }
+                if returnToPages { tabRouter.restoreFocusAfterPreview(to: .navigatorPages) }
                 return
             }
             focusedControl = switch request.inspectorTab {
@@ -3735,6 +3741,7 @@ private struct ShellTabBar<Tab: CaseIterable & Identifiable & RawRepresentable &
     let accessibilityDescription: (Tab) -> String?
     let focus: FocusState<ShellFocus?>.Binding
     let focusValue: (Tab) -> ShellFocus
+    var pagesRouter: WorkspaceWindowTabRouter? = nil
     @ScaledMetric(relativeTo: .caption) private var labelSize: CGFloat = SiteForgeVisualSystem.tabLabelSize
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -3801,33 +3808,91 @@ private struct ShellTabBar<Tab: CaseIterable & Identifiable & RawRepresentable &
 
     @ViewBuilder
     private func tabButton(_ tab: Tab) -> some View {
-        Button {
-            selection = tab
-            focus.wrappedValue = focusValue(tab)
-        } label: {
-            VStack(spacing: 0) {
-                Text(title(tab))
-                    .font(.system(size: labelSize, weight: selection == tab ? .semibold : .medium))
-                    .foregroundStyle(selection == tab ? palette.text : palette.quiet)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, SiteForgeVisualSystem.tabLabelInset)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Rectangle().fill(selection == tab ? palette.accent : .clear)
-                    .frame(height: 2)
-                    .padding(.horizontal, 6)
+        if let pagesRouter, focusValue(tab) == .navigatorPages {
+            NativePagesTab(router: pagesRouter, title: title(tab), selected: selection == tab,
+                           keyboardFocusVisible: keyboardFocusVisible, select: { selection = tab })
+                .overlay { tabLabel(tab).allowsHitTesting(false).accessibilityHidden(true) }
+        } else {
+            Button {
+                selection = tab
+                focus.wrappedValue = focusValue(tab)
+            } label: {
+                tabLabel(tab)
             }
-            .padding(.bottom, 1)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .focusEffectDisabled(!keyboardFocusVisible)
+            .focused(focus, equals: focusValue(tab))
+            .accessibilityIdentifier("\(identifierPrefix).\(tab.rawValue)")
+            .accessibilityHint(accessibilityDescription(tab) ?? "")
+            .accessibilityAddTraits(selection == tab ? .isSelected : [])
         }
-        .buttonStyle(.plain)
-        // Keep native keyboard ownership; pointer selection uses only the
-        // selected segment surface, not a second persistent outer ring.
-        .focusEffectDisabled(!keyboardFocusVisible)
-        .focused(focus, equals: focusValue(tab))
-        .accessibilityIdentifier("\(identifierPrefix).\(tab.rawValue)")
-        .accessibilityHint(accessibilityDescription(tab) ?? "")
-        .accessibilityAddTraits(selection == tab ? .isSelected : [])
+    }
+
+    private func tabLabel(_ tab: Tab) -> some View {
+        VStack(spacing: 0) {
+            Text(title(tab))
+                .font(.system(size: labelSize, weight: selection == tab ? .semibold : .medium))
+                .foregroundStyle(selection == tab ? palette.text : palette.quiet)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, SiteForgeVisualSystem.tabLabelInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle().fill(selection == tab ? palette.accent : .clear)
+                .frame(height: 2)
+                .padding(.horizontal, 6)
+        }
+        .padding(.bottom, 1)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct NativePagesTab: NSViewRepresentable {
+    let router: WorkspaceWindowTabRouter
+    let title: String
+    let selected: Bool
+    let keyboardFocusVisible: Bool
+    let select: () -> Void
+
+    func makeNSView(context: Context) -> NativePagesTabButton {
+        let button = NativePagesTabButton()
+        button.isBordered = false
+        button.target = button
+        button.action = #selector(NativePagesTabButton.activate)
+        button.setAccessibilityIdentifier(ShellFocus.navigatorPages.diagnosticIdentifier)
+        return button
+    }
+
+    func updateNSView(_ button: NativePagesTabButton, context: Context) {
+        button.router = router
+        button.select = select
+        button.setAccessibilityLabel(title)
+        button.setAccessibilitySelected(selected)
+        button.focusRingType = keyboardFocusVisible ? .default : .none
+        router.registerPagesControl(button)
+    }
+}
+
+private final class NativePagesTabButton: NSButton {
+    weak var router: WorkspaceWindowTabRouter?
+    var select: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 3, dy: 3) }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 4, yRadius: 4).fill()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { router?.pagesControlDidFocus(self) }
+        return accepted
+    }
+
+    @objc func activate() {
+        _ = window?.makeFirstResponder(self)
+        select?()
     }
 }
 
@@ -3940,6 +4005,7 @@ final class ShellTabOverflowPopUpButton: NSPopUpButton {
 private struct NavigatorView: View {
     @ObservedObject var state: WorkspaceShellState
     let focus: FocusState<ShellFocus?>.Binding
+    let tabRouter: WorkspaceWindowTabRouter
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -3962,7 +4028,8 @@ private struct NavigatorView: View {
                     case .assets: .navigatorAssets
                     case .components: .navigatorComponents
                     }
-                }
+                },
+                pagesRouter: tabRouter
             )
 
             VStack(alignment: .leading, spacing: 8) {
@@ -10054,6 +10121,7 @@ final class WorkspaceWindowTabRouter: ObservableObject {
 
     private weak var window: NSWindow?
     private weak var presetControl: FocusableViewportPresetPopUpButton?
+    private weak var pagesControl: NativePagesTabButton?
     private var eventMonitor: Any?
     private var lifecycle = WorkspaceTabRouterLifecycle()
     private var pageIDs: [PageID] = []
@@ -10065,6 +10133,7 @@ final class WorkspaceWindowTabRouter: ObservableObject {
     private var commitInlineTextEditing: () -> Void = {}
     private var cancelInlineTextEditing: () -> Void = {}
     private var diagnosticPublicationGeneration: UInt64 = 0
+    private var previewFocusRestoration: Task<Void, Never>?
 
     func configure(
         focus: FocusState<ShellFocus?>.Binding,
@@ -10094,6 +10163,7 @@ final class WorkspaceWindowTabRouter: ObservableObject {
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return event }
             if event.window === self.window {
+                self.cancelPreviewFocusRestoration()
                 let visible = event.type == .keyDown
                 if self.keyboardFocusIsVisible != visible { self.keyboardFocusIsVisible = visible }
             }
@@ -10109,6 +10179,54 @@ final class WorkspaceWindowTabRouter: ObservableObject {
         window = nil
         presetControl = nil
         scheduleLifecycleDiagnostics(outcome: "detached")
+    }
+
+    func cancelPreviewFocusRestoration() {
+        previewFocusRestoration?.cancel()
+        previewFocusRestoration = nil
+    }
+
+    func restoreFocusAfterPreview(to target: ShellFocus) {
+        cancelPreviewFocusRestoration()
+        guard let window else { return }
+        let generation = lifecycle.generation
+        let identity = WorkspaceTabRouterWindowIdentity(window: window)
+        previewFocusRestoration = Task { @MainActor [weak self, weak window] in
+            // SwiftUI's dismissal callback can precede the owning window's
+            // return to key status. Never make a different window key.
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, let self, let window,
+                      self.lifecycle.accepts(identity, generation: generation),
+                      window.attachedSheet == nil else { return }
+                guard window.isKeyWindow, NSApp.keyWindow === window else { continue }
+
+                if target == .navigatorPages {
+                    guard self.focusPages(in: window) else { continue }
+                } else {
+                    self.setFocus(target)
+                }
+                self.updateDiagnostics(logicalFocus: target, outcome: "preview-dismissal")
+                return
+            }
+        }
+    }
+
+    fileprivate func registerPagesControl(_ button: NativePagesTabButton) {
+        pagesControl = button
+    }
+
+    fileprivate func pagesControlDidFocus(_ button: NativePagesTabButton) {
+        if pagesControl === button, let window, button.window === window {
+            setFocus(.navigatorPages)
+        }
+    }
+
+    private func focusPages(in window: NSWindow) -> Bool {
+        guard let pagesControl, pagesControl.window === window,
+              window.makeFirstResponder(pagesControl) else { return false }
+        setFocus(.navigatorPages)
+        return true
     }
 
     fileprivate func registerPresetControl(_ control: FocusableViewportPresetPopUpButton) {
@@ -10159,7 +10277,13 @@ final class WorkspaceWindowTabRouter: ObservableObject {
         let windowIdentity = WorkspaceTabRouterWindowIdentity(window: window)
         let generation = lifecycle.generation
         let direction: ShellFocusDirection = event.modifierFlags.contains(.shift) ? .reverse : .forward
-        let logicalFocus = window.firstResponder === presetControl ? .viewportPreset : currentFocus()
+        let logicalFocus: ShellFocus? = if let pagesControl, window.firstResponder === pagesControl {
+            .navigatorPages
+        } else if let presetControl, window.firstResponder === presetControl {
+            .viewportPreset
+        } else {
+            currentFocus()
+        }
         let context = WorkspaceTabRoutingContext(
             isWorkspaceWindowEvent: event.window === window
                 && lifecycle.accepts(windowIdentity, generation: generation),
@@ -10191,6 +10315,11 @@ final class WorkspaceWindowTabRouter: ObservableObject {
             return event
         }
 
+        if target == .navigatorPages, focusPages(in: window) {
+            updateDiagnostics(logicalFocus: target, outcome: "routed-\(target.diagnosticIdentifier)")
+            return nil
+        }
+
         if target == .viewportPreset {
             guard let presetControl, presetControl.window === window else {
                 updateDiagnostics(logicalFocus: logicalFocus, outcome: "preset-unavailable")
@@ -10206,7 +10335,7 @@ final class WorkspaceWindowTabRouter: ObservableObject {
             return nil
         }
 
-        if window.firstResponder === presetControl {
+        if window.firstResponder === presetControl || window.firstResponder === pagesControl {
             _ = window.makeFirstResponder(nil)
         }
         guard lifecycle.accepts(windowIdentity, generation: generation) else {
@@ -10254,6 +10383,7 @@ final class WorkspaceWindowTabRouter: ObservableObject {
     }
 
     private func detachMonitor() {
+        cancelPreviewFocusRestoration()
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
